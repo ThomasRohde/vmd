@@ -67,6 +67,15 @@ SetCompressor /SOLID lzma
 Section "!VMD Application (required)" SecCore
     SectionIn RO
 
+    ; Gracefully close any running VMD instance (including minimized-to-tray) before overwriting
+    DetailPrint "Closing running VMD instances..."
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${APP_EXE} /T'
+    Pop $0
+    Sleep 500
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE} /T'
+    Pop $0
+    Sleep 300
+
     SetOutPath "$INSTDIR"
     File "..\target\release\${APP_EXE}"
     File "..\assets\vmd.ico"
@@ -177,6 +186,15 @@ SectionEnd
 ; ============================================================================
 
 Section "Uninstall"
+    ; Close any running VMD instance (including minimized-to-tray) before removing files
+    DetailPrint "Closing running VMD instances..."
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${APP_EXE} /T'
+    Pop $0
+    Sleep 500
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE} /T'
+    Pop $0
+    Sleep 300
+
     ; Remove shortcuts
     Delete "$DESKTOP\${APP_NAME}.lnk"
     RMDir /r "$SMPROGRAMS\${APP_NAME}"
