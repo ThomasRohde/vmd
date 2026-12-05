@@ -8,7 +8,9 @@
 
 !define APP_NAME "VMD"
 !define APP_DISPLAY_NAME "VMD — Fast Markdown Viewer & Editor"
-!define APP_VERSION "0.1.0"
+!ifndef APP_VERSION
+    !define APP_VERSION "0.1.0"
+!endif
 !define APP_PUBLISHER "VMD"
 !define APP_EXE "vmd.exe"
 !define PROG_ID "VMD.MarkdownFile"
@@ -69,6 +71,10 @@ Section "!VMD Application (required)" SecCore
     File "..\target\release\${APP_EXE}"
     File "..\assets\vmd.ico"
     File "..\README.md"
+
+    ; Native console CLI launcher on PATH (synchronous stdout/stderr/exit codes for agents & terminals)
+    SetOutPath "$INSTDIR\bin"
+    File "/oname=${APP_EXE}" "..\target\release\vmd-cli.exe"
 
     SetOutPath "$INSTDIR\examples"
     File "..\examples\showcase.md"
@@ -142,8 +148,8 @@ Section 'Add "Open with VMD" Explorer Context Menu' SecContextMenu
     WriteRegStr HKCU "Software\Classes\Directory\Background\shell\OpenWithVMD\command" "" '"$INSTDIR\${APP_EXE}" "%V"'
 SectionEnd
 
-Section "Add VMD to User PATH (enables 'vmd file.md' in terminal)" SecPath
-    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = [Environment]::GetEnvironmentVariable(\"Path\", \"User\"); $dir = \"$INSTDIR\"; if (-not ($p -split \";\" | Where-Object { $_.TrimEnd(\"\\\") -ieq $dir.TrimEnd(\"\\\") })) { $new = if ([string]::IsNullOrWhiteSpace($p)) { $dir } else { \"$p;$dir\" }; [Environment]::SetEnvironmentVariable(\"Path\", $new, \"User\") }"'
+Section "Add VMD CLI to User PATH (enables 'vmd' in terminal & for AI agents)" SecPath
+    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "$$p = [Environment]::GetEnvironmentVariable(\"Path\", \"User\"); $$d = \"$INSTDIR\bin\"; $$parts = @($$p -split \";\" | Where-Object { $$_ }); if (-not ($$parts | Where-Object { $$_.TrimEnd(\"\\\") -ieq $$d.TrimEnd(\"\\\") })) { [Environment]::SetEnvironmentVariable(\"Path\", (($$parts + $$d) -join \";\"), \"User\") }"'
 SectionEnd
 
 Section "Start Menu Shortcut" SecStartMenu
@@ -160,8 +166,8 @@ SectionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
     !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "Installs VMD executable, bundled showcase document, and uninstaller."
     !insertmacro MUI_DESCRIPTION_TEXT ${SecAssoc} "Registers VMD as handler for .md, .markdown, .mdown, .mkd, and .mdx files."
-    !insertmacro MUI_DESCRIPTION_TEXT ${SecContextMenu} 'Adds "Open with VMD" to Windows Explorer right-click menus for files and folders.'
-    !insertmacro MUI_DESCRIPTION_TEXT ${SecPath} "Adds VMD to your user PATH so you can launch 'vmd README.md' from any terminal."
+    !insertmacro MUI_DESCRIPTION_TEXT ${SecContextMenu} "Adds Open with VMD to Windows Explorer right-click menus for files and folders."
+    !insertmacro MUI_DESCRIPTION_TEXT ${SecPath} "Adds VMD to your user PATH so you can launch vmd from any terminal."
     !insertmacro MUI_DESCRIPTION_TEXT ${SecStartMenu} "Creates shortcuts in the Windows Start Menu."
     !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Creates a shortcut on the Desktop."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
@@ -179,6 +185,8 @@ Section "Uninstall"
     Delete "$INSTDIR\${APP_EXE}"
     Delete "$INSTDIR\vmd.ico"
     Delete "$INSTDIR\README.md"
+    Delete "$INSTDIR\bin\${APP_EXE}"
+    RMDir "$INSTDIR\bin"
     Delete "$INSTDIR\examples\showcase.md"
     RMDir "$INSTDIR\examples"
     Delete "$INSTDIR\Uninstall.exe"
@@ -204,7 +212,7 @@ Section "Uninstall"
     DeleteRegKey HKCU "${UNINST_KEY}"
 
     ; Remove from user PATH
-    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = [Environment]::GetEnvironmentVariable(\"Path\", \"User\"); $dir = \"$INSTDIR\"; if ($p) { $kept = ($p -split \";\") | Where-Object { $_ -and ($_.TrimEnd(\"\\\") -ine $dir.TrimEnd(\"\\\")) }; [Environment]::SetEnvironmentVariable(\"Path\", ($kept -join \";\"), \"User\") }"'
+    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "$$p = [Environment]::GetEnvironmentVariable(\"Path\", \"User\"); $$d1 = \"$INSTDIR\bin\"; $$d2 = \"$INSTDIR\"; if ($$p) { $$kept = ($$p -split \";\") | Where-Object { $$_ -and ($$_.TrimEnd(\"\\\") -ine $$d1.TrimEnd(\"\\\")) -and ($$_.TrimEnd(\"\\\") -ine $$d2.TrimEnd(\"\\\")) }; [Environment]::SetEnvironmentVariable(\"Path\", ($$kept -join \";\"), \"User\") }"'
 
     System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd

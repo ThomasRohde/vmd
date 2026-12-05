@@ -6,6 +6,7 @@ use std::sync::Arc;
 use gpui_kit::{Image, ImageFormat};
 
 use crate::markdown::DiagramDialect;
+use crate::state::MermaidPreset;
 
 /// Output of a pure-Rust diagram backend.
 #[derive(Debug, Clone)]
@@ -19,14 +20,17 @@ pub struct DiagramRenderResult {
 /// New dialects (Graphviz DOT, D2, PlantUML, Svgbob, LaTeX math) can be registered
 /// by implementing this trait without changing the UI or caching pipeline.
 pub trait DiagramBackend: Send + Sync {
+    #[allow(dead_code)]
     fn render_png(&self, source: &str, dark_mode: bool) -> Result<DiagramRenderResult, String>;
 }
 
-/// Cache key combining diagram content hash and theme appearance.
+/// Cache key combining diagram content hash, theme appearance, Mermaid preset, and scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DiagramCacheKey {
     pub content_hash: u64,
     pub dark_mode: bool,
+    pub preset: MermaidPreset,
+    pub scale_tenths: u16,
 }
 
 #[derive(Clone)]
@@ -108,12 +112,14 @@ impl DiagramCache {
 pub fn render_diagram_blocking(
     dialect: &DiagramDialect,
     source: &str,
+    preset: MermaidPreset,
     dark_mode: bool,
+    scale: f32,
 ) -> Result<DiagramRenderResult, String> {
     match dialect {
         DiagramDialect::Mermaid => {
             let backend = mermaid::MermaidBackend;
-            backend.render_png(source, dark_mode)
+            backend.render_png_configured(source, preset, dark_mode, scale)
         }
         DiagramDialect::Custom(name) => Err(format!(
             "Diagram dialect `{name}` is not enabled in this build yet."

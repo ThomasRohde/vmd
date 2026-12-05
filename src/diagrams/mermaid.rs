@@ -1,8 +1,11 @@
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use merman::svg::export::{NativeFontContext, NativeFontLimits, bundled_font_data};
 use merman::theme::{Appearance, BuiltinPreset};
 use merman::{OperationControl, PngRequest, Renderer};
+
+use crate::state::MermaidPreset;
 
 use super::{DiagramBackend, DiagramRenderResult};
 
@@ -25,58 +28,94 @@ fn shared_font_context() -> Option<NativeFontContext> {
     .clone()
 }
 
-fn build_renderer(appearance: Appearance) -> Renderer {
-    let mut builder = Renderer::builder()
-        .with_theme_preset(BuiltinPreset::Studio, Some(appearance));
+fn build_renderer(preset: BuiltinPreset, appearance: Appearance) -> Renderer {
+    let mut builder = Renderer::builder().with_theme_preset(preset, Some(appearance));
     if let Some(fonts) = shared_font_context()
         && let Ok(with_fonts) = builder.with_native_font_context(fonts)
     {
         builder = with_fonts;
     } else {
-        builder = Renderer::builder()
-            .with_theme_preset(BuiltinPreset::Studio, Some(appearance));
+        builder = Renderer::builder().with_theme_preset(preset, Some(appearance));
     }
     builder.build().unwrap_or_else(|_| Renderer::new())
 }
 
-fn dark_renderer() -> &'static Renderer {
-    static RENDERER: OnceLock<Renderer> = OnceLock::new();
-    RENDERER.get_or_init(|| build_renderer(Appearance::Dark))
+fn with_cached_renderer<R>(
+    preset: MermaidPreset,
+    dark_mode: bool,
+    f: impl FnOnce(&Renderer) -> R,
+) -> R {
+    static POOL: OnceLock<Mutex<HashMap<(MermaidPreset, bool), &'static Renderer>>> =
+        OnceLock::new();
+    let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let renderer: &'static Renderer = {
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        *guard.entry((preset, dark_mode)).or_insert_with(|| {
+            let appearance = if dark_mode {
+                Appearance::Dark
+            } else {
+                Appearance::Light
+            };
+            Box::leak(Box::new(build_renderer(
+                preset.to_merman_preset(),
+                appearance,
+            )))
+        })
+    };
+    f(renderer)
 }
 
-fn light_renderer() -> &'static Renderer {
-    static RENDERER: OnceLock<Renderer> = OnceLock::new();
-    RENDERER.get_or_init(|| build_renderer(Appearance::Light))
-}
-
-impl DiagramBackend for MermaidBackend {
-    fn render_png(&self, source: &str, dark_mode: bool) -> Result<DiagramRenderResult, String> {
-        let renderer = if dark_mode {
-            dark_renderer()
-        } else {
-            light_renderer()
-        };
-
-        // Render at 2x scale for crisp HiDPI display in GPUI.
-        let mut request = PngRequest::default().with_svg(renderer.default_svg_request());
-        request.options.scale = 2.0;
-
-        let output = renderer
-            .render_png_with(source, request, OperationControl::new())
-            .map_err(|err| err.to_string())?;
+impl MermaidBackend {
+    pub fn render_png_configured(
+        &self,
+        source: &str,
+        preset: MermaidPreset,
+        dark_mode: bool,
+        scale: f32,
+    ) -> Result<DiagramRenderResult, String> {
+        let clamped_scale = scale.clamp(0.5, 4.0);
+        let output = with_cached_renderer(preset, dark_mode, |renderer| {
+            let mut request = PngRequest::default().with_svg(renderer.default_svg_request());
+            request.options.scale = clamped_scale;
+            renderer.render_png_with(source, request, OperationControl::new())
+        })
+        .map_err(|err| err.to_string())?;
 
         let png_bytes = output.into_bytes();
         let (pixel_w, pixel_h) = read_png_dimensions(&png_bytes).unwrap_or((800, 400));
 
-        // Logical display dimensions (since we rasterized at 2x scale)
-        let logical_w = (pixel_w as f32 / 2.0).max(60.0);
-        let logical_h = (pixel_h as f32 / 2.0).max(40.0);
+        let logical_w = (pixel_w as f32 / clamped_scale).max(60.0);
+        let logical_h = (pixel_h as f32 / clamped_scale).max(40.0);
 
         Ok(DiagramRenderResult {
             png_bytes,
             logical_width: logical_w,
             logical_height: logical_h,
         })
+    }
+
+    pub fn render_png_with_scale(
+        &self,
+        source: &str,
+        dark_mode: bool,
+        scale: f32,
+    ) -> Result<DiagramRenderResult, String> {
+        self.render_png_configured(source, MermaidPreset::Studio, dark_mode, scale)
+    }
+
+    pub fn render_svg(&self, source: &str, dark_mode: bool) -> Result<String, String> {
+        with_cached_renderer(MermaidPreset::Studio, dark_mode, |renderer| {
+            renderer
+                .render_svg(source)
+                .map(|out| out.svg().to_string())
+                .map_err(|err| err.to_string())
+        })
+    }
+}
+
+impl DiagramBackend for MermaidBackend {
+    fn render_png(&self, source: &str, dark_mode: bool) -> Result<DiagramRenderResult, String> {
+        self.render_png_with_scale(source, dark_mode, 2.0)
     }
 }
 

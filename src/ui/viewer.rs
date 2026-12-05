@@ -102,7 +102,7 @@ pub fn render_markdown_viewer(
                     div()
                         .mx_auto()
                         .w_full()
-                        .max_w(px(880.))
+                        .max_w(px(app.settings.reader_max_width as f32))
                         .flex()
                         .flex_col()
                         .gap(px(14.))
@@ -258,8 +258,8 @@ fn render_block(
                 build_inline_styled_text(inlines, base_font, code_font, palette.fg, palette);
             div()
                 .w_full()
-                .text_size(px(15.))
-                .line_height(relative(1.65))
+                .text_size(px(app.settings.viewer_font_size as f32))
+                .line_height(relative(app.settings.line_height_ratio()))
                 .child(styled)
                 .into_any_element()
         }
@@ -363,6 +363,7 @@ fn render_block(
             block_idx,
             language.as_deref(),
             code,
+            app.settings.code_font_size as f32,
             palette,
             code_font,
             highlight_theme,
@@ -528,10 +529,12 @@ fn render_list(
         }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_code_block(
     block_idx: usize,
     language: Option<&str>,
     code: &str,
+    code_font_size: f32,
     palette: &VmdPalette,
     code_font: &Font,
     highlight_theme: &std::sync::Arc<gpui_kit::component::highlighter::HighlightTheme>,
@@ -594,7 +597,7 @@ fn render_code_block(
                 .px(px(14.))
                 .py(px(12.))
                 .font_family(code_font.family.clone())
-                .text_size(px(13.))
+                .text_size(px(code_font_size))
                 .line_height(relative(1.55))
                 .child(StyledText::new(SharedString::from(code.to_string())).with_runs(runs)),
         )
@@ -615,6 +618,8 @@ fn render_diagram_block(
     let key = DiagramCacheKey {
         content_hash,
         dark_mode: palette.dark,
+        preset: app.settings.mermaid_preset,
+        scale_tenths: app.settings.mermaid_scale_tenths,
     };
     let entry = app.diagram_cache.get(key).cloned();
     let show_source = tab.show_diagram_source.contains(&content_hash);
@@ -754,7 +759,7 @@ fn render_diagram_block(
             match entry {
                 Some(DiagramEntry::Ready(rendered)) => {
                     // Scale down proportionally if diagram is wider than the reading column (~820px)
-                    let max_w = 820.0_f32;
+                    let max_w = (app.settings.reader_max_width as f32 - 60.0).max(320.0);
                     let (disp_w, disp_h) = if rendered.logical_width > max_w {
                         let ratio = max_w / rendered.logical_width;
                         (max_w, (rendered.logical_height * ratio).max(40.0))
@@ -1467,7 +1472,8 @@ pub fn render_welcome_surface(
                         .child("Ctrl+\\  Split Mode")
                         .child("Ctrl+B  Explorer")
                         .child("Ctrl+O  Open File")
-                        .child("Ctrl+S  Save"),
+                        .child("Ctrl+S  Save")
+                        .child("Esc  Minimize to Tray"),
                 ),
         )
 }

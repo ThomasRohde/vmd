@@ -102,6 +102,7 @@ impl DocumentTab {
     /// Lazily instantiates the GPUI Kit Tree-sitter `EditorState` on first switch to Edit/Split.
     pub fn ensure_editor(
         &mut self,
+        settings: &super::VmdSettings,
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<EditorState> {
@@ -109,17 +110,44 @@ impl DocumentTab {
             return editor.clone();
         }
         let initial = self.content.clone();
+        let word_wrap = settings.editor_word_wrap;
+        let line_number = settings.editor_line_numbers;
+        let show_whitespaces = settings.editor_show_whitespaces;
+        let lang = self
+            .path
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            .then_some("json")
+            .unwrap_or("markdown");
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
-                .language("markdown")
-                .soft_wrap(true)
-                .line_number(true)
+                .language(lang)
+                .soft_wrap(word_wrap)
+                .line_number(line_number)
+                .show_whitespaces(show_whitespaces)
                 .searchable(true);
             state.set_value(initial, window, cx);
             state
         });
         self.editor = Some(editor.clone());
         editor
+    }
+
+    pub fn apply_editor_settings(
+        &self,
+        settings: &super::VmdSettings,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(editor) = &self.editor {
+            editor.update(cx, |state, cx| {
+                state.set_soft_wrap(settings.editor_word_wrap, window, cx);
+                state.set_line_number(settings.editor_line_numbers, window, cx);
+                state.set_show_whitespaces(settings.editor_show_whitespaces, window, cx);
+            });
+        }
     }
 
     /// Keeps an already-initialized `EditorState` in sync after programmatic edits (like task toggling or reload).

@@ -38,7 +38,10 @@ pub fn render_status_bar(
 
     let diagram_count = active_tab.map(|t| t.parsed.stats.diagram_count).unwrap_or(0);
     let cold_open_label = app
-        .cold_open_ms
+        .settings
+        .show_cold_open_metric
+        .then_some(app.cold_open_ms)
+        .flatten()
         .map(|ms| format!("Cold open: {:.1}ms", ms));
     let status_notice = app.status_message.clone();
 
@@ -126,9 +129,51 @@ pub fn render_status_bar(
                 })
                 .child(
                     div()
+                        .id("status-autosave-toggle")
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(3.))
+                        .cursor_pointer()
+                        .bg(if app.auto_save {
+                            Hsla::from(rgba(0xffffff1a))
+                        } else {
+                            transparent_black()
+                        })
+                        .opacity(if app.auto_save { 1.0 } else { 0.7 })
+                        .tooltip(tip(if app.auto_save {
+                            format!(
+                                "Auto-Save is ON (saves {}ms after edits & on close/tray) — click to disable",
+                                app.settings.auto_save_delay_ms
+                            )
+                        } else {
+                            "Auto-Save is OFF — click to enable automatic saving".to_string()
+                        }))
+                        .hover(|s| s.bg(rgba(0xffffff28)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_auto_save(window, cx);
+                        }))
+                        .child(
+                            Icon::new(if app.auto_save {
+                                IconName::Check
+                            } else {
+                                IconName::Close
+                            })
+                            .size(px(11.)),
+                        )
+                        .child(if app.auto_save {
+                            "Auto-Save"
+                        } else {
+                            "Manual Save"
+                        }),
+                )
+                .child(
+                    div()
                         .id("status-dialect")
                         .opacity(0.9)
-                        .tooltip(tip("Active Markdown dialect: CommonMark + GitHub Flavored Markdown + Mermaid"))
+                        .tooltip(tip("Active Markdown dialect: CommonMark + GitHub Flavored Markdown + Mermaid (Esc minimizes to tray)"))
                         .child("GFM + Mermaid"),
                 )
                 .child(

@@ -6,7 +6,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{
-    OpenFileAction, OpenFolderAction, SidebarTab, ToggleSidebar, ToggleThemeAction, VmdApp,
+    OpenFileAction, OpenFolderAction, OpenSettingsAction, SidebarTab, ToggleSidebar,
+    ToggleThemeAction, VmdApp,
 };
 use crate::state::paths_equal;
 use crate::ui::{VmdPalette, tip, tip_action};
@@ -107,6 +108,16 @@ pub fn render_activity_bar(
                     ),
                     cx.listener(|this, _, window, cx| {
                         this.toggle_theme(window, cx);
+                    }),
+                ))
+                .child(activity_button(
+                    "activity-settings",
+                    IconName::Settings,
+                    app.settings_open,
+                    palette,
+                    tip_action("Settings", OpenSettingsAction),
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_settings(window, cx);
                     }),
                 )),
         )
@@ -386,7 +397,11 @@ fn render_explorer_body(
                                     transparent_black()
                                 })
                                 .text_color(if is_active {
-                                    rgb(0xffffff).into()
+                                    if palette.dark {
+                                        rgb(0xffffff).into()
+                                    } else {
+                                        palette.fg_heading
+                                    }
                                 } else if row.is_dir || row.is_markdown {
                                     palette.fg
                                 } else {
@@ -423,7 +438,11 @@ fn render_explorer_body(
                                     })
                                     .size(px(13.))
                                     .text_color(if is_active {
-                                        rgb(0xffffff).into()
+                                        if palette.dark {
+                                            rgb(0xffffff).into()
+                                        } else {
+                                            palette.accent
+                                        }
                                     } else if row.is_markdown {
                                         palette.accent
                                     } else {

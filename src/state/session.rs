@@ -39,6 +39,7 @@ pub struct SessionState {
     pub sidebar_tab: SavedSidebarTab,
     pub markdown_only: bool,
     pub dark_mode: bool,
+    pub auto_save: bool,
     pub window_bounds: Option<SavedWindowBounds>,
 }
 
@@ -52,6 +53,7 @@ impl Default for SessionState {
             sidebar_tab: SavedSidebarTab::Explorer,
             markdown_only: true,
             dark_mode: true,
+            auto_save: true,
             window_bounds: None,
         }
     }
@@ -124,6 +126,7 @@ mod tests {
             sidebar_tab: SavedSidebarTab::Outline,
             markdown_only: false,
             dark_mode: false,
+            auto_save: false,
             window_bounds: Some(SavedWindowBounds {
                 x: 100.0,
                 y: 80.0,
