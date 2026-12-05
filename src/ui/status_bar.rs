@@ -2,8 +2,10 @@ use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::app::{ToggleThemeAction, VmdApp};
+use crate::app::{ToggleFollowAgent, ToggleThemeAction, VmdApp};
 use crate::ui::{VmdPalette, tip, tip_action};
+use crate::updater::UpdateState;
+use crate::workspace::approx_tokens;
 
 pub fn render_status_bar(
     app: &VmdApp,
@@ -30,10 +32,8 @@ pub fn render_status_bar(
 
     let stats_text = active_tab.map(|t| {
         let s = &t.parsed.stats;
-        format!(
-            "{} lines  ·  {} words  ·  ~{} min read",
-            s.lines, s.words, s.reading_time_mins
-        )
+        let tok = approx_tokens(&t.content);
+        format!("{} lines · {} words · ~{} tok", s.lines, s.words, tok)
     });
 
     let diagram_count = active_tab.map(|t| t.parsed.stats.diagram_count).unwrap_or(0);
@@ -42,8 +42,36 @@ pub fn render_status_bar(
         .show_cold_open_metric
         .then_some(app.cold_open_ms)
         .flatten()
-        .map(|ms| format!("Cold open: {:.1}ms", ms));
+        .map(|ms| format!("Cold: {:.1}ms", ms));
     let status_notice = app.status_message.clone();
+
+    // VS Code-style status bar update action pill
+    let update_pill: Option<(String, String, bool)> = match &app.update_state {
+        UpdateState::Checking { manual: true } => Some((
+            "Checking updates…".to_string(),
+            "Querying GitHub Releases for VMD updates".to_string(),
+            false,
+        )),
+        UpdateState::Downloading { info } => Some((
+            format!("Downloading v{}…", info.version),
+            format!("Downloading & SHA-256 verifying {}", info.installer_name),
+            false,
+        )),
+        UpdateState::Available { info } => Some((
+            format!("↓ Update v{}", info.version),
+            format!("VMD v{} is available — click to download", info.version),
+            true,
+        )),
+        UpdateState::ReadyToInstall { info, .. } => Some((
+            format!("↻ Restart to Update (v{})", info.version),
+            format!(
+                "VMD v{} downloaded & SHA-256 verified — click to save session, install silently, and relaunch",
+                info.version
+            ),
+            true,
+        )),
+        _ => None,
+    };
 
     div()
         .h(px(24.))
@@ -80,7 +108,7 @@ pub fn render_status_bar(
                 .child(
                     div()
                         .id("status-file-path")
-                        .max_w(px(420.))
+                        .max_w(px(360.))
                         .truncate()
                         .opacity(0.95)
                         .tooltip(tip(file_info.clone()))
@@ -93,6 +121,7 @@ pub fn render_status_bar(
                             .py(px(1.))
                             .rounded(px(3.))
                             .bg(rgba(0x00000028))
+                            .truncate()
                             .child(msg),
                     )
                 }),
@@ -101,8 +130,30 @@ pub fn render_status_bar(
             div()
                 .flex()
                 .items_center()
-                .gap(px(12.))
+                .gap(px(10.))
                 .flex_shrink_0()
+                .when_some(update_pill, |el, (label, tip_text, actionable)| {
+                    el.child(
+                        div()
+                            .id("status-update-pill")
+                            .px(px(7.))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .bg(if actionable {
+                                rgb(0x1f883d)
+                            } else {
+                                rgb(0x094771)
+                            })
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .tooltip(tip(tip_text))
+                            .hover(|s| s.opacity(0.92))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.handle_update_action(window, cx);
+                            }))
+                            .child(label),
+                    )
+                })
                 .when_some(cold_open_label, |el, label| {
                     el.child(
                         div()
@@ -127,6 +178,40 @@ pub fn render_status_bar(
                 .when_some(stats_text, |el, text| {
                     el.child(div().opacity(0.9).child(text))
                 })
+                .child(
+                    div()
+                        .id("status-follow-toggle")
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(3.))
+                        .cursor_pointer()
+                        .bg(if app.follow_agent {
+                            Hsla::from(rgba(0xffffff28))
+                        } else {
+                            transparent_black()
+                        })
+                        .opacity(if app.follow_agent { 1.0 } else { 0.8 })
+                        .tooltip(tip_action(
+                            if app.follow_agent {
+                                "Follow Agent is ON (live disk watch + auto-scroll)"
+                            } else {
+                                "Live Watch is ON — click to enable Follow Agent auto-scroll"
+                            },
+                            ToggleFollowAgent,
+                        ))
+                        .hover(|s| s.bg(rgba(0xffffff28)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_follow_agent(window, cx);
+                        }))
+                        .child(if app.follow_agent {
+                            "● Follow"
+                        } else {
+                            "Live Watch"
+                        }),
+                )
                 .child(
                     div()
                         .id("status-autosave-toggle")
@@ -166,15 +251,25 @@ pub fn render_status_bar(
                         .child(if app.auto_save {
                             "Auto-Save"
                         } else {
-                            "Manual Save"
+                            "Manual"
                         }),
                 )
                 .child(
                     div()
-                        .id("status-dialect")
-                        .opacity(0.9)
-                        .tooltip(tip("Active Markdown dialect: CommonMark + GitHub Flavored Markdown + Mermaid (Esc minimizes to tray)"))
-                        .child("GFM + Mermaid"),
+                        .id("status-mcp-pill")
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(3.))
+                        .opacity(0.92)
+                        .cursor_pointer()
+                        .tooltip(tip(
+                            "Embedded MCP Server (`vmd mcp`) — click to copy MCP config JSON",
+                        ))
+                        .hover(|s| s.bg(rgba(0xffffff24)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.copy_mcp_config(cx);
+                        }))
+                        .child("MCP"),
                 )
                 .child(
                     div()

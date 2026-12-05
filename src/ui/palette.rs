@@ -1,0 +1,649 @@
+use std::path::PathBuf;
+
+use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::{Icon, IconName};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::app::{SidebarTab, VmdApp};
+use crate::state::ViewMode;
+use crate::ui::VmdPalette;
+use crate::workspace::{byte_offset_to_line, relative_display};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteMode {
+    QuickOpen,
+    Commands,
+}
+
+#[derive(Debug, Clone)]
+pub enum PaletteActionKind {
+    OpenFile(PathBuf),
+    JumpToBlock(usize),
+    SetMode(ViewMode),
+    ToggleFollowAgent,
+    ToggleAlwaysOnTop,
+    ToggleTheme,
+    ToggleAutoSave,
+    ToggleSidebar(SidebarTab),
+    CopyAgentContext,
+    CopyReviewPrompt,
+    CopyMcpConfig,
+    ValidateDoc,
+    ClearDiffMarkers,
+    NextChange,
+    OpenFind,
+    OpenSettings,
+    OpenSettingsJson,
+    PromptOpenFile,
+    PromptOpenFolder,
+    NewTab,
+    ReloadTab,
+    OpenShowcase,
+    CheckForUpdates,
+    OpenReleaseNotes,
+    MinimizeToTray,
+}
+
+#[derive(Clone)]
+pub struct PaletteItem {
+    pub icon: IconName,
+    pub title: String,
+    pub detail: Option<String>,
+    pub shortcut: Option<&'static str>,
+    pub action: PaletteActionKind,
+}
+
+pub fn build_palette_items(app: &VmdApp, cx: &App) -> Vec<PaletteItem> {
+    let raw_query = app
+        .palette_input
+        .as_ref()
+        .map(|i| i.read(cx).value().to_string())
+        .unwrap_or_default();
+    let trimmed = raw_query.trim();
+
+    let base_mode = app.palette_mode.unwrap_or(PaletteMode::QuickOpen);
+    if let Some(heading_q) = trimmed.strip_prefix('@') {
+        return build_heading_items(app, heading_q.trim());
+    }
+    if base_mode == PaletteMode::Commands || trimmed.starts_with('>') {
+        let cmd_q = trimmed.strip_prefix('>').unwrap_or(trimmed).trim();
+        return build_command_items(app, cmd_q);
+    }
+
+    build_file_items(app, trimmed)
+}
+
+fn fuzzy_matches(haystack: &str, query: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let h_low = haystack.to_ascii_lowercase();
+    let q_low = query.to_ascii_lowercase();
+
+    if h_low == q_low {
+        return Some(1000);
+    }
+    if h_low.starts_with(&q_low) {
+        return Some(750);
+    }
+    if let Some(pos) = h_low.find(&q_low) {
+        return Some(500 - (pos as i32).min(200));
+    }
+
+    // Subsequence match across words
+    let terms: Vec<&str> = q_low.split_whitespace().collect();
+    if terms.len() > 1 && terms.iter().all(|t| h_low.contains(t)) {
+        return Some(350);
+    }
+
+    let mut h_chars = h_low.chars();
+    let mut matched = 0i32;
+    for qc in q_low.chars().filter(|c| !c.is_whitespace()) {
+        if h_chars.any(|hc| hc == qc) {
+            matched += 10;
+        } else {
+            return None;
+        }
+    }
+    Some(matched)
+}
+
+fn build_heading_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
+    let Some(tab) = app.active_tab() else {
+        return Vec::new();
+    };
+    let mut scored: Vec<(i32, PaletteItem)> = tab
+        .parsed
+        .headings
+        .iter()
+        .filter_map(|h| {
+            let score = fuzzy_matches(&h.text, query)?;
+            let line = byte_offset_to_line(&tab.content, h.source_range.start);
+            Some((
+                score,
+                PaletteItem {
+                    icon: IconName::BookOpen,
+                    title: format!("{}  {}", "#".repeat(h.level as usize), h.text),
+                    detail: Some(format!("Line {line}")),
+                    shortcut: None,
+                    action: PaletteActionKind::JumpToBlock(h.block_index),
+                },
+            ))
+        })
+        .collect();
+    if !query.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+    }
+    scored.into_iter().map(|(_, item)| item).collect()
+}
+
+fn build_file_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
+    let root = app.explorer.root.as_deref();
+    let mut seen = Vec::<PathBuf>::new();
+    let mut scored = Vec::<(i32, PaletteItem)>::new();
+
+    // 1. Open tabs first, then recent files, then workspace files
+    let candidates = app
+        .tabs
+        .iter()
+        .filter_map(|t| t.path.clone().map(|p| (p, true)))
+        .chain(app.history.recent_files.iter().cloned().map(|p| (p, false)))
+        .chain(
+            app.palette_workspace_files
+                .iter()
+                .cloned()
+                .map(|p| (p, false)),
+        );
+
+    for (path, is_open) in candidates {
+        if seen.iter().any(|s| crate::state::paths_equal(s, &path)) {
+            continue;
+        }
+        seen.push(path.clone());
+
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        let rel = relative_display(&path, root);
+        let combined = format!("{file_name} {rel}");
+
+        let Some(mut score) = fuzzy_matches(&combined, query) else {
+            continue;
+        };
+        if let Some(name_bonus) = fuzzy_matches(&file_name, query) {
+            score += name_bonus;
+        }
+        if is_open {
+            score += 120;
+        }
+
+        scored.push((
+            score,
+            PaletteItem {
+                icon: IconName::FileText,
+                title: file_name,
+                detail: Some(if is_open {
+                    format!("open · {rel}")
+                } else {
+                    rel
+                }),
+                shortcut: None,
+                action: PaletteActionKind::OpenFile(path),
+            },
+        ));
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().take(40).map(|(_, it)| it).collect()
+}
+
+fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
+    let all_commands = vec![
+        PaletteItem {
+            icon: IconName::Copy,
+            title: "Agent: Copy Active Document as @Context".to_string(),
+            detail: Some("Copy path, token budget & Markdown for Claude / Antigravity / Cursor".to_string()),
+            shortcut: Some("Ctrl+Shift+C"),
+            action: PaletteActionKind::CopyAgentContext,
+        },
+        PaletteItem {
+            icon: IconName::Copy,
+            title: "Agent: Copy Human Review Comments as Prompt".to_string(),
+            detail: Some(format!(
+                "{} open review comment(s) queued",
+                app.reviews.open_comments(None).len()
+            )),
+            shortcut: Some("Ctrl+Shift+R"),
+            action: PaletteActionKind::CopyReviewPrompt,
+        },
+        PaletteItem {
+            icon: IconName::Network,
+            title: "MCP: Copy VMD MCP Server JSON Config".to_string(),
+            detail: Some("Ready-to-paste stdio MCP config (`vmd mcp`)".to_string()),
+            shortcut: None,
+            action: PaletteActionKind::CopyMcpConfig,
+        },
+        PaletteItem {
+            icon: IconName::Eye,
+            title: if app.follow_agent {
+                "Sidecar: Disable Follow Agent Auto-Scroll".to_string()
+            } else {
+                "Sidecar: Enable Follow Agent Auto-Scroll".to_string()
+            },
+            detail: Some("Auto-scroll viewer to blocks written externally by AI agents".to_string()),
+            shortcut: Some("Ctrl+Shift+L"),
+            action: PaletteActionKind::ToggleFollowAgent,
+        },
+        PaletteItem {
+            icon: IconName::ExternalLink,
+            title: if app.always_on_top {
+                "Sidecar: Unpin Window (Disable Always-on-Top)".to_string()
+            } else {
+                "Sidecar: Pin Window Always-on-Top".to_string()
+            },
+            detail: Some("Float VMD above IDE or terminal while collaborating".to_string()),
+            shortcut: Some("Ctrl+Shift+A"),
+            action: PaletteActionKind::ToggleAlwaysOnTop,
+        },
+        PaletteItem {
+            icon: IconName::ChevronDown,
+            title: "Sidecar: Jump to Next External Agent Change".to_string(),
+            detail: Some("Cycle through blocks modified on disk".to_string()),
+            shortcut: Some("Alt+Down"),
+            action: PaletteActionKind::NextChange,
+        },
+        PaletteItem {
+            icon: IconName::Close,
+            title: "Sidecar: Clear External Diff Gutter Markers".to_string(),
+            detail: None,
+            shortcut: None,
+            action: PaletteActionKind::ClearDiffMarkers,
+        },
+        PaletteItem {
+            icon: IconName::CircleCheck,
+            title: "Markdown: Validate Links, Anchors & Mermaid Diagrams".to_string(),
+            detail: Some("Pure-Rust Mermaid syntax & relative link verification".to_string()),
+            shortcut: None,
+            action: PaletteActionKind::ValidateDoc,
+        },
+        PaletteItem {
+            icon: IconName::Search,
+            title: "View: Find in Current Document".to_string(),
+            detail: None,
+            shortcut: Some("Ctrl+F"),
+            action: PaletteActionKind::OpenFind,
+        },
+        PaletteItem {
+            icon: IconName::Search,
+            title: "Search: Find Across Workspace Markdown Files".to_string(),
+            detail: Some("Heading-scoped search with H1 › H2 › H3 breadcrumbs".to_string()),
+            shortcut: Some("Ctrl+Shift+F"),
+            action: PaletteActionKind::ToggleSidebar(SidebarTab::Search),
+        },
+        PaletteItem {
+            icon: IconName::CircleCheck,
+            title: "View: Toggle Tasks & Human Review Panel".to_string(),
+            detail: None,
+            shortcut: None,
+            action: PaletteActionKind::ToggleSidebar(SidebarTab::TasksAndReview),
+        },
+        PaletteItem {
+            icon: IconName::BookOpen,
+            title: "View: Toggle Document Outline (Table of Contents)".to_string(),
+            detail: None,
+            shortcut: None,
+            action: PaletteActionKind::ToggleSidebar(SidebarTab::Outline),
+        },
+        PaletteItem {
+            icon: IconName::Folder,
+            title: "View: Toggle File Explorer Sidebar".to_string(),
+            detail: None,
+            shortcut: Some("Ctrl+B"),
+            action: PaletteActionKind::ToggleSidebar(SidebarTab::Explorer),
+        },
+        PaletteItem {
+            icon: IconName::Eye,
+            title: "Mode: Switch to Reading View Mode".to_string(),
+            detail: None,
+            shortcut: Some("Ctrl+1"),
+            action: PaletteActionKind::SetMode(ViewMode::View),
+        },
+        PaletteItem {
+            icon: IconName::LayoutDashboard,
+            title: "Mode: Switch to Split Editor & Live Preview".to_string(),
+            detail: None,
+            shortcut: Some("Ctrl+2"),
+            action: PaletteActionKind::SetMode(ViewMode::Split),
+        },
+        PaletteItem {
+            icon: IconName::SquareTerminal,
+            title: "Mode: Switch to Raw Markdown Editor".to_string(),
+            detail: None,
+            shortcut: Some("Ctrl+3"),
+            action: PaletteActionKind::SetMode(ViewMode::Edit),
+        },
+        PaletteItem {
+            icon: if app.dark_mode {
+                IconName::Sun
+            } else {
+                IconName::Moon
+            },
+            title: "Preferences: Toggle Dark+ / Light+ Color Theme".to_string(),
+            detail: None,
+            shortcut: Some("Ctrl+Shift+T"),
+            action: PaletteActionKind::ToggleTheme,
+        },
+        PaletteItem {
+            icon: IconName::Check,
+            title: if app.auto_save {
+                "Files: Disable Auto-Save".to_string()
+            } else {
+                "Files: Enable Auto-Save".to_string()
+            },
+            detail: None,
+            shortcut: None,
+            action: PaletteActionKind::ToggleAutoSave,
+        },
+        PaletteItem {
+            icon: IconName::Settings,
+            title: "Preferences: Open Settings UI".to_string(),
+            detail: None,
+            shortcut: Some("Ctrl+,"),
+            action: PaletteActionKind::OpenSettings,
+        },
+        PaletteItem {
+            icon: IconName::FileText,
+            title: "Preferences: Open settings.json".to_string(),
+            detail: None,
+            shortcut: None,
+            action: PaletteActionKind::OpenSettingsJson,
+        },
+        PaletteItem {
+            icon: IconName::FileText,
+            title: "File: Open Markdown File…".to_string(),
+            detail: None,
+            shortcut: Some("Ctrl+O"),
+            action: PaletteActionKind::PromptOpenFile,
+        },
+        PaletteItem {
+            icon: IconName::FolderOpen,
+            title: "File: Open Folder…".to_string(),
+            detail: None,
+            shortcut: Some("Ctrl+Shift+O"),
+            action: PaletteActionKind::PromptOpenFolder,
+        },
+        PaletteItem {
+            icon: IconName::Plus,
+            title: "File: New Untitled Markdown Tab".to_string(),
+            detail: None,
+            shortcut: Some("Ctrl+N"),
+            action: PaletteActionKind::NewTab,
+        },
+        PaletteItem {
+            icon: IconName::RefreshCw,
+            title: "File: Reload Active File from Disk".to_string(),
+            detail: None,
+            shortcut: None,
+            action: PaletteActionKind::ReloadTab,
+        },
+        PaletteItem {
+            icon: IconName::BookOpen,
+            title: "Help: Open Built-in GFM + Mermaid Showcase".to_string(),
+            detail: None,
+            shortcut: None,
+            action: PaletteActionKind::OpenShowcase,
+        },
+        PaletteItem {
+            icon: IconName::RefreshCw,
+            title: match &app.update_state {
+                crate::updater::UpdateState::ReadyToInstall { info, .. } => {
+                    format!("Update: Restart to Install VMD v{}", info.version)
+                }
+                crate::updater::UpdateState::Available { info } => {
+                    format!("Update: Download VMD v{}", info.version)
+                }
+                _ => "VMD: Check for Updates…".to_string(),
+            },
+            detail: Some(format!(
+                "Current version v{} · GitHub Releases (SHA-256 verified)",
+                env!("CARGO_PKG_VERSION")
+            )),
+            shortcut: None,
+            action: PaletteActionKind::CheckForUpdates,
+        },
+        PaletteItem {
+            icon: IconName::ExternalLink,
+            title: "Help: View Release Notes on GitHub".to_string(),
+            detail: Some("https://github.com/ThomasRohde/vmd/releases".to_string()),
+            shortcut: None,
+            action: PaletteActionKind::OpenReleaseNotes,
+        },
+        PaletteItem {
+            icon: IconName::PanelBottom,
+            title: "Window: Minimize VMD to System Tray".to_string(),
+            detail: None,
+            shortcut: Some("Esc"),
+            action: PaletteActionKind::MinimizeToTray,
+        },
+    ];
+
+    if query.is_empty() {
+        return all_commands;
+    }
+
+    let mut scored: Vec<(i32, PaletteItem)> = all_commands
+        .into_iter()
+        .filter_map(|item| {
+            let hay = match &item.detail {
+                Some(d) => format!("{} {d}", item.title),
+                None => item.title.clone(),
+            };
+            let score = fuzzy_matches(&hay, query)?;
+            Some((score, item))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().map(|(_, it)| it).collect()
+}
+
+pub fn render_palette_modal(
+    app: &VmdApp,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let items = build_palette_items(app, cx);
+    let selected_idx = app
+        .palette_selected
+        .min(items.len().saturating_sub(1));
+    let mode = app.palette_mode.unwrap_or(PaletteMode::QuickOpen);
+
+    div()
+        .id("palette-backdrop")
+        .key_context("VmdPalette")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x00000066))
+        .flex()
+        .justify_center()
+        .items_start()
+        .pt(px(44.))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.close_palette(window, cx);
+        }))
+        .child(
+            div()
+                .id("palette-dialog")
+                .w(px(620.))
+                .max_h(px(440.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.sidebar_bg)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }))
+                .child(
+                    div()
+                        .px(px(12.))
+                        .py(px(10.))
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(if let Some(input) = &app.palette_input {
+                            Input::new(input)
+                                .prefix(
+                                    Icon::new(if mode == PaletteMode::Commands {
+                                        IconName::SquareTerminal
+                                    } else {
+                                        IconName::Search
+                                    })
+                                    .size(px(14.))
+                                    .text_color(palette.accent),
+                                )
+                                .cleanable(true)
+                                .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(10.))
+                                .text_color(palette.fg_muted)
+                                .child("Tips:  @ jump to heading   ·   > run command   ·   ↑/↓ select   ·   Enter confirm")
+                                .child(format!("{} result(s)", items.len())),
+                        ),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .max_h(px(340.))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("palette-list-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&app.palette_scroll)
+                                .py(px(4.))
+                                .when(items.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(16.))
+                                            .py(px(18.))
+                                            .text_xs()
+                                            .text_color(palette.fg_muted)
+                                            .child("No matching files, headings, or commands."),
+                                    )
+                                })
+                                .children(items.into_iter().enumerate().map(|(idx, item)| {
+                                    let is_sel = idx == selected_idx;
+                                    let action = item.action.clone();
+                                    div()
+                                        .id(("palette-row", idx))
+                                        .px(px(12.))
+                                        .py(px(7.))
+                                        .mx(px(4.))
+                                        .rounded(px(5.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(10.))
+                                        .cursor_pointer()
+                                        .bg(if is_sel {
+                                            palette.selection_bg
+                                        } else {
+                                            transparent_black()
+                                        })
+                                        .hover(|s| {
+                                            if is_sel {
+                                                s
+                                            } else {
+                                                s.bg(palette.hover_bg)
+                                            }
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.execute_palette_action(
+                                                action.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(9.))
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    Icon::new(item.icon)
+                                                        .size(px(14.))
+                                                        .text_color(if is_sel {
+                                                            palette.accent
+                                                        } else {
+                                                            palette.fg_muted
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(if is_sel {
+                                                                    FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    FontWeight::NORMAL
+                                                                })
+                                                                .text_color(palette.fg_heading)
+                                                                .truncate()
+                                                                .child(item.title),
+                                                        )
+                                                        .when_some(item.detail, |el, det| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_size(px(10.))
+                                                                    .text_color(palette.fg_muted)
+                                                                    .truncate()
+                                                                    .child(det),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                        .when_some(item.shortcut, |el, sc| {
+                                            el.child(
+                                                div()
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .rounded(px(3.))
+                                                    .border_1()
+                                                    .border_color(palette.border)
+                                                    .bg(palette.code_bg)
+                                                    .text_size(px(10.))
+                                                    .text_color(palette.fg_muted)
+                                                    .flex_shrink_0()
+                                                    .child(sc),
+                                            )
+                                        })
+                                })),
+                        )
+                        .child(Scrollbar::vertical(&app.palette_scroll)),
+                ),
+        )
+}

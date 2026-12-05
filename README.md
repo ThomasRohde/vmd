@@ -1,35 +1,37 @@
-# VMD — Ultra-Fast Native Markdown Viewer, Editor & Agent CLI
+# VMD — Native Markdown & Mermaid Sidecar for Human and Agentic Engineering
 
+[![CI](https://github.com/ThomasRohde/vmd/actions/workflows/ci.yml/badge.svg)](https://github.com/ThomasRohde/vmd/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ThomasRohde/vmd?color=007acc&label=Download)](https://github.com/ThomasRohde/vmd/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-007acc.svg)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20GPUI%20%2B%20GPUI%20Kit-orange.svg)](Cargo.toml)
-[![Mermaid: Pure Rust](https://img.shields.io/badge/Mermaid-Pure%20Rust%20(merman)-3fb950.svg)](src/diagrams/mermaid.rs)
+[![Mermaid + MCP](https://img.shields.io/badge/Pure--Rust-Mermaid%20%2B%20Embedded%20MCP-3fb950.svg)](src/mcp.rs)
 
-**VMD** is a blazingly fast, GPU-accelerated Markdown viewer, editor, and headless CLI built in **Rust**, **GPUI**, and **GPUI Kit** — engineered for **instant cold-opening** of Markdown files in a crisp VS Code-inspired reading experience with zero external runtimes.
+**VMD** is an ultra-fast, GPU-accelerated native Markdown viewer, editor, **embedded MCP server**, and **bidirectional engineering sidecar** built in **Rust**, **GPUI**, and **GPUI Kit** — engineered for sub-second cold-opening of `.md` files and seamless live collaboration with AI coding agents (Antigravity, Claude Code, Cursor, Codex).
 
-![VMD Dark+ Cold-Open View](docs/screenshots/view-dark.png)
+![VMD Dark+ Sidecar View](docs/screenshots/view-dark.png)
 
 ---
 
-## Highlights
+## Why VMD?
 
-- **Sub-Second Cold-Open Fast Path**: Cold-opening a `.md` file (`vmd README.md` or double-clicking in Explorer) parses immediately with `pulldown-cmark` SIMD and renders directly in **View** mode on frame 1 — Explorer stays collapsed (zero directory scan), Tree-sitter `EditorState` is created lazily only when you switch to Edit/Split, and diagrams compile off the UI thread.
-- **Pure-Rust Native Mermaid Diagrams**: Powered by `merman` with bundled fonts — zero Node.js, zero Chromium, zero external CLIs. Renders flowcharts, sequence diagrams, state diagrams, class/ER/gantt/pie charts at 2× HiDPI with 6 paired Dark/Light presets, content-hash caching, Source/Diagram toggle, and Copy.
-- **CommonMark + GitHub Flavored Markdown**: YAML frontmatter cards, GitHub Alerts (`NOTE`, `TIP`, `IMPORTANT`, `WARNING`, `CAUTION`), aligned tables, footnotes, strikethrough, Tree-sitter highlighted fenced code blocks with Copy, and **clickable GFM task checkboxes**.
-- **VS Code-Inspired Workspace**:
-  - Seamless themed `TitleBar` (Dark+ / Light+ matching the app chrome)
-  - Left Activity Bar (Explorer, Document Outline/TOC, Open File, Open Folder, Theme, Settings)
-  - Resizable Explorer with `.md` filter, lazy folder expansion, and persistent **Recent Folders** & **Recent Files** caches with one-click `×` removal
-  - Multi-tab bar with **View | Split | Edit** switcher and synchronized Split scrolling
-  - **Session Persistence**: Automatically resumes your open tabs, view modes, workspace folder, theme, and window geometry where you left off
-  - **VS Code-Style Settings** (`Ctrl+,`): Searchable 21-setting panel across 6 categories, live-applying changes, modified indicators, per-setting reset, and `Open settings.json`
-  - **Auto-Save & System Tray**: Debounced auto-save (on by default, toggleable in status bar) and `Esc` minimizes cleanly to the Windows System Tray
-- **Agent & Automation CLI**: Headless JSON-first CLI (`inspect`, `outline`, `section`, `validate`, `render-diagram`, `tasks`, `query`, `history`, `settings`, `help --json`) designed for AI coding agents and CI pipelines.
+- **Sub-Second Cold-Open + `<2ms` Single-Instance Wakeup**: Cold-opening a `.md` file parses immediately with `pulldown-cmark` SIMD and renders on frame 1 in **View** mode (zero directory scan, lazy Tree-sitter `EditorState`, off-thread diagrams). Subsequent opens or `vmd present` calls wake the warm or tray-minimized instance over localhost IPC in **`<2ms`**.
+- **Live "Follow Agent" Sidecar & Diff Gutter**: Automatically watches open files on disk, hot-reloads external agent writes instantaneously, highlights newly added (`+`) and modified (`~`) blocks in a **Live Diff Gutter**, and optionally **auto-scrolls** (`Follow`, `Ctrl+Shift+L`) as your AI agent drafts specs, plans, and architecture docs — while protecting unsaved human edits with a non-destructive conflict banner.
+- **Pin Always-on-Top (`Ctrl+Shift+A`) & System Tray (`Esc`)**: Float VMD pinned beside your terminal or IDE, and tap `Esc` anytime to tuck it into the Windows System Tray.
+- **Human -> Agent Review & Context Bridge**:
+  - Click **`+ Review`** on any heading, code block, or Mermaid diagram to anchor out-of-band review feedback (`%APPDATA%\vmd\reviews.json` — zero repo clutter).
+  - Click **`Copy Review Prompt`** (`Ctrl+Shift+R`) to paste a structured `file:line + § section + excerpt + instruction` prompt into any agent chat — or let your agent read & resolve reviews live via **`vmd mcp`** or **`vmd review --json`**.
+  - Click **`@Section`** or **`@Copy`** (`Ctrl+Shift+C`) to copy surgical section references with exact line ranges and `~token` estimates.
+- **Embedded Model Context Protocol Server (`vmd mcp`)**: Built directly into the single binary — exposes 12 structural Markdown, pure-Rust Mermaid validation, workspace search/graph, task board, and live sidecar presentation tools over JSON-RPC 2.0 stdio.
+- **Pure-Rust Native Mermaid Diagrams**: Powered by `merman` with bundled fonts — zero Node.js, zero Chromium, zero external CLIs. Features 2×/3× HiDPI rendering, 6 paired Dark/Light presets, **Full-Window Zoom Lightbox**, **1-click Copy SVG**, **Export PNG/SVG**, and raw Source toggle.
+- **VS Code Power UX & Auto-Updates**:
+  - **Command Palette (`Ctrl+Shift+P`)**, **Quick Open (`Ctrl+P` / `@heading`)**, **Floating Find (`Ctrl+F`)**, **Workspace Search (`Ctrl+Shift+F`)**, **Tasks & Review Queue**, **Clickable Links**, **Inline Local GPU Images**, and **29 live Settings (`Ctrl+,`)**.
+  - **VS Code-Style Auto-Updater**: Background checks against GitHub Releases, pure-Rust FIPS 180-4 **SHA-256 verification**, Settings gear badge, and 1-click **`↻ Restart to Update`** with full session restore.
 
 ---
 
 ## Screenshots
 
-### Pure-Rust Mermaid Diagrams (2× HiDPI, Zero External Runtimes)
+### Pure-Rust Mermaid Diagrams (2× HiDPI, Zoom Lightbox & SVG/PNG Export)
 ![VMD Pure-Rust Mermaid Diagrams](docs/screenshots/mermaid-diagrams.png)
 
 ### Split Mode with Explorer & Live Synchronized Preview
@@ -38,7 +40,7 @@
 ### Light+ Theme
 ![VMD Light+ Theme](docs/screenshots/view-light.png)
 
-### VS Code-Style Settings (`Ctrl+,`)
+### VS Code-Style Settings, Auto-Updater & MCP Config (`Ctrl+,`)
 ![VMD Settings](docs/screenshots/settings-dark.png)
 
 ---
@@ -47,20 +49,20 @@
 
 ### Option 1: Windows Installer (Recommended)
 
-Download **`VMD-Setup-<version>-x64.exe`** from the **GitHub Releases** page and run it:
+Download **`VMD-Setup-0.2.0-x64.exe`** from [**GitHub Releases**](https://github.com/ThomasRohde/vmd/releases/latest) and run it:
 
-- Installs per-user to `%LOCALAPPDATA%\Programs\VMD` (no administrator UAC required)
-- Optional **`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx` file associations** (double-click to cold-open in VMD)
+- Per-user install to `%LOCALAPPDATA%\Programs\VMD` (zero UAC prompt, automatically closes running/tray instances on upgrade)
+- Optional **`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx` file associations**
 - Optional **"Open with VMD"** right-click Explorer context menu for files and folders
-- Optional User **`PATH`** CLI launcher (`vmd` ready in PowerShell, `cmd.exe`, and agent shells)
-- Clean uninstall via Windows **Apps & Features**
+- Optional User **`PATH`** CLI & MCP launcher (`vmd` ready in PowerShell, `cmd.exe`, and agent configs)
+- Built-in **SHA-256 verified Auto-Updates** for all future releases
 
 ### Option 2: Build from Source
 
-Requires **Rust 1.100+** (and optional [NSIS](https://nsis.sourceforge.io/) to build the Windows installer):
+Requires **Rust 1.100+** (and optional [NSIS](https://nsis.sourceforge.io/) to package the Windows installer):
 
 ```powershell
-# Run tests
+# Run unit & protocol tests
 cargo test --bin vmd
 
 # Build optimized release binaries (vmd.exe + vmd-cli.exe)
@@ -72,63 +74,76 @@ cargo build --release --bins
 
 ---
 
-## Usage
+## Connecting VMD as an MCP Server (`vmd mcp`)
+
+Print a ready-to-paste MCP configuration for **Antigravity**, **Claude Code / Claude Desktop**, **Cursor**, or **VS Code** (or click **Copy MCP Config** inside VMD Settings):
 
 ```powershell
-# Resume previous session (or Welcome screen on first launch)
-vmd
-
-# Cold-open a single Markdown file directly in View mode
-vmd examples\showcase.md
-
-# Open in Split or Edit mode with explicit overrides
-vmd examples\showcase.md --mode split --theme dark --sidebar open
-
-# Open Settings directly
-vmd --settings
-
-# Open a folder with Explorer expanded
-vmd .
+vmd mcp-config
 ```
+
+```json
+{
+  "mcpServers": {
+    "vmd": {
+      "command": "vmd",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Exposed MCP Tools (12 Tools + 2 Live Resources)
+
+| MCP Tool | Purpose |
+| :--- | :--- |
+| `vmd_active_context` | Inspect what the human currently has open in VMD (active file, section in viewport, tabs, pending human review comments) |
+| `vmd_present` | Open or scroll to a specific file/section/line in the human's live VMD sidecar window (`focus: false` keeps terminal focus) |
+| `vmd_context_pack` | Generate a token-budgeted workspace doc map (`AGENTS.md`, `CLAUDE.md`, `PLAN.md`, `SPEC.md`, `README.md`, outlines & open tasks) |
+| `vmd_read_section` | Read a single heading section by title or slug (saves 80–95% of tokens vs full-file reads) |
+| `vmd_write_section` | Surgical AST-safe section mutation (`replace`, `append`, `prepend`, `insert_after`, `delete`) |
+| `vmd_manage_tasks` | List, `check`, `uncheck`, `toggle`, or `add` GFM `- [ ]` checklist tasks across a file or workspace |
+| `vmd_frontmatter` | Read, `set`, or `delete` YAML frontmatter metadata cleanly |
+| `vmd_search` | Heading-scoped Markdown search returning hits with `H1 › H2 › H3` section breadcrumbs |
+| `vmd_graph` | Workspace Markdown link graph, broken doc links, orphans, and ready-to-render Mermaid diagram |
+| `vmd_validate` | Lint relative links, heading anchors, and compile-verify every Mermaid diagram in pure Rust |
+| `vmd_inspect` | Full document AST summary (frontmatter, word/line/token counts, headings, diagrams, code blocks, tasks) |
+| `vmd_resolve_review` | Mark human review comments resolved and live-refresh the VMD sidecar UI |
 
 ---
 
-## Agent & Automation CLI
+## Agent & Sidecar CLI Reference
 
-Every CLI subcommand executes headlessly **before** initializing GPUI/GPU, supports `--json` for structured output, accepts `-` for stdin, and returns deterministic exit codes (`0` = ok, `1` = validation/error, `2` = usage error).
+Every headless subcommand runs **before** initializing GPUI/GPU, supports `--json` and `-` stdin, and returns deterministic exit codes (`0` = ok, `1` = validation/runtime error, `2` = usage error).
 
 ```powershell
-# Machine-readable CLI schema for agent tool discovery
-vmd help --json
+# Drive or query the live VMD sidecar window (<2ms localhost IPC)
+vmd present docs\architecture.md --section "token-refresh" --follow --pin --no-focus
+vmd status --json
 
-# Full document metadata: frontmatter, stats, headings, diagrams, code blocks, links, tasks
+# Read, export as agent prompt, or resolve human review annotations
+vmd review --prompt
+vmd review --resolve 1 --json
+
+# Token-budgeted workspace doc map, heading-scoped search & knowledge graph
+vmd context . --budget 4000 --json
+vmd search . "mermaid" --json
+vmd graph . --mermaid
+
+# Surgical AST-safe section, frontmatter & repo-wide task mutations
+vmd section PLAN.md "Phase 2" --append "- [ ] Add integration benchmarks" --json
+vmd frontmatter SPEC.md --set status=approved --set owner=thomas --json
+vmd tasks . --todo-only --json
+vmd tasks PLAN.md --check 0 --json
+
+# Structural inspection, pure-Rust Mermaid validation & headless PNG/SVG rendering
 vmd inspect README.md --json
-
-# Fast heading outline with slugs and line numbers
-vmd outline examples\showcase.md --max-depth 3 --json
-
-# Surgically extract a single section by heading title or slug
-vmd section examples\showcase.md "architecture-overview" --json
-
-# Lint Markdown links, heading anchors & render-verify every Mermaid diagram in pure Rust
 vmd validate . --strict --json
+vmd render-diagram examples\showcase.md --all --out .\diagrams --format png --scale 2.0 --json
 
-# Headlessly render Mermaid diagrams to crisp 2x PNG or SVG (from .md, .mmd, or stdin)
-vmd render-diagram examples\showcase.md --all --out .\diagrams --format png --theme dark --json
-vmd render-diagram examples\showcase.md --index 0 --format svg
-
-# List or surgically toggle GFM checklist items
-vmd tasks examples\showcase.md --json
-vmd tasks examples\showcase.md --toggle 5 --json
-
-# Extract structured frontmatter, code blocks, tables, links, or Mermaid sources
-vmd query examples\showcase.md --code --lang rust --json
-vmd query examples\showcase.md --tables --json
-vmd query examples\showcase.md --diagrams --json
-
-# Inspect or manage VMD history and settings
-vmd history --json
-vmd settings --json
+# Self-update from GitHub Releases with SHA-256 verification
+vmd update --check --json
+vmd help --json
 ```
 
 ---
@@ -137,34 +152,30 @@ vmd settings --json
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Ctrl+E` | Toggle View / Edit mode |
-| `Ctrl+\` | Toggle Split mode (Editor + live Preview) |
+| `Ctrl+P` | Quick Open Markdown files (or type `@` for headings, `>` for commands) |
+| `Ctrl+Shift+P` / `F1` | Open Command Palette |
+| `Ctrl+G` | Go to Heading in active document (`@`) |
+| `Ctrl+F` / `F3` / `Shift+F3` | Find in rendered View / Split document |
+| `Ctrl+Shift+F` | Search across workspace Markdown files with heading breadcrumbs |
+| `Ctrl+Shift+L` | Toggle **Follow Agent** live auto-scroll |
+| `Ctrl+Shift+A` | Toggle **Pin Window Always-on-Top** |
+| `Alt+Down` / `Alt+Up` | Jump to Next / Previous external live-reloaded block |
+| `Ctrl+Shift+C` | Copy active document as `@file` context for AI agent |
+| `Ctrl+Shift+R` | Copy queued human review comments as structured agent prompt |
+| `Ctrl+E` / `Ctrl+\` | Toggle View / Edit mode, or Split mode |
 | `Ctrl+1` / `2` / `3` | Switch directly to View / Split / Edit |
-| `Ctrl+B` | Toggle Explorer sidebar (lazy-loads parent folder) |
-| `Ctrl+O` | Open Markdown file(s) |
-| `Ctrl+Shift+O` | Open folder in Explorer |
-| `Ctrl+S` | Save (or Save As for untitled documents) |
-| `Ctrl+N` | New Markdown tab |
-| `Ctrl+W` | Close active tab |
-| `Ctrl+Tab` | Switch to next tab |
-| `Ctrl+,` | Open / close VS Code-style Settings (`settings.json`) |
+| `Ctrl+B` | Toggle Primary Sidebar |
+| `Ctrl+O` / `Ctrl+Shift+O` | Open Markdown file(s) / Open folder |
+| `Ctrl+S` / `Ctrl+N` / `Ctrl+W` | Save / New tab / Close tab |
+| `Ctrl+,` | Open VS Code-style Settings & Auto-Updater (`settings.json`) |
 | `Ctrl+Shift+T` | Toggle Dark+ / Light+ theme |
-| `Esc` | Close Settings, or minimize VMD to Windows System Tray |
+| `Esc` | Close Lightbox / Palette / Review / Find / Settings, or minimize to System Tray |
 
 ---
 
 ## Versioning & Releases
 
-VMD follows [Semantic Versioning](https://semver.org/) (`vMAJOR.MINOR.PATCH`) and [Keep a Changelog](CHANGELOG.md).
-
-To cut a new release:
-
-```powershell
-# Bump version in Cargo.toml, installer/vmd.nsi & CHANGELOG.md, run tests, build installer & tag
-.\scripts\release.ps1 -Bump minor -Tag -Push
-```
-
-Pushing a `vX.Y.Z` tag automatically triggers [.github/workflows/release.yml](.github/workflows/release.yml), which builds the Windows installer, computes `SHA256SUMS.txt`, extracts release notes from [CHANGELOG.md](CHANGELOG.md), and publishes the GitHub Release.
+VMD follows [Semantic Versioning](https://semver.org/) (`vMAJOR.MINOR.PATCH`) and [Keep a Changelog](CHANGELOG.md). Pushing a `vX.Y.Z` tag triggers [.github/workflows/release.yml](.github/workflows/release.yml), which builds the NSIS installer, generates `SHA256SUMS.txt`, extracts release notes from [CHANGELOG.md](CHANGELOG.md), and publishes the GitHub Release consumed by VMD's auto-updater.
 
 ---
 

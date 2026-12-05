@@ -1,0 +1,1147 @@
+//! Surgical AST-aware Markdown mutations and workspace knowledge intelligence.
+//!
+//! Shared across the headless CLI (`src/cli.rs`), embedded MCP server (`src/mcp.rs`),
+//! and live GPUI workspace (`src/app.rs`).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::cli::heading_slug;
+use crate::markdown::{Block, BlockKind, Inline, MarkdownDocument, parse_markdown};
+use crate::state::normalize_path;
+
+/// Fast, reliable token estimate for Markdown & code (~4 chars per token).
+pub fn approx_tokens(text: &str) -> usize {
+    let chars = text.chars().count();
+    chars.div_ceil(4)
+}
+
+pub fn byte_offset_to_line(content: &str, byte_offset: usize) -> usize {
+    let clamped = byte_offset.min(content.len());
+    content[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+fn detect_newline(content: &str) -> &'static str {
+    if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+fn normalize_newlines(text: &str, nl: &str) -> String {
+    let unix = text.replace("\r\n", "\n");
+    if nl == "\r\n" {
+        unix.replace('\n', "\r\n")
+    } else {
+        unix
+    }
+}
+
+// ============================================================================
+// 1. Surgical AST-Aware Section Mutations
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub enum SectionWriteOp {
+    /// Replace the body (or full heading + body if replacement starts with `#`) of the section.
+    Replace(String),
+    /// Append Markdown at the end of the section (before the next sibling/parent heading).
+    Append(String),
+    /// Prepend Markdown right below the section's heading line.
+    Prepend(String),
+    /// Insert a new sibling section/block immediately after the entire target section.
+    InsertAfter(String),
+    /// Delete the target section cleanly.
+    Delete,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SectionMutationOutcome {
+    pub operation: &'static str,
+    pub heading: String,
+    pub level: u8,
+    pub old_start_line: usize,
+    pub old_end_line: usize,
+    pub new_lines_total: usize,
+    pub approx_tokens_total: usize,
+}
+
+pub fn find_heading_index(doc: &MarkdownDocument, query: &str) -> Option<usize> {
+    let q_lower = query.trim().to_ascii_lowercase();
+    let q_slug = heading_slug(query);
+    doc.headings
+        .iter()
+        .position(|h| h.text.to_ascii_lowercase() == q_lower || heading_slug(&h.text) == q_slug)
+        .or_else(|| {
+            doc.headings
+                .iter()
+                .position(|h| h.text.to_ascii_lowercase().contains(&q_lower))
+        })
+}
+
+pub fn mutate_section(
+    content: &str,
+    heading_query: &str,
+    op: SectionWriteOp,
+) -> Result<(String, SectionMutationOutcome), String> {
+    let doc = parse_markdown(content);
+    let Some(matched_idx) = find_heading_index(&doc, heading_query) else {
+        return Err(format!("no heading found matching `{heading_query}`"));
+    };
+
+    let nl = detect_newline(content);
+    let target = &doc.headings[matched_idx];
+    let sec_start = target.source_range.start.min(content.len());
+    let heading_line_end = content[sec_start..]
+        .find('\n')
+        .map(|off| sec_start + off + 1)
+        .unwrap_or(content.len());
+
+    let sec_end = doc.headings[matched_idx + 1..]
+        .iter()
+        .find(|h| h.level <= target.level)
+        .map(|h| h.source_range.start.min(content.len()))
+        .unwrap_or(content.len());
+
+    let old_start_line = byte_offset_to_line(content, sec_start);
+    let trimmed_slice_len = content[sec_start..sec_end].trim_end().len();
+    let old_end_line = byte_offset_to_line(content, sec_start + trimmed_slice_len);
+
+    let (updated, op_name) = match op {
+        SectionWriteOp::Replace(raw_body) => {
+            let clean = normalize_newlines(raw_body.trim(), nl);
+            let starts_with_heading = clean.trim_start().starts_with('#');
+            let mut out = String::with_capacity(content.len() + clean.len() + 8);
+            if starts_with_heading {
+                out.push_str(&content[..sec_start]);
+                out.push_str(&clean);
+            } else {
+                out.push_str(&content[..heading_line_end]);
+                out.push_str(nl);
+                if !clean.is_empty() {
+                    out.push_str(&clean);
+                }
+            }
+            if sec_end < content.len() {
+                out.push_str(nl);
+                out.push_str(nl);
+                out.push_str(content[sec_end..].trim_start_matches(['\r', '\n']));
+            } else {
+                out.push_str(nl);
+            }
+            (out, "replace")
+        }
+        SectionWriteOp::Append(extra) => {
+            let clean = normalize_newlines(extra.trim(), nl);
+            let existing = content[sec_start..sec_end].trim_end_matches(['\r', '\n']);
+            let mut out = String::with_capacity(content.len() + clean.len() + 8);
+            out.push_str(&content[..sec_start]);
+            out.push_str(existing);
+            if !clean.is_empty() {
+                out.push_str(nl);
+                out.push_str(nl);
+                out.push_str(&clean);
+            }
+            if sec_end < content.len() {
+                out.push_str(nl);
+                out.push_str(nl);
+                out.push_str(content[sec_end..].trim_start_matches(['\r', '\n']));
+            } else {
+                out.push_str(nl);
+            }
+            (out, "append")
+        }
+        SectionWriteOp::Prepend(extra) => {
+            let clean = normalize_newlines(extra.trim(), nl);
+            let body_rest = content[heading_line_end..sec_end].trim_matches(['\r', '\n']);
+            let mut out = String::with_capacity(content.len() + clean.len() + 8);
+            out.push_str(&content[..heading_line_end]);
+            if !clean.is_empty() {
+                out.push_str(nl);
+                out.push_str(&clean);
+            }
+            if !body_rest.is_empty() {
+                out.push_str(nl);
+                out.push_str(nl);
+                out.push_str(body_rest);
+            }
+            if sec_end < content.len() {
+                out.push_str(nl);
+                out.push_str(nl);
+                out.push_str(content[sec_end..].trim_start_matches(['\r', '\n']));
+            } else {
+                out.push_str(nl);
+            }
+            (out, "prepend")
+        }
+        SectionWriteOp::InsertAfter(extra) => {
+            let clean = normalize_newlines(extra.trim(), nl);
+            let existing = content[sec_start..sec_end].trim_end_matches(['\r', '\n']);
+            let mut out = String::with_capacity(content.len() + clean.len() + 8);
+            out.push_str(&content[..sec_start]);
+            out.push_str(existing);
+            if !clean.is_empty() {
+                out.push_str(nl);
+                out.push_str(nl);
+                out.push_str(&clean);
+            }
+            if sec_end < content.len() {
+                out.push_str(nl);
+                out.push_str(nl);
+                out.push_str(content[sec_end..].trim_start_matches(['\r', '\n']));
+            } else {
+                out.push_str(nl);
+            }
+            (out, "insert_after")
+        }
+        SectionWriteOp::Delete => {
+            let before = content[..sec_start].trim_end_matches(['\r', '\n']);
+            let after = content[sec_end..].trim_start_matches(['\r', '\n']);
+            let mut out = String::with_capacity(content.len());
+            if !before.is_empty() {
+                out.push_str(before);
+                if !after.is_empty() {
+                    out.push_str(nl);
+                    out.push_str(nl);
+                    out.push_str(after);
+                } else {
+                    out.push_str(nl);
+                }
+            } else if !after.is_empty() {
+                out.push_str(after);
+            }
+            (out, "delete")
+        }
+    };
+
+    let outcome = SectionMutationOutcome {
+        operation: op_name,
+        heading: target.text.clone(),
+        level: target.level,
+        old_start_line,
+        old_end_line,
+        new_lines_total: updated.lines().count(),
+        approx_tokens_total: approx_tokens(&updated),
+    };
+    Ok((updated, outcome))
+}
+
+// ============================================================================
+// 2. YAML Frontmatter Surgical Mutations
+// ============================================================================
+
+/// Parses and mutates top-of-file YAML frontmatter cleanly while preserving key order.
+pub fn mutate_frontmatter(
+    content: &str,
+    sets: &[(String, String)],
+    deletes: &[String],
+) -> (String, Vec<(String, String)>) {
+    let nl = detect_newline(content);
+    let (mut entries, body_rest) = split_frontmatter_entries(content);
+
+    for del in deletes {
+        entries.retain(|(k, _)| !k.eq_ignore_ascii_case(del.trim()));
+    }
+    for (k, v) in sets {
+        let key_trimmed = k.trim().to_string();
+        let val_trimmed = v.trim().to_string();
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|(ek, _)| ek.eq_ignore_ascii_case(&key_trimmed))
+        {
+            existing.1 = val_trimmed;
+        } else {
+            entries.push((key_trimmed, val_trimmed));
+        }
+    }
+
+    if entries.is_empty() {
+        let trimmed_body = body_rest.trim_start_matches(['\r', '\n']).to_string();
+        return (trimmed_body, entries);
+    }
+
+    let mut out = String::new();
+    out.push_str("---");
+    out.push_str(nl);
+    for (k, v) in &entries {
+        out.push_str(k);
+        out.push_str(": ");
+        out.push_str(v);
+        out.push_str(nl);
+    }
+    out.push_str("---");
+    out.push_str(nl);
+    let clean_body = body_rest.trim_start_matches(['\r', '\n']);
+    if !clean_body.is_empty() {
+        out.push_str(nl);
+        out.push_str(clean_body);
+    }
+    (out, entries)
+}
+
+fn split_frontmatter_entries(content: &str) -> (Vec<(String, String)>, &str) {
+    let stripped = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let after_open = if let Some(s) = stripped.strip_prefix("---\r\n") {
+        s
+    } else if let Some(s) = stripped.strip_prefix("---\n") {
+        s
+    } else {
+        return (Vec::new(), content);
+    };
+
+    let mut offset = 0usize;
+    let mut entries = Vec::new();
+    for line in after_open.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        offset += line.len();
+        if trimmed == "---" || trimmed == "..." {
+            return (entries, &after_open[offset..]);
+        }
+        let t = trimmed.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            let key = k.trim();
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            if !key.is_empty() {
+                entries.push((key.to_string(), val.to_string()));
+            }
+        }
+    }
+    (Vec::new(), content)
+}
+
+// ============================================================================
+// 3. Single-File & Workspace-Wide Task Management
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceTaskItem {
+    pub file: String,
+    pub index_in_file: usize,
+    pub line: usize,
+    pub section: Option<String>,
+    pub checked: bool,
+    pub text: String,
+    #[serde(skip)]
+    pub source_range: std::ops::Range<usize>,
+}
+
+pub fn extract_file_tasks(file_label: &str, content: &str, doc: &MarkdownDocument) -> Vec<WorkspaceTaskItem> {
+    let mut items = Vec::new();
+    collect_tasks_in_blocks(&doc.blocks, file_label, content, &doc.headings, &mut items);
+    items
+}
+
+fn enclosing_heading_for_byte(doc_headings: &[crate::markdown::HeadingOutline], byte_pos: usize) -> Option<String> {
+    let mut stack: Vec<(u8, &str)> = Vec::new();
+    for h in doc_headings {
+        if h.source_range.start > byte_pos {
+            break;
+        }
+        while stack.last().is_some_and(|(lvl, _)| *lvl >= h.level) {
+            stack.pop();
+        }
+        stack.push((h.level, h.text.as_str()));
+    }
+    if stack.is_empty() {
+        None
+    } else {
+        Some(
+            stack
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect::<Vec<_>>()
+                .join(" › "),
+        )
+    }
+}
+
+fn collect_tasks_in_blocks(
+    blocks: &[Block],
+    file_label: &str,
+    content: &str,
+    headings: &[crate::markdown::HeadingOutline],
+    out: &mut Vec<WorkspaceTaskItem>,
+) {
+    for block in blocks {
+        match &block.kind {
+            BlockKind::List { items, .. } => {
+                for item in items {
+                    if let Some(checked) = item.checked {
+                        let idx = out.len();
+                        let line = byte_offset_to_line(content, item.source_range.start);
+                        let section = enclosing_heading_for_byte(headings, item.source_range.start);
+                        let text = extract_first_block_text(&item.blocks);
+                        out.push(WorkspaceTaskItem {
+                            file: file_label.to_string(),
+                            index_in_file: idx,
+                            line,
+                            section,
+                            checked,
+                            text,
+                            source_range: item.source_range.clone(),
+                        });
+                    }
+                    collect_tasks_in_blocks(&item.blocks, file_label, content, headings, out);
+                }
+            }
+            BlockKind::BlockQuote(children) | BlockKind::Alert { blocks: children, .. } => {
+                collect_tasks_in_blocks(children, file_label, content, headings, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_first_block_text(blocks: &[Block]) -> String {
+    for b in blocks {
+        match &b.kind {
+            BlockKind::Paragraph(inlines) | BlockKind::Heading { inlines, .. } => {
+                return Inline::plain_text(inlines).trim().to_string();
+            }
+            _ => {}
+        }
+    }
+    String::new()
+}
+
+/// Sets or toggles task #`task_index` in `content`. `desired = None` toggles; `Some(true)` checks; `Some(false)` unchecks.
+pub fn set_task_state_in_content(
+    file_label: &str,
+    content: &str,
+    task_index: usize,
+    desired: Option<bool>,
+) -> Result<(String, WorkspaceTaskItem), String> {
+    let doc = parse_markdown(content);
+    let tasks = extract_file_tasks(file_label, content, &doc);
+    let Some(target) = tasks.get(task_index) else {
+        return Err(format!(
+            "task index {task_index} out of bounds (file has {} tasks)",
+            tasks.len()
+        ));
+    };
+
+    let target_checked = desired.unwrap_or(!target.checked);
+    if target_checked == target.checked {
+        return Ok((content.to_string(), target.clone()));
+    }
+
+    let updated = crate::markdown::toggle_task_checkbox(content, target.source_range.clone())
+        .ok_or_else(|| format!("unable to locate checkbox marker for task #{task_index}"))?;
+    let mut updated_item = target.clone();
+    updated_item.checked = target_checked;
+    Ok((updated, updated_item))
+}
+
+/// Appends `- [ ] <task_text>` either under a specific heading section or at the end of the file.
+pub fn add_task_to_content(
+    content: &str,
+    task_text: &str,
+    under_heading: Option<&str>,
+) -> Result<String, String> {
+    let nl = detect_newline(content);
+    let clean_task = format!("- [ ] {}", task_text.trim());
+
+    if let Some(heading_query) = under_heading {
+        let doc = parse_markdown(content);
+        let Some(matched_idx) = find_heading_index(&doc, heading_query) else {
+            return Err(format!("no heading found matching `{heading_query}`"));
+        };
+        let target = &doc.headings[matched_idx];
+        let sec_start = target.source_range.start.min(content.len());
+        let sec_end = doc.headings[matched_idx + 1..]
+            .iter()
+            .find(|h| h.level <= target.level)
+            .map(|h| h.source_range.start.min(content.len()))
+            .unwrap_or(content.len());
+
+        let existing = content[sec_start..sec_end].trim_end_matches(['\r', '\n']);
+        let last_line = existing.lines().last().unwrap_or("").trim_start();
+        let sep = if last_line.starts_with("- [") || last_line.starts_with("* [") {
+            nl.to_string()
+        } else {
+            format!("{nl}{nl}")
+        };
+
+        let mut out = String::with_capacity(content.len() + clean_task.len() + 8);
+        out.push_str(&content[..sec_start]);
+        out.push_str(existing);
+        out.push_str(&sep);
+        out.push_str(&clean_task);
+        if sec_end < content.len() {
+            out.push_str(nl);
+            out.push_str(nl);
+            out.push_str(content[sec_end..].trim_start_matches(['\r', '\n']));
+        } else {
+            out.push_str(nl);
+        }
+        Ok(out)
+    } else {
+        let trimmed = content.trim_end_matches(['\r', '\n']);
+        let last_line = trimmed.lines().last().unwrap_or("").trim_start();
+        let mut out = trimmed.to_string();
+        if !out.is_empty() {
+            out.push_str(nl);
+            if !(last_line.starts_with("- [") || last_line.starts_with("* [")) {
+                out.push_str(nl);
+            }
+        }
+        out.push_str(&clean_task);
+        out.push_str(nl);
+        Ok(out)
+    }
+}
+
+pub fn collect_workspace_markdown_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if root.is_file() {
+        out.push(root.to_path_buf());
+        return out;
+    }
+    walk_md_dir(root, &mut out);
+    out.sort();
+    out
+}
+
+fn walk_md_dir(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.')
+            || matches!(
+                name,
+                "target" | "node_modules" | "dist" | "build" | ".git" | "__pycache__" | "vendor"
+            )
+        {
+            continue;
+        }
+        if path.is_dir() {
+            walk_md_dir(&path, out);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "md" | "markdown" | "mdown" | "mkd" | "mdx"
+                )
+            })
+        {
+            out.push(path);
+        }
+    }
+}
+
+pub fn collect_tasks_across_target(target: &Path, todo_only: bool) -> Vec<WorkspaceTaskItem> {
+    let files = collect_workspace_markdown_files(target);
+    let base = if target.is_dir() {
+        Some(target)
+    } else {
+        target.parent()
+    };
+    let mut all = Vec::new();
+    for file in files {
+        let Ok(content) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let label = relative_display(&file, base);
+        let doc = parse_markdown(&content);
+        for item in extract_file_tasks(&label, &content, &doc) {
+            if !todo_only || !item.checked {
+                all.push(item);
+            }
+        }
+    }
+    all
+}
+
+pub fn relative_display(path: &Path, base: Option<&Path>) -> String {
+    if let Some(b) = base
+        && let Ok(rel) = path.strip_prefix(b)
+        && !rel.as_os_str().is_empty()
+    {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    path.to_string_lossy().to_string()
+}
+
+// ============================================================================
+// 4. Heading-Scoped Workspace Markdown Search
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHit {
+    pub file: String,
+    pub abs_path: PathBuf,
+    pub line: usize,
+    pub breadcrumb: String,
+    pub heading_slug: Option<String>,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceSearchReport {
+    pub query: String,
+    pub files_scanned: usize,
+    pub total_matches: usize,
+    pub truncated: bool,
+    pub hits: Vec<SearchHit>,
+}
+
+pub fn search_markdown(target: &Path, query: &str, max_results: usize) -> WorkspaceSearchReport {
+    let trimmed_q = query.trim();
+    if trimmed_q.is_empty() {
+        return WorkspaceSearchReport {
+            query: String::new(),
+            files_scanned: 0,
+            total_matches: 0,
+            truncated: false,
+            hits: Vec::new(),
+        };
+    }
+
+    let terms: Vec<String> = trimmed_q
+        .split_whitespace()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let files = collect_workspace_markdown_files(target);
+    let base = if target.is_dir() {
+        Some(target)
+    } else {
+        target.parent()
+    };
+
+    let mut hits = Vec::new();
+    let mut total_matches = 0usize;
+
+    for file in &files {
+        let Ok(content) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let content_lower = content.to_ascii_lowercase();
+        if !terms.iter().all(|t| content_lower.contains(t)) {
+            continue;
+        }
+
+        let doc = parse_markdown(&content);
+        let rel = relative_display(file, base);
+        let abs = normalize_path(file);
+
+        let mut byte_cursor = 0usize;
+        for (line_idx, raw_line) in content.split_inclusive('\n').enumerate() {
+            let line_start = byte_cursor;
+            byte_cursor += raw_line.len();
+            let line_clean = raw_line.trim();
+            if line_clean.is_empty() {
+                continue;
+            }
+            let lower = line_clean.to_ascii_lowercase();
+            if terms.iter().any(|t| lower.contains(t)) {
+                total_matches += 1;
+                if hits.len() < max_results {
+                    let breadcrumb = enclosing_heading_for_byte(&doc.headings, line_start)
+                        .unwrap_or_else(|| "(Top of document)".to_string());
+                    let slug = doc
+                        .headings
+                        .iter()
+                        .rfind(|h| h.source_range.start <= line_start)
+                        .map(|h| heading_slug(&h.text));
+                    let snippet = crate::state::review::compact_excerpt(line_clean, 140);
+                    hits.push(SearchHit {
+                        file: rel.clone(),
+                        abs_path: abs.clone(),
+                        line: line_idx + 1,
+                        breadcrumb,
+                        heading_slug: slug,
+                        snippet,
+                    });
+                }
+            }
+        }
+    }
+
+    WorkspaceSearchReport {
+        query: trimmed_q.to_string(),
+        files_scanned: files.len(),
+        total_matches,
+        truncated: total_matches > hits.len(),
+        hits,
+    }
+}
+
+// ============================================================================
+// 5. Workspace Markdown Link & Knowledge Graph
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphNode {
+    pub id: String,
+    pub file: String,
+    pub title: String,
+    pub words: usize,
+    pub approx_tokens: usize,
+    pub headings: usize,
+    pub diagrams: usize,
+    pub tasks_todo: usize,
+    pub tasks_done: usize,
+    pub inbound_links: usize,
+    pub outbound_links: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+    pub anchor: Option<String>,
+    pub broken: bool,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceGraphReport {
+    pub root: String,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub orphan_files: Vec<String>,
+    pub broken_edges: usize,
+}
+
+impl WorkspaceGraphReport {
+    pub fn to_mermaid_flowchart(&self) -> String {
+        let mut m = String::from("flowchart LR\n");
+        let mut id_map = HashMap::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            let m_id = format!("D{i}");
+            id_map.insert(n.file.clone(), m_id.clone());
+            let safe_label = n.file.replace('"', "'");
+            m.push_str(&format!(
+                "    {m_id}[\"{safe_label}\\n({} tok)\"]\n",
+                n.approx_tokens
+            ));
+        }
+        let mut seen_pairs = HashSet::new();
+        for edge in &self.edges {
+            let from_id = id_map.get(&edge.from).cloned().unwrap_or_else(|| "EXT".to_string());
+            if let Some(to_id) = id_map.get(&edge.to) {
+                if seen_pairs.insert((from_id.clone(), to_id.clone(), edge.broken)) {
+                    if edge.broken {
+                        m.push_str(&format!("    {from_id} -. broken .-> {to_id}\n"));
+                    } else {
+                        m.push_str(&format!("    {from_id} --> {to_id}\n"));
+                    }
+                }
+            } else if edge.broken {
+                let miss_id = format!("M{}", seen_pairs.len());
+                let safe_to = edge.to.replace('"', "'");
+                if seen_pairs.insert((from_id.clone(), safe_to.clone(), true)) {
+                    m.push_str(&format!("    {miss_id}([\"{safe_to} (missing)\"])\n"));
+                    m.push_str(&format!("    {from_id} -. broken .-> {miss_id}\n"));
+                }
+            }
+        }
+        m
+    }
+}
+
+pub fn build_markdown_graph(root: &Path) -> WorkspaceGraphReport {
+    let norm_root = normalize_path(root);
+    let base = if norm_root.is_dir() {
+        norm_root.as_path()
+    } else {
+        norm_root.parent().unwrap_or(norm_root.as_path())
+    };
+    let files = collect_workspace_markdown_files(&norm_root);
+
+    let mut path_to_rel: HashMap<PathBuf, String> = HashMap::new();
+    let mut node_map: BTreeMap<String, GraphNode> = BTreeMap::new();
+    let mut raw_links_per_file: Vec<(String, PathBuf, Vec<(String, usize)>)> = Vec::new();
+
+    for file in &files {
+        let norm = normalize_path(file);
+        let rel = relative_display(&norm, Some(base));
+        path_to_rel.insert(norm.clone(), rel.clone());
+
+        let Ok(content) = std::fs::read_to_string(&norm) else {
+            continue;
+        };
+        let doc = parse_markdown(&content);
+        let title = doc
+            .headings
+            .first()
+            .map(|h| h.text.clone())
+            .unwrap_or_else(|| rel.clone());
+        let tasks = extract_file_tasks(&rel, &content, &doc);
+        let tasks_done = tasks.iter().filter(|t| t.checked).count();
+        let tasks_todo = tasks.len().saturating_sub(tasks_done);
+
+        let mut links = Vec::new();
+        collect_block_links(&doc.blocks, &content, &mut links);
+        raw_links_per_file.push((rel.clone(), norm, links));
+
+        node_map.insert(
+            rel.clone(),
+            GraphNode {
+                id: heading_slug(&rel),
+                file: rel,
+                title,
+                words: doc.stats.words,
+                approx_tokens: approx_tokens(&content),
+                headings: doc.headings.len(),
+                diagrams: doc.stats.diagram_count,
+                tasks_todo,
+                tasks_done,
+                inbound_links: 0,
+                outbound_links: 0,
+            },
+        );
+    }
+
+    let mut edges = Vec::new();
+    let mut inbound_counts: HashMap<String, usize> = HashMap::new();
+    let mut outbound_counts: HashMap<String, usize> = HashMap::new();
+
+    for (from_rel, from_abs, links) in raw_links_per_file {
+        let parent = from_abs.parent().unwrap_or(base);
+        for (url, line) in links {
+            let trimmed = url.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("http://")
+                || trimmed.starts_with("https://")
+                || trimmed.starts_with("mailto:")
+                || trimmed.starts_with("data:")
+            {
+                continue;
+            }
+            let (file_part, anchor_part) = match trimmed.split_once('#') {
+                Some((f, a)) => (f, Some(a.to_string())),
+                None => (trimmed, None),
+            };
+            let file_clean = file_part.split('?').next().unwrap_or(file_part);
+            if file_clean.is_empty() {
+                continue;
+            }
+            let candidate = parent.join(file_clean);
+            let ext_is_md = Path::new(file_clean)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "md" | "markdown" | "mdown" | "mkd" | "mdx"
+                    )
+                });
+            if !ext_is_md && !candidate.exists() {
+                continue;
+            }
+            if !ext_is_md {
+                continue;
+            }
+
+            let broken = !candidate.exists();
+            let to_rel = if !broken {
+                let norm_cand = normalize_path(&candidate);
+                path_to_rel
+                    .get(&norm_cand)
+                    .cloned()
+                    .unwrap_or_else(|| relative_display(&norm_cand, Some(base)))
+            } else {
+                relative_display(&candidate, Some(base))
+            };
+
+            *outbound_counts.entry(from_rel.clone()).or_insert(0) += 1;
+            if !broken {
+                *inbound_counts.entry(to_rel.clone()).or_insert(0) += 1;
+            }
+            edges.push(GraphEdge {
+                from: from_rel.clone(),
+                to: to_rel,
+                anchor: anchor_part,
+                broken,
+                line,
+            });
+        }
+    }
+
+    let mut nodes: Vec<GraphNode> = node_map.into_values().collect();
+    for n in &mut nodes {
+        n.inbound_links = inbound_counts.get(&n.file).copied().unwrap_or(0);
+        n.outbound_links = outbound_counts.get(&n.file).copied().unwrap_or(0);
+    }
+
+    let orphan_files: Vec<String> = nodes
+        .iter()
+        .filter(|n| {
+            n.inbound_links == 0
+                && n.outbound_links == 0
+                && !n.file.eq_ignore_ascii_case("README.md")
+        })
+        .map(|n| n.file.clone())
+        .collect();
+    let broken_edges = edges.iter().filter(|e| e.broken).count();
+
+    WorkspaceGraphReport {
+        root: norm_root.to_string_lossy().to_string(),
+        nodes,
+        edges,
+        orphan_files,
+        broken_edges,
+    }
+}
+
+fn collect_block_links(blocks: &[Block], content: &str, out: &mut Vec<(String, usize)>) {
+    for b in blocks {
+        let line = byte_offset_to_line(content, b.source_range.start);
+        match &b.kind {
+            BlockKind::Heading { inlines, .. } | BlockKind::Paragraph(inlines) => {
+                collect_inlines_links(inlines, line, out);
+            }
+            BlockKind::BlockQuote(children) | BlockKind::Alert { blocks: children, .. } => {
+                collect_block_links(children, content, out);
+            }
+            BlockKind::List { items, .. } => {
+                for item in items {
+                    collect_block_links(&item.blocks, content, out);
+                }
+            }
+            BlockKind::Table(t) => {
+                for h in &t.headers {
+                    collect_inlines_links(h, line, out);
+                }
+                for row in &t.rows {
+                    for cell in row {
+                        collect_inlines_links(cell, line, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_inlines_links(inlines: &[Inline], line: usize, out: &mut Vec<(String, usize)>) {
+    for inline in inlines {
+        match inline {
+            Inline::Link { url, children, .. } => {
+                out.push((url.clone(), line));
+                collect_inlines_links(children, line, out);
+            }
+            Inline::Strong(c) | Inline::Emphasis(c) | Inline::Strikethrough(c) => {
+                collect_inlines_links(c, line, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+// ============================================================================
+// 6. Token-Budgeted Agent Context Pack (`vmd context`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextDocSummary {
+    pub file: String,
+    pub role: &'static str,
+    pub approx_tokens: usize,
+    pub frontmatter: Option<Vec<(String, String)>>,
+    pub outline: Vec<ContextHeadingSummary>,
+    pub open_tasks: Vec<String>,
+    pub diagrams: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextHeadingSummary {
+    pub level: u8,
+    pub text: String,
+    pub slug: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextPackReport {
+    pub root: String,
+    pub token_budget: usize,
+    pub pack_approx_tokens: usize,
+    pub total_repo_doc_tokens: usize,
+    pub total_markdown_files: usize,
+    pub open_tasks_total: usize,
+    pub documents: Vec<ContextDocSummary>,
+}
+
+fn classify_doc_priority(rel_path: &str) -> (u8, &'static str) {
+    let lower = rel_path.to_ascii_lowercase();
+    let base = Path::new(&lower)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&lower);
+    match base {
+        "agents.md" | "claude.md" | "gemini.md" | "copilot-instructions.md" => (0, "agent-rules"),
+        "plan.md" | "implementation_plan.md" | "spec.md" | "rfc.md" => (1, "active-spec"),
+        "tasks.md" | "todo.md" | "roadmap.md" => (2, "task-board"),
+        "architecture.md" | "design.md" => (3, "architecture"),
+        "readme.md" => {
+            if !lower.contains('/') {
+                (4, "root-readme")
+            } else {
+                (7, "module-readme")
+            }
+        }
+        "contributing.md" => (6, "contributing"),
+        "changelog.md" => (8, "changelog"),
+        _ if lower.starts_with("docs/") || lower.contains("/adr") => (5, "documentation"),
+        _ => (9, "markdown"),
+    }
+}
+
+pub fn build_context_pack(target: &Path, token_budget: usize) -> ContextPackReport {
+    let norm = normalize_path(target);
+    let base = if norm.is_dir() {
+        norm.as_path()
+    } else {
+        norm.parent().unwrap_or(norm.as_path())
+    };
+    let files = collect_workspace_markdown_files(&norm);
+
+    let mut ranked: Vec<(u8, &'static str, String, PathBuf)> = files
+        .into_iter()
+        .map(|p| {
+            let rel = relative_display(&p, Some(base));
+            let (prio, role) = classify_doc_priority(&rel);
+            (prio, role, rel, p)
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+
+    let total_markdown_files = ranked.len();
+    let mut total_repo_doc_tokens = 0usize;
+    let mut open_tasks_total = 0usize;
+    let mut pack_approx_tokens = 0usize;
+    let mut documents = Vec::new();
+
+    for (_prio, role, rel, path) in ranked {
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let file_tokens = approx_tokens(&content);
+        total_repo_doc_tokens += file_tokens;
+
+        let doc = parse_markdown(&content);
+        let tasks = extract_file_tasks(&rel, &content, &doc);
+        let open_tasks: Vec<String> = tasks
+            .into_iter()
+            .filter(|t| !t.checked)
+            .map(|t| format!("L{}: {}", t.line, t.text))
+            .collect();
+        open_tasks_total += open_tasks.len();
+
+        let outline: Vec<ContextHeadingSummary> = doc
+            .headings
+            .iter()
+            .filter(|h| h.level <= 3)
+            .take(24)
+            .map(|h| ContextHeadingSummary {
+                level: h.level,
+                text: h.text.clone(),
+                slug: heading_slug(&h.text),
+                line: byte_offset_to_line(&content, h.source_range.start),
+            })
+            .collect();
+
+        let summary = ContextDocSummary {
+            file: rel,
+            role,
+            approx_tokens: file_tokens,
+            frontmatter: doc.frontmatter.map(|fm| fm.entries),
+            outline,
+            open_tasks: open_tasks.into_iter().take(12).collect(),
+            diagrams: doc.stats.diagram_count,
+        };
+        let summary_cost = serde_json::to_string(&summary)
+            .map(|s| approx_tokens(&s))
+            .unwrap_or(80);
+        if pack_approx_tokens + summary_cost <= token_budget || documents.is_empty() {
+            pack_approx_tokens += summary_cost;
+            documents.push(summary);
+        }
+    }
+
+    ContextPackReport {
+        root: norm.to_string_lossy().to_string(),
+        token_budget,
+        pack_approx_tokens,
+        total_repo_doc_tokens,
+        total_markdown_files,
+        open_tasks_total,
+        documents,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surgical_section_mutations_preserve_neighbors() {
+        let src = "# Title\n\nIntro.\n\n## Architecture\n\nOld body.\n\n### Sub\n\nSub details.\n\n## Roadmap\n\n- [ ] Ship v0.2\n";
+        let (replaced, info) = mutate_section(
+            src,
+            "architecture",
+            SectionWriteOp::Replace("New clean architecture body.".to_string()),
+        )
+        .unwrap();
+        assert_eq!(info.heading, "Architecture");
+        assert!(replaced.contains("## Architecture\n\nNew clean architecture body."));
+        assert!(replaced.contains("## Roadmap\n\n- [ ] Ship v0.2"));
+        assert!(!replaced.contains("Old body."));
+
+        let (appended, _) = mutate_section(
+            &replaced,
+            "Roadmap",
+            SectionWriteOp::Append("- [ ] Add MCP server".to_string()),
+        )
+        .unwrap();
+        assert!(appended.contains("- [ ] Ship v0.2\n\n- [ ] Add MCP server"));
+
+        let (deleted, _) =
+            mutate_section(&appended, "Architecture", SectionWriteOp::Delete).unwrap();
+        assert!(!deleted.contains("## Architecture"));
+        assert!(deleted.contains("# Title"));
+        assert!(deleted.contains("## Roadmap"));
+    }
+
+    #[test]
+    fn frontmatter_and_task_mutations_work() {
+        let src = "# Spec\n\n## Tasks\n\n- [ ] First task\n- [x] Done task\n";
+        let (with_fm, entries) = mutate_frontmatter(
+            src,
+            &[
+                ("status".to_string(), "in-review".to_string()),
+                ("owner".to_string(), "thomas".to_string()),
+            ],
+            &[],
+        );
+        assert_eq!(entries.len(), 2);
+        assert!(with_fm.starts_with("---\nstatus: in-review\nowner: thomas\n---\n\n# Spec"));
+
+        let (added_task, _) = add_task_to_content(&with_fm, "Third task", Some("Tasks"))
+            .map(|s| (s, ()))
+            .unwrap();
+        assert!(added_task.contains("- [x] Done task\n- [ ] Third task"));
+
+        let (checked, item) =
+            set_task_state_in_content("SPEC.md", &added_task, 0, Some(true)).unwrap();
+        assert!(item.checked);
+        assert!(checked.contains("- [x] First task"));
+    }
+}

@@ -4,6 +4,32 @@ use serde::{Deserialize, Serialize};
 
 use super::ViewMode;
 
+/// VS Code-style Update Mode (`update.mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateMode {
+    /// Checks automatically in the background, downloads & verifies SHA-256 silently,
+    /// and prompts "Restart to Update" on the gear badge & status bar (VS Code default).
+    #[default]
+    Default,
+    /// Checks automatically and notifies when a release is available, waiting for click to download.
+    Manual,
+    /// Disables automatic background checks (manual "Check for Updates" still works).
+    None,
+}
+
+impl UpdateMode {
+    pub const ALL: &'static [Self] = &[Self::Default, Self::Manual, Self::None];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Auto Download",
+            Self::Manual => "Notify Only",
+            Self::None => "Disabled",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum MermaidPreset {
     #[default]
@@ -59,12 +85,20 @@ pub struct VmdSettings {
     pub reader_max_width: u16,
     pub line_height_pct: u16,
     pub show_status_bar: bool,
+    pub show_breadcrumbs: bool,
 
     // Files & Auto-Save
     pub auto_save: bool,
     pub auto_save_delay_ms: u32,
     pub restore_session: bool,
     pub default_open_mode: ViewMode,
+
+    // Live Sidecar & Agent Companion
+    pub live_watch: bool,
+    pub follow_agent: bool,
+    pub show_diff_gutter: bool,
+    pub single_instance: bool,
+    pub always_on_top: bool,
 
     // Editor
     pub editor_word_wrap: bool,
@@ -82,6 +116,8 @@ pub struct VmdSettings {
     pub esc_minimizes_to_tray: bool,
     pub explorer_markdown_only: bool,
     pub show_cold_open_metric: bool,
+    pub update_mode: UpdateMode,
+    pub update_include_prereleases: bool,
 }
 
 impl Default for VmdSettings {
@@ -93,11 +129,18 @@ impl Default for VmdSettings {
             reader_max_width: 880,
             line_height_pct: 165,
             show_status_bar: true,
+            show_breadcrumbs: true,
 
             auto_save: true,
             auto_save_delay_ms: 800,
             restore_session: true,
             default_open_mode: ViewMode::View,
+
+            live_watch: true,
+            follow_agent: false,
+            show_diff_gutter: true,
+            single_instance: true,
+            always_on_top: false,
 
             editor_word_wrap: true,
             editor_line_numbers: true,
@@ -112,6 +155,8 @@ impl Default for VmdSettings {
             esc_minimizes_to_tray: true,
             explorer_markdown_only: true,
             show_cold_open_metric: true,
+            update_mode: UpdateMode::Default,
+            update_include_prereleases: false,
         }
     }
 }
@@ -190,6 +235,8 @@ mod tests {
         s.mermaid_preset = MermaidPreset::Tokyo;
         s.auto_save_delay_ms = 1200;
         s.esc_minimizes_to_tray = false;
+        s.follow_agent = true;
+        s.always_on_top = true;
         s.save_to(&file).unwrap();
 
         let loaded = VmdSettings::load_from(&file);

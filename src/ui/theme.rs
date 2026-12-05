@@ -36,8 +36,10 @@ pub struct VmdPalette {
     pub status_bar_fg: Hsla,
     pub dirty_dot: Hsla,
     pub danger: Hsla,
-    #[allow(dead_code)]
     pub success: Hsla,
+    pub warning: Hsla,
+    pub review_accent: Hsla,
+    pub review_bg: Hsla,
     pub diagram_bg: Hsla,
 }
 
@@ -81,6 +83,9 @@ impl VmdPalette {
             dirty_dot: rgb(0xe2c08d).into(),
             danger: rgb(0xf14c4c).into(),
             success: rgb(0x3fb950).into(),
+            warning: rgb(0xd29922).into(),
+            review_accent: rgb(0xa371f7).into(),
+            review_bg: rgba(0xa371f718).into(),
             diagram_bg: rgb(0x1b1d22).into(),
         }
     }
@@ -120,6 +125,9 @@ impl VmdPalette {
             dirty_dot: rgb(0xb07219).into(),
             danger: rgb(0xcf222e).into(),
             success: rgb(0x1a7f37).into(),
+            warning: rgb(0x9a6700).into(),
+            review_accent: rgb(0x8250df).into(),
+            review_bg: rgba(0x8250df12).into(),
             diagram_bg: rgb(0xfafbfc).into(),
         }
     }

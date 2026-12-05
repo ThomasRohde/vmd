@@ -1,19 +1,27 @@
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
+use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::app::{NewFileAction, OpenFileAction, OpenFolderAction, VmdApp};
+use crate::app::{
+    LightboxContent, NewFileAction, OpenCommandPalette, OpenFileAction, OpenFolderAction,
+    ReviewDraftTarget, VmdApp,
+};
+use crate::cli::heading_slug;
 use crate::diagrams::{DiagramCacheKey, DiagramEntry};
 use crate::markdown::{
     AlertKind, Block, BlockKind, ColumnAlign, FootnoteDef, Frontmatter, Inline, ListItem, Table,
     build_code_runs, highlight_code_block, language_label,
 };
-use crate::state::DocumentTab;
+use crate::state::{BlockChangeKind, DocumentTab, ReviewComment};
+use crate::ui::palette::PaletteMode;
 use crate::ui::sidebar::short_path_label;
 use crate::ui::{VmdPalette, tip, tip_action};
+use crate::workspace::byte_offset_to_line;
 
 /// Renders the GPU-accelerated Markdown reading surface for the active tab.
 pub fn render_markdown_viewer(
@@ -41,6 +49,18 @@ pub fn render_markdown_viewer(
         style: FontStyle::Normal,
     };
 
+    let file_reviews: Vec<ReviewComment> = tab
+        .path
+        .as_deref()
+        .map(|p| app.reviews.comments_for_file(p, true))
+        .unwrap_or_default();
+
+    let active_find_block = if app.find_open && !app.find_matches.is_empty() {
+        app.find_matches.get(app.find_cursor).copied()
+    } else {
+        None
+    };
+
     let mut content_children: Vec<AnyElement> = Vec::with_capacity(tab.parsed.blocks.len() + 2);
 
     if let Some(fm) = &tab.parsed.frontmatter {
@@ -49,23 +69,102 @@ pub fn render_markdown_viewer(
         );
     }
 
+    let mut current_heading: Option<String> = None;
+
     for (block_idx, block) in tab.parsed.blocks.iter().enumerate() {
-        content_children.push(
-            render_block(
-                app,
-                tab,
-                block,
-                block_idx,
-                0,
-                palette,
-                &base_font,
-                &code_font,
-                &highlight_theme,
-                window,
-                cx,
-            )
-            .into_any_element(),
+        if let BlockKind::Heading { inlines, .. } = &block.kind {
+            current_heading = Some(Inline::plain_text(inlines));
+        }
+
+        let start_line = byte_offset_to_line(&tab.content, block.source_range.start);
+        let next_start_line = tab
+            .parsed
+            .blocks
+            .get(block_idx + 1)
+            .map(|nb| byte_offset_to_line(&tab.content, nb.source_range.start))
+            .unwrap_or(usize::MAX);
+        let end_line = byte_offset_to_line(
+            &tab.content,
+            block.source_range.end.min(tab.content.len()),
+        )
+        .max(start_line);
+
+        let rendered_core = render_block(
+            app,
+            tab,
+            block,
+            block_idx,
+            0,
+            current_heading.as_deref(),
+            start_line,
+            end_line,
+            palette,
+            &base_font,
+            &code_font,
+            &highlight_theme,
+            window,
+            cx,
         );
+
+        let diff_kind = if app.settings.show_diff_gutter {
+            tab.block_changes.get(&block_idx).copied()
+        } else {
+            None
+        };
+        let is_find_match = app.find_open && app.find_matches.contains(&block_idx);
+        let is_active_find = active_find_block == Some(block_idx);
+
+        // Attach any human review annotations anchored to lines within this block's span
+        let block_reviews: Vec<ReviewComment> = file_reviews
+            .iter()
+            .filter(|r| r.start_line >= start_line && r.start_line < next_start_line)
+            .cloned()
+            .collect();
+        let has_draft = app
+            .review_draft
+            .as_ref()
+            .is_some_and(|d| d.block_idx == block_idx);
+
+        let review_cards: Vec<AnyElement> = block_reviews
+            .into_iter()
+            .map(|rev| render_inline_review_card(rev, palette, cx).into_any_element())
+            .collect();
+        let draft_el: Option<AnyElement> =
+            has_draft.then(|| render_review_composer(app, palette, cx).into_any_element());
+
+        let wrapped = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .when_some(diff_kind, |el, kind| {
+                let bar_color = match kind {
+                    BlockChangeKind::Added => palette.success,
+                    BlockChangeKind::Modified => palette.warning,
+                };
+                el.pl(px(10.)).border_l_3().border_color(bar_color)
+            })
+            .when(is_find_match, |el| {
+                el.px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .bg(if is_active_find {
+                        palette.accent_soft
+                    } else {
+                        rgba(0xd2992218).into()
+                    })
+                    .border_1()
+                    .border_color(if is_active_find {
+                        palette.accent
+                    } else {
+                        palette.warning
+                    })
+            })
+            .child(rendered_core)
+            .children(review_cards)
+            .children(draft_el);
+
+        content_children.push(wrapped.into_any_element());
     }
 
     if !tab.parsed.footnotes.is_empty() {
@@ -111,6 +210,405 @@ pub fn render_markdown_viewer(
                 ),
         )
         .child(Scrollbar::vertical(&tab.viewer_scroll))
+}
+
+/// Floating VS Code-style Find-in-View bar (`Ctrl+F`).
+pub fn render_find_bar(
+    app: &VmdApp,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let total = app.find_matches.len();
+    let cur = if total == 0 { 0 } else { app.find_cursor + 1 };
+
+    div()
+        .id("viewer-find-bar")
+        .absolute()
+        .top(px(10.))
+        .right(px(22.))
+        .w(px(360.))
+        .px(px(10.))
+        .py(px(7.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.sidebar_bg)
+        .shadow_md()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(if let Some(inp) = &app.find_input {
+                    Input::new(inp)
+                        .prefix(Icon::new(IconName::Search).size(px(13.)))
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(if total == 0 {
+                    palette.fg_muted
+                } else {
+                    palette.fg
+                })
+                .flex_shrink_0()
+                .child(format!("{cur}/{total}")),
+        )
+        .child(
+            div()
+                .id("find-prev-btn")
+                .p(px(4.))
+                .rounded(px(4.))
+                .text_color(palette.fg_muted)
+                .cursor_pointer()
+                .tooltip(tip("Previous Match (Shift+Enter / Shift+F3)"))
+                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.jump_find_match(false, cx);
+                }))
+                .child(Icon::new(IconName::ChevronUp).size(px(13.))),
+        )
+        .child(
+            div()
+                .id("find-next-btn")
+                .p(px(4.))
+                .rounded(px(4.))
+                .text_color(palette.fg_muted)
+                .cursor_pointer()
+                .tooltip(tip("Next Match (Enter / F3)"))
+                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.jump_find_match(true, cx);
+                }))
+                .child(Icon::new(IconName::ChevronDown).size(px(13.))),
+        )
+        .child(
+            div()
+                .id("find-close-btn")
+                .p(px(4.))
+                .rounded(px(4.))
+                .text_color(palette.fg_muted)
+                .cursor_pointer()
+                .tooltip(tip("Close Find Bar (Esc)"))
+                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_find_bar(window, cx);
+                }))
+                .child(Icon::new(IconName::Close).size(px(13.))),
+        )
+}
+
+/// Full-window Zoom Lightbox for inspecting complex Mermaid diagrams or embedded images.
+pub fn render_lightbox_modal(
+    app: &VmdApp,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let Some(content) = app.lightbox.clone() else {
+        return div().into_any_element();
+    };
+
+    let (title, body): (String, AnyElement) = match content {
+        LightboxContent::Diagram {
+            dialect,
+            source,
+            content_hash,
+        } => {
+            let key = DiagramCacheKey {
+                content_hash,
+                dark_mode: palette.dark,
+                preset: app.settings.mermaid_preset,
+                scale_tenths: app.settings.mermaid_scale_tenths,
+            };
+            let entry = app.diagram_cache.get(key).cloned();
+            let el = match entry {
+                Some(DiagramEntry::Ready(rendered)) => img(ImageSource::Image(rendered.image))
+                    .max_w_full()
+                    .max_h_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element(),
+                _ => div()
+                    .text_sm()
+                    .text_color(palette.fg_muted)
+                    .child(source)
+                    .into_any_element(),
+            };
+            (format!("{dialect} diagram · Full-Window Inspection (Esc to close)"), el)
+        }
+        LightboxContent::Image { alt, path } => {
+            let label = if alt.is_empty() {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Image".to_string())
+            } else {
+                alt
+            };
+            let el = img(path)
+                .max_w_full()
+                .max_h_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element();
+            (format!("{label} (Esc to close)"), el)
+        }
+    };
+
+    div()
+        .id("lightbox-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x000000cc))
+        .p(px(28.))
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.close_lightbox(cx);
+        }))
+        .child(
+            div()
+                .id("lightbox-header-bar")
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .bg(palette.sidebar_bg)
+                .border_1()
+                .border_color(palette.border)
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.fg_heading)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .id("lightbox-close-btn")
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .bg(palette.code_header_bg)
+                        .text_xs()
+                        .text_color(palette.fg)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.hover_bg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_lightbox(cx);
+                        }))
+                        .child("Close (Esc)"),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .rounded(px(8.))
+                .bg(palette.diagram_bg)
+                .border_1()
+                .border_color(palette.border)
+                .p(px(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .child(body),
+        )
+        .into_any_element()
+}
+
+fn render_inline_review_card(
+    rev: ReviewComment,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let id = rev.id;
+    div()
+        .w_full()
+        .px(px(12.))
+        .py(px(9.))
+        .rounded(px(6.))
+        .border_l_4()
+        .border_color(if rev.resolved {
+            palette.border
+        } else {
+            palette.review_accent
+        })
+        .bg(if rev.resolved {
+            palette.code_bg
+        } else {
+            palette.review_bg
+        })
+        .opacity(if rev.resolved { 0.7 } else { 1.0 })
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.review_accent)
+                        .child(format!(
+                            "Agent Review #{id} · L{}{}",
+                            rev.start_line,
+                            if rev.resolved { " (Resolved)" } else { "" }
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.fg)
+                        .child(rev.comment),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id(("inline-rev-resolve", id as usize))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(3.))
+                        .text_size(px(11.))
+                        .text_color(if rev.resolved {
+                            palette.fg_muted
+                        } else {
+                            palette.success
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.hover_bg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_resolve_review(id, cx);
+                        }))
+                        .child(if rev.resolved { "Reopen" } else { "Resolve" }),
+                )
+                .child(
+                    div()
+                        .id(("inline-rev-del", id as usize))
+                        .p(px(3.))
+                        .rounded(px(3.))
+                        .text_color(palette.fg_muted)
+                        .cursor_pointer()
+                        .tooltip(tip("Delete review comment"))
+                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.danger))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.delete_review_comment(id, cx);
+                        }))
+                        .child(Icon::new(IconName::Close).size(px(11.))),
+                ),
+        )
+}
+
+fn render_review_composer(
+    app: &VmdApp,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let target_label = app
+        .review_draft
+        .as_ref()
+        .map(|d| match &d.heading {
+            Some(h) => format!("Review note on § {h} (L{})", d.start_line),
+            None => format!("Review note at L{}", d.start_line),
+        })
+        .unwrap_or_else(|| "Add review note for AI agent".to_string());
+
+    div()
+        .w_full()
+        .p(px(10.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(palette.review_accent)
+        .bg(palette.code_bg)
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.review_accent)
+                .child(target_label)
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(palette.fg_muted)
+                        .child("Available live via Copy Prompt, `vmd review`, and `vmd mcp`"),
+                ),
+        )
+        .child(if let Some(inp) = &app.review_input {
+            Input::new(inp).into_any_element()
+        } else {
+            div().into_any_element()
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id("review-cancel-btn")
+                        .px(px(9.))
+                        .py(px(4.))
+                        .rounded(px(4.))
+                        .text_xs()
+                        .text_color(palette.fg_muted)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_review_comment(window, cx);
+                        }))
+                        .child("Cancel (Esc)"),
+                )
+                .child(
+                    div()
+                        .id("review-save-btn")
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded(px(4.))
+                        .bg(palette.review_accent)
+                        .text_color(rgb(0xffffff))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_review_comment(window, cx);
+                        }))
+                        .child("Add Review Note (Enter)"),
+                ),
+        )
 }
 
 fn render_frontmatter(
@@ -208,6 +706,9 @@ fn render_block(
     block: &Block,
     block_idx: usize,
     depth: usize,
+    enclosing_heading: Option<&str>,
+    start_line: usize,
+    end_line: usize,
     palette: &VmdPalette,
     base_font: &Font,
     code_font: &Font,
@@ -228,7 +729,9 @@ fn render_block(
             let mut heading_font = base_font.clone();
             heading_font.weight = weight;
 
-            let styled = build_inline_styled_text(
+            let heading_plain = Inline::plain_text(inlines);
+            let text_el = render_interactive_inlines(
+                ("h-text", block_idx),
                 inlines,
                 &heading_font,
                 code_font,
@@ -238,29 +741,113 @@ fn render_block(
                     palette.fg_heading
                 },
                 palette,
+                cx,
             );
+
+            let copy_h = heading_plain.clone();
+            let rev_h = heading_plain.clone();
 
             div()
                 .w_full()
                 .pt(pt)
                 .pb(pb)
-                .text_size(size)
-                .line_height(relative(1.3))
                 .when(border, |el| {
                     el.border_b_1().border_color(palette.border_subtle)
                 })
-                .child(styled)
+                .flex()
+                .items_baseline()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(size)
+                        .line_height(relative(1.3))
+                        .child(text_el),
+                )
+                .when(depth == 0, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id(("h-copy-ref", block_idx))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .text_size(px(11.))
+                                    .text_color(palette.fg_muted)
+                                    .cursor_pointer()
+                                    .tooltip(tip(
+                                        "Copy this section with @file#L-L context for AI agent",
+                                    ))
+                                    .hover(|s| s.bg(palette.hover_bg).text_color(palette.accent))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_section_agent_ref(&copy_h, cx);
+                                    }))
+                                    .child("@Section"),
+                            )
+                            .child(
+                                div()
+                                    .id(("h-add-review", block_idx))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .text_size(px(11.))
+                                    .text_color(palette.fg_muted)
+                                    .cursor_pointer()
+                                    .tooltip(tip(
+                                        "Anchor a human review instruction to this section for your AI agent",
+                                    ))
+                                    .hover(|s| {
+                                        s.bg(palette.review_bg).text_color(palette.review_accent)
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.start_review_comment(
+                                            ReviewDraftTarget {
+                                                block_idx,
+                                                heading: Some(rev_h.clone()),
+                                                heading_slug: Some(heading_slug(&rev_h)),
+                                                start_line,
+                                                end_line,
+                                                excerpt: rev_h.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("+ Review"),
+                            ),
+                    )
+                })
                 .into_any_element()
         }
 
         BlockKind::Paragraph(inlines) => {
-            let styled =
-                build_inline_styled_text(inlines, base_font, code_font, palette.fg, palette);
+            // If this paragraph consists solely of local image(s), render crisp GPU image cards!
+            if let Some((alt, img_path)) = extract_standalone_local_image(app, tab, inlines) {
+                return render_local_image_card(block_idx, &alt, img_path, palette, cx)
+                    .into_any_element();
+            }
+
+            let text_el = render_interactive_inlines(
+                ("p-text", block_idx),
+                inlines,
+                base_font,
+                code_font,
+                palette.fg,
+                palette,
+                cx,
+            );
             div()
                 .w_full()
                 .text_size(px(app.settings.viewer_font_size as f32))
                 .line_height(relative(app.settings.line_height_ratio()))
-                .child(styled)
+                .child(text_el)
                 .into_any_element()
         }
 
@@ -282,8 +869,11 @@ fn render_block(
                     app,
                     tab,
                     child,
-                    block_idx * 100 + ci,
+                    block_idx * 100 + ci + 10_000,
                     depth + 1,
+                    enclosing_heading,
+                    start_line,
+                    end_line,
                     palette,
                     base_font,
                     code_font,
@@ -325,8 +915,11 @@ fn render_block(
                         app,
                         tab,
                         child,
-                        block_idx * 100 + ci,
+                        block_idx * 100 + ci + 30_000,
                         depth + 1,
+                        enclosing_heading,
+                        start_line,
+                        end_line,
                         palette,
                         base_font,
                         code_font,
@@ -350,6 +943,9 @@ fn render_block(
             items,
             block_idx,
             depth,
+            enclosing_heading,
+            start_line,
+            end_line,
             palette,
             base_font,
             code_font,
@@ -363,6 +959,9 @@ fn render_block(
             block_idx,
             language.as_deref(),
             code,
+            enclosing_heading,
+            start_line,
+            end_line,
             app.settings.code_font_size as f32,
             palette,
             code_font,
@@ -382,6 +981,9 @@ fn render_block(
             dialect.display_name(),
             source,
             *content_hash,
+            enclosing_heading,
+            start_line,
+            end_line,
             palette,
             code_font,
             cx,
@@ -389,7 +991,7 @@ fn render_block(
         .into_any_element(),
 
         BlockKind::Table(table) => {
-            render_table(table, palette, base_font, code_font).into_any_element()
+            render_table(block_idx, table, palette, base_font, code_font, cx).into_any_element()
         }
 
         BlockKind::ThematicBreak => div()
@@ -415,6 +1017,126 @@ fn render_block(
     }
 }
 
+fn extract_standalone_local_image(
+    app: &VmdApp,
+    tab: &DocumentTab,
+    inlines: &[Inline],
+) -> Option<(String, PathBuf)> {
+    let mut found_img: Option<(String, String)> = None;
+    for inline in inlines {
+        match inline {
+            Inline::Image { url, alt } => {
+                if found_img.is_some() {
+                    return None; // multiple images -> keep inline
+                }
+                found_img = Some((alt.clone(), url.clone()));
+            }
+            Inline::Link { children, .. } if children.len() == 1 => {
+                if let Inline::Image { url, alt } = &children[0] {
+                    if found_img.is_some() {
+                        return None;
+                    }
+                    found_img = Some((alt.clone(), url.clone()));
+                } else {
+                    return None;
+                }
+            }
+            Inline::Text(s) if s.trim().is_empty() => {}
+            Inline::SoftBreak | Inline::HardBreak => {}
+            _ => return None,
+        }
+    }
+
+    let (alt, raw_url) = found_img?;
+    let trimmed = raw_url.trim();
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("data:")
+    {
+        return None;
+    }
+    let clean = trimmed
+        .strip_prefix("file:///")
+        .or_else(|| trimmed.strip_prefix("file://"))
+        .unwrap_or(trimmed)
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed);
+
+    let base_dir = tab
+        .path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf)
+        .or_else(|| app.explorer.root.clone());
+
+    let candidate = if Path::new(clean).is_absolute() {
+        PathBuf::from(clean)
+    } else if let Some(base) = base_dir {
+        base.join(clean)
+    } else {
+        PathBuf::from(clean)
+    };
+
+    candidate.is_file().then_some((alt, candidate))
+}
+
+fn render_local_image_card(
+    block_idx: usize,
+    alt: &str,
+    path: PathBuf,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let alt_owned = alt.to_string();
+    let zoom_alt = alt_owned.clone();
+    let zoom_path = path.clone();
+
+    div()
+        .id(("local-img-card", block_idx))
+        .w_full()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.diagram_bg)
+        .overflow_hidden()
+        .cursor_pointer()
+        .tooltip(tip("Click to inspect image in full-window Lightbox"))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_image_lightbox(zoom_alt.clone(), zoom_path.clone(), cx);
+        }))
+        .child(
+            div()
+                .w_full()
+                .p(px(12.))
+                .flex()
+                .justify_center()
+                .items_center()
+                .child(
+                    img(path)
+                        .max_w_full()
+                        .max_h(px(480.))
+                        .rounded(px(4.))
+                        .object_fit(ObjectFit::Contain),
+                ),
+        )
+        .when(!alt_owned.is_empty(), |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .border_t_1()
+                    .border_color(palette.border_subtle)
+                    .bg(palette.code_header_bg)
+                    .text_xs()
+                    .text_color(palette.fg_muted)
+                    .text_center()
+                    .child(alt_owned),
+            )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_list(
     app: &VmdApp,
@@ -424,6 +1146,9 @@ fn render_list(
     items: &[ListItem],
     block_idx: usize,
     depth: usize,
+    enclosing_heading: Option<&str>,
+    start_line: usize,
+    end_line: usize,
     palette: &VmdPalette,
     base_font: &Font,
     code_font: &Font,
@@ -515,8 +1240,11 @@ fn render_list(
                                 app,
                                 tab,
                                 child,
-                                block_idx * 100 + item_idx * 10 + bi,
+                                50_000 + block_idx * 200 + item_idx * 10 + bi,
                                 depth + 1,
+                                enclosing_heading,
+                                start_line,
+                                end_line,
                                 palette,
                                 base_font,
                                 code_font,
@@ -534,6 +1262,9 @@ fn render_code_block(
     block_idx: usize,
     language: Option<&str>,
     code: &str,
+    enclosing_heading: Option<&str>,
+    start_line: usize,
+    end_line: usize,
     code_font_size: f32,
     palette: &VmdPalette,
     code_font: &Font,
@@ -544,6 +1275,8 @@ fn render_code_block(
     let highlights = highlight_code_block(language, code, highlight_theme);
     let runs = build_code_runs(code, &highlights, palette.fg, code_font);
     let code_to_copy = code.to_string();
+    let rev_heading = enclosing_heading.map(ToString::to_string);
+    let rev_excerpt = crate::state::review::compact_excerpt(code, 120);
 
     div()
         .w_full()
@@ -571,24 +1304,61 @@ fn render_code_block(
                 )
                 .child(
                     div()
-                        .id(("copy-code", block_idx))
-                        .px(px(7.))
-                        .py(px(2.))
-                        .rounded(px(4.))
                         .flex()
                         .items_center()
                         .gap(px(4.))
-                        .text_xs()
-                        .text_color(palette.fg_muted)
-                        .cursor_pointer()
-                        .tooltip(tip("Copy code block to clipboard"))
-                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(code_to_copy.clone()));
-                            this.set_status("Copied code block", cx);
-                        }))
-                        .child(Icon::new(IconName::Copy).size(px(12.)))
-                        .child("Copy"),
+                        .child(
+                            div()
+                                .id(("review-code", block_idx))
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .text_xs()
+                                .text_color(palette.fg_muted)
+                                .cursor_pointer()
+                                .tooltip(tip("Add review instruction on this code block for AI agent"))
+                                .hover(|s| {
+                                    s.bg(palette.review_bg).text_color(palette.review_accent)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.start_review_comment(
+                                        ReviewDraftTarget {
+                                            block_idx,
+                                            heading: rev_heading.clone(),
+                                            heading_slug: rev_heading.as_deref().map(heading_slug),
+                                            start_line,
+                                            end_line,
+                                            excerpt: rev_excerpt.clone(),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child("+ Review"),
+                        )
+                        .child(
+                            div()
+                                .id(("copy-code", block_idx))
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_xs()
+                                .text_color(palette.fg_muted)
+                                .cursor_pointer()
+                                .tooltip(tip("Copy code block to clipboard"))
+                                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        code_to_copy.clone(),
+                                    ));
+                                    this.set_status("Copied code block", cx);
+                                }))
+                                .child(Icon::new(IconName::Copy).size(px(12.)))
+                                .child("Copy"),
+                        ),
                 ),
         )
         .child(
@@ -611,6 +1381,9 @@ fn render_diagram_block(
     dialect_name: &str,
     source: &str,
     content_hash: u64,
+    enclosing_heading: Option<&str>,
+    start_line: usize,
+    end_line: usize,
     palette: &VmdPalette,
     code_font: &Font,
     cx: &mut Context<VmdApp>,
@@ -624,6 +1397,12 @@ fn render_diagram_block(
     let entry = app.diagram_cache.get(key).cloned();
     let show_source = tab.show_diagram_source.contains(&content_hash);
     let source_to_copy = source.to_string();
+    let source_for_svg = source.to_string();
+    let source_for_png = source.to_string();
+    let source_for_zoom = source.to_string();
+    let dialect_for_zoom = dialect_name.to_string();
+    let rev_heading = enclosing_heading.map(ToString::to_string);
+    let rev_excerpt = crate::state::review::compact_excerpt(source, 120);
 
     let status_badge = match &entry {
         Some(DiagramEntry::Ready(d)) => format!(
@@ -643,7 +1422,6 @@ fn render_diagram_block(
         .bg(palette.diagram_bg)
         .overflow_hidden()
         .child(
-            // Diagram header bar
             div()
                 .h(px(32.))
                 .px(px(12.))
@@ -685,11 +1463,98 @@ fn render_diagram_block(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .id(("diagram-review", block_idx))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .text_xs()
+                                .text_color(palette.fg_muted)
+                                .cursor_pointer()
+                                .tooltip(tip("Add review note on this diagram for AI agent"))
+                                .hover(|s| {
+                                    s.bg(palette.review_bg).text_color(palette.review_accent)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.start_review_comment(
+                                        ReviewDraftTarget {
+                                            block_idx,
+                                            heading: rev_heading.clone(),
+                                            heading_slug: rev_heading.as_deref().map(heading_slug),
+                                            start_line,
+                                            end_line,
+                                            excerpt: rev_excerpt.clone(),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child("+ Review"),
+                        )
+                        .child(
+                            div()
+                                .id(("diagram-zoom", block_idx))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .text_xs()
+                                .text_color(palette.fg_muted)
+                                .cursor_pointer()
+                                .tooltip(tip("Inspect diagram in full-window Lightbox"))
+                                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_diagram_lightbox(
+                                        dialect_for_zoom.clone(),
+                                        source_for_zoom.clone(),
+                                        content_hash,
+                                        cx,
+                                    );
+                                }))
+                                .child("Zoom"),
+                        )
+                        .child(
+                            div()
+                                .id(("diagram-copy-svg", block_idx))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .text_xs()
+                                .text_color(palette.fg_muted)
+                                .cursor_pointer()
+                                .tooltip(tip("Copy rendered vector SVG to clipboard"))
+                                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_diagram_svg(&source_for_svg, cx);
+                                }))
+                                .child("SVG"),
+                        )
+                        .child(
+                            div()
+                                .id(("diagram-export-png", block_idx))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .text_xs()
+                                .text_color(palette.fg_muted)
+                                .cursor_pointer()
+                                .tooltip(tip("Export diagram to crisp PNG or SVG file"))
+                                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.save_diagram_as_png(
+                                        block_idx,
+                                        source_for_png.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child("Export"),
+                        )
                         .child(
                             div()
                                 .id(("diagram-src-toggle", block_idx))
-                                .px(px(7.))
+                                .px(px(6.))
                                 .py(px(2.))
                                 .rounded(px(4.))
                                 .text_xs()
@@ -721,7 +1586,7 @@ fn render_diagram_block(
                         .child(
                             div()
                                 .id(("copy-diagram", block_idx))
-                                .px(px(7.))
+                                .px(px(6.))
                                 .py(px(2.))
                                 .rounded(px(4.))
                                 .flex()
@@ -758,7 +1623,6 @@ fn render_diagram_block(
         } else {
             match entry {
                 Some(DiagramEntry::Ready(rendered)) => {
-                    // Scale down proportionally if diagram is wider than the reading column (~820px)
                     let max_w = (app.settings.reader_max_width as f32 - 60.0).max(320.0);
                     let (disp_w, disp_h) = if rendered.logical_width > max_w {
                         let ratio = max_w / rendered.logical_width;
@@ -766,13 +1630,26 @@ fn render_diagram_block(
                     } else {
                         (rendered.logical_width, rendered.logical_height)
                     };
+                    let click_src = source.to_string();
+                    let click_dialect = dialect_name.to_string();
 
                     div()
+                        .id(("diagram-canvas", block_idx))
                         .w_full()
                         .p(px(16.))
                         .flex()
                         .justify_center()
                         .items_center()
+                        .cursor_pointer()
+                        .tooltip(tip("Click diagram to zoom in full-window Lightbox"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_diagram_lightbox(
+                                click_dialect.clone(),
+                                click_src.clone(),
+                                content_hash,
+                                cx,
+                            );
+                        }))
                         .child(
                             img(ImageSource::Image(rendered.image))
                                 .w(px(disp_w))
@@ -826,10 +1703,12 @@ fn render_diagram_block(
 }
 
 fn render_table(
+    block_idx: usize,
     table: &Table,
     palette: &VmdPalette,
     base_font: &Font,
     code_font: &Font,
+    cx: &mut Context<VmdApp>,
 ) -> impl IntoElement {
     let mut bold_font = base_font.clone();
     bold_font.weight = FontWeight::SEMIBOLD;
@@ -857,7 +1736,6 @@ fn render_table(
         .overflow_hidden()
         .flex()
         .flex_col()
-        // Header row
         .when(!table.headers.is_empty(), |el| {
             el.child(
                 div()
@@ -868,20 +1746,21 @@ fn render_table(
                     .border_color(palette.border)
                     .children((0..col_count).map(|c| {
                         let cell = table.headers.get(c).map(Vec::as_slice).unwrap_or(&[]);
-                        let styled = build_inline_styled_text(
+                        let text_el = render_interactive_inlines(
+                            ("th", block_idx * 50 + c),
                             cell,
                             &bold_font,
                             code_font,
                             palette.fg_heading,
                             palette,
+                            cx,
                         );
                         table_cell_div(align_of(c), c + 1 < col_count, palette)
                             .text_size(px(13.))
-                            .child(styled)
+                            .child(text_el)
                     })),
             )
         })
-        // Body rows
         .children(table.rows.iter().enumerate().map(|(r_idx, row)| {
             let striped = r_idx % 2 == 1;
             div()
@@ -893,16 +1772,18 @@ fn render_table(
                 })
                 .children((0..col_count).map(|c| {
                     let cell = row.get(c).map(Vec::as_slice).unwrap_or(&[]);
-                    let styled = build_inline_styled_text(
+                    let text_el = render_interactive_inlines(
+                        ("td", block_idx * 1000 + r_idx * 30 + c),
                         cell,
                         base_font,
                         code_font,
                         palette.fg,
                         palette,
+                        cx,
                     );
                     table_cell_div(align_of(c), c + 1 < col_count, palette)
                         .text_size(px(13.))
-                        .child(styled)
+                        .child(text_el)
                 }))
         }))
 }
@@ -980,6 +1861,9 @@ fn render_footnotes(
                                 child,
                                 900_000 + fi * 100 + bi,
                                 1,
+                                None,
+                                1,
+                                1,
                                 palette,
                                 base_font,
                                 code_font,
@@ -1002,16 +1886,59 @@ fn alert_icon(kind: AlertKind) -> IconName {
     }
 }
 
-/// Flattens nested Markdown inline AST into a single GPUI `StyledText` with rich `TextRun`s.
+/// Renders rich inline Markdown (`StyledText`), automatically upgrading to `InteractiveText`
+/// with clickable link spans and hover target tooltips whenever links are present.
+fn render_interactive_inlines(
+    id: impl Into<ElementId>,
+    inlines: &[Inline],
+    base_font: &Font,
+    code_font: &Font,
+    base_color: Hsla,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> AnyElement {
+    let (styled, links) =
+        build_inline_styled_text(inlines, base_font, code_font, base_color, palette);
+    if links.is_empty() {
+        return styled.into_any_element();
+    }
+
+    let ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
+    let urls_for_click: Vec<String> = links.iter().map(|(_, u)| u.clone()).collect();
+    let links_for_tip = links;
+    let entity = cx.entity().downgrade();
+
+    InteractiveText::new(id, styled)
+        .on_click(ranges, move |range_ix, window, app_cx| {
+            if let Some(url) = urls_for_click.get(range_ix).cloned()
+                && let Some(ent) = entity.upgrade()
+            {
+                ent.update(app_cx, |this, cx| {
+                    this.activate_markdown_link(&url, window, cx);
+                });
+            }
+        })
+        .tooltip(move |char_ix, window, app_cx| {
+            for (range, url) in &links_for_tip {
+                if range.contains(&char_ix) {
+                    return Some(tip(format!("Open link: {url}"))(window, app_cx));
+                }
+            }
+            None
+        })
+        .into_any_element()
+}
+
 fn build_inline_styled_text(
     inlines: &[Inline],
     base_font: &Font,
     code_font: &Font,
     base_color: Hsla,
     palette: &VmdPalette,
-) -> StyledText {
+) -> (StyledText, Vec<(Range<usize>, String)>) {
     let mut text = String::new();
     let mut runs = Vec::new();
+    let mut links = Vec::new();
     let state = InlineStyleState {
         bold: base_font.weight == FontWeight::BOLD || base_font.weight == FontWeight::SEMIBOLD,
         italic: false,
@@ -1027,11 +1954,15 @@ fn build_inline_styled_text(
         palette,
         &mut text,
         &mut runs,
+        &mut links,
     );
     if text.is_empty() {
-        return StyledText::new(" ");
+        return (StyledText::new(" "), Vec::new());
     }
-    StyledText::new(SharedString::from(text)).with_runs(runs)
+    (
+        StyledText::new(SharedString::from(text)).with_runs(runs),
+        links,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -1052,6 +1983,7 @@ fn emit_inlines(
     palette: &VmdPalette,
     out_text: &mut String,
     out_runs: &mut Vec<TextRun>,
+    out_links: &mut Vec<(Range<usize>, String)>,
 ) {
     for inline in inlines {
         match inline {
@@ -1104,6 +2036,7 @@ fn emit_inlines(
                 next.bold = true;
                 emit_inlines(
                     children, next, base_font, code_font, base_color, palette, out_text, out_runs,
+                    out_links,
                 );
             }
             Inline::Emphasis(children) => {
@@ -1111,6 +2044,7 @@ fn emit_inlines(
                 next.italic = true;
                 emit_inlines(
                     children, next, base_font, code_font, base_color, palette, out_text, out_runs,
+                    out_links,
                 );
             }
             Inline::Strikethrough(children) => {
@@ -1118,11 +2052,13 @@ fn emit_inlines(
                 next.strikethrough = true;
                 emit_inlines(
                     children, next, base_font, code_font, base_color, palette, out_text, out_runs,
+                    out_links,
                 );
             }
             Inline::Link { children, url, .. } => {
                 let mut next = state;
                 next.link = true;
+                let start_byte = out_text.len();
                 if children.is_empty() {
                     emit_inlines(
                         &[Inline::Text(url.clone())],
@@ -1133,12 +2069,17 @@ fn emit_inlines(
                         palette,
                         out_text,
                         out_runs,
+                        out_links,
                     );
                 } else {
                     emit_inlines(
                         children, next, base_font, code_font, base_color, palette, out_text,
-                        out_runs,
+                        out_runs, out_links,
                     );
+                }
+                let end_byte = out_text.len();
+                if end_byte > start_byte && !url.is_empty() {
+                    out_links.push((start_byte..end_byte, url.clone()));
                 }
             }
             Inline::Image { alt, url } => {
@@ -1217,10 +2158,10 @@ pub fn render_welcome_surface(
         .child(
             div()
                 .w_full()
-                .max_w(px(720.))
+                .max_w(px(740.))
                 .flex()
                 .flex_col()
-                .gap(px(28.))
+                .gap(px(26.))
                 .child(
                     div()
                         .flex()
@@ -1237,7 +2178,7 @@ pub fn render_welcome_surface(
                             div()
                                 .text_sm()
                                 .text_color(palette.fg_muted)
-                                .child("Ultra-fast native Markdown viewer & editor powered by Rust, GPUI, GPUI Kit, and pure-Rust Mermaid."),
+                                .child("Native Markdown & pure-Rust Mermaid sidecar for human and agentic software engineering — with live Follow Agent hot-reload, embedded MCP server, and SHA-256 auto-updates."),
                         ),
                 )
                 .child(
@@ -1276,6 +2217,28 @@ pub fn render_welcome_surface(
                             tip_action("Create a new untitled Markdown document", NewFileAction),
                             cx.listener(|this, _, window, cx| {
                                 this.new_untitled_tab(window, cx);
+                            }),
+                        ))
+                        .child(welcome_action_btn(
+                            "welcome-command-palette",
+                            IconName::SquareTerminal,
+                            "Command Palette",
+                            false,
+                            palette,
+                            tip_action("Run any VMD or Agent command", OpenCommandPalette),
+                            cx.listener(|this, _, window, cx| {
+                                this.open_palette(PaletteMode::Commands, "", window, cx);
+                            }),
+                        ))
+                        .child(welcome_action_btn(
+                            "welcome-copy-mcp",
+                            IconName::Network,
+                            "Copy MCP Config",
+                            false,
+                            palette,
+                            tip("Copy stdio MCP Server config (`vmd mcp`) to clipboard"),
+                            cx.listener(|this, _, _, cx| {
+                                this.copy_mcp_config(cx);
                             }),
                         ))
                         .child(welcome_action_btn(
@@ -1464,15 +2427,15 @@ pub fn render_welcome_surface(
                         .border_t_1()
                         .border_color(palette.border_subtle)
                         .flex()
-                        .gap(px(18.))
+                        .gap(px(16.))
                         .flex_wrap()
                         .text_xs()
                         .text_color(palette.fg_muted)
-                        .child("Ctrl+E  View / Edit")
-                        .child("Ctrl+\\  Split Mode")
-                        .child("Ctrl+B  Explorer")
-                        .child("Ctrl+O  Open File")
-                        .child("Ctrl+S  Save")
+                        .child("Ctrl+P  Quick Open / @Heading")
+                        .child("Ctrl+Shift+P  Commands")
+                        .child("Ctrl+F  Find")
+                        .child("Ctrl+Shift+L  Follow Agent")
+                        .child("Ctrl+Shift+A  Pin Sidecar")
                         .child("Esc  Minimize to Tray"),
                 ),
         )

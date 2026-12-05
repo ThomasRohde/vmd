@@ -1,16 +1,18 @@
 use std::path::PathBuf;
 
+use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{
-    OpenFileAction, OpenFolderAction, OpenSettingsAction, SidebarTab, ToggleSidebar,
-    ToggleThemeAction, VmdApp,
+    CopyReviewPrompt, OpenFileAction, OpenFolderAction, OpenSettingsAction, OpenWorkspaceSearch,
+    SidebarTab, ToggleSidebar, ToggleThemeAction, VmdApp,
 };
 use crate::state::paths_equal;
 use crate::ui::{VmdPalette, tip, tip_action};
+use crate::workspace::extract_file_tasks;
 
 /// Narrow VS Code-style Activity Bar on the far left.
 pub fn render_activity_bar(
@@ -20,6 +22,11 @@ pub fn render_activity_bar(
 ) -> impl IntoElement {
     let explorer_active = app.sidebar_open && app.sidebar_tab == SidebarTab::Explorer;
     let outline_active = app.sidebar_open && app.sidebar_tab == SidebarTab::Outline;
+    let search_active = app.sidebar_open && app.sidebar_tab == SidebarTab::Search;
+    let tasks_active = app.sidebar_open && app.sidebar_tab == SidebarTab::TasksAndReview;
+
+    let open_reviews = app.reviews.open_comments(None).len();
+    let has_update_badge = app.update_state.has_notification_badge();
 
     div()
         .w(px(44.))
@@ -44,6 +51,7 @@ pub fn render_activity_bar(
                     "activity-explorer",
                     IconName::Folder,
                     explorer_active,
+                    None,
                     palette,
                     tip_action("Explorer", ToggleSidebar),
                     cx.listener(|this, _, window, cx| {
@@ -54,10 +62,37 @@ pub fn render_activity_bar(
                     "activity-outline",
                     IconName::BookOpen,
                     outline_active,
+                    None,
                     palette,
                     tip("Document Outline (Table of Contents)"),
                     cx.listener(|this, _, window, cx| {
                         this.toggle_sidebar_tab(SidebarTab::Outline, window, cx);
+                    }),
+                ))
+                .child(activity_button(
+                    "activity-search",
+                    IconName::Search,
+                    search_active,
+                    None,
+                    palette,
+                    tip_action("Search Across Workspace Markdown", OpenWorkspaceSearch),
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_sidebar_tab(SidebarTab::Search, window, cx);
+                    }),
+                ))
+                .child(activity_button(
+                    "activity-tasks-review",
+                    IconName::CircleCheck,
+                    tasks_active,
+                    (open_reviews > 0).then_some(palette.review_accent),
+                    palette,
+                    tip(if open_reviews > 0 {
+                        format!("Tasks & Human Review ({open_reviews} open review comment(s))")
+                    } else {
+                        "Tasks & Human Review Queue".to_string()
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_sidebar_tab(SidebarTab::TasksAndReview, window, cx);
                     }),
                 ))
                 .child(div().h(px(8.)))
@@ -65,6 +100,7 @@ pub fn render_activity_bar(
                     "activity-open-file",
                     IconName::FileText,
                     false,
+                    None,
                     palette,
                     tip_action("Open Markdown File…", OpenFileAction),
                     cx.listener(|this, _, window, cx| {
@@ -75,6 +111,7 @@ pub fn render_activity_bar(
                     "activity-open-folder",
                     IconName::FolderOpen,
                     false,
+                    None,
                     palette,
                     tip_action("Open Folder…", OpenFolderAction),
                     cx.listener(|this, _, window, cx| {
@@ -97,6 +134,7 @@ pub fn render_activity_bar(
                         IconName::Moon
                     },
                     false,
+                    None,
                     palette,
                     tip_action(
                         if palette.dark {
@@ -114,8 +152,16 @@ pub fn render_activity_bar(
                     "activity-settings",
                     IconName::Settings,
                     app.settings_open,
+                    has_update_badge.then_some(palette.accent),
                     palette,
-                    tip_action("Settings", OpenSettingsAction),
+                    tip_action(
+                        if has_update_badge {
+                            "Settings (VMD Update Ready!)"
+                        } else {
+                            "Settings & Updates"
+                        },
+                        OpenSettingsAction,
+                    ),
                     cx.listener(|this, _, window, cx| {
                         this.toggle_settings(window, cx);
                     }),
@@ -123,10 +169,12 @@ pub fn render_activity_bar(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn activity_button(
     id: &'static str,
     icon: IconName,
     active: bool,
+    badge_color: Option<Hsla>,
     palette: &VmdPalette,
     tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -160,9 +208,22 @@ fn activity_button(
             )
         })
         .child(Icon::new(icon).size(px(20.)))
+        .when_some(badge_color, |el, color| {
+            el.child(
+                div()
+                    .absolute()
+                    .right(px(8.))
+                    .bottom(px(7.))
+                    .size(px(9.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(palette.activity_bar_bg)
+                    .bg(color),
+            )
+        })
 }
 
-/// VS Code-style left sidebar panel (Explorer or Document Outline).
+/// VS Code-style left sidebar panel (Explorer, Outline, Workspace Search, or Tasks & Review).
 pub fn render_sidebar(
     app: &VmdApp,
     palette: &VmdPalette,
@@ -171,6 +232,8 @@ pub fn render_sidebar(
     let header_title = match app.sidebar_tab {
         SidebarTab::Explorer => "EXPLORER",
         SidebarTab::Outline => "OUTLINE",
+        SidebarTab::Search => "WORKSPACE SEARCH",
+        SidebarTab::TasksAndReview => "TASKS & REVIEW",
     };
 
     div()
@@ -181,7 +244,6 @@ pub fn render_sidebar(
         .text_color(palette.fg)
         .overflow_hidden()
         .child(
-            // Sidebar top header
             div()
                 .h(px(36.))
                 .px(px(12.))
@@ -283,9 +345,411 @@ pub fn render_sidebar(
                             SidebarTab::Outline => {
                                 render_outline_body(app, palette, cx).into_any_element()
                             }
+                            SidebarTab::Search => {
+                                render_search_body(app, palette, cx).into_any_element()
+                            }
+                            SidebarTab::TasksAndReview => {
+                                render_tasks_and_review_body(app, palette, cx).into_any_element()
+                            }
                         }),
                 )
                 .child(Scrollbar::vertical(&app.sidebar_scroll)),
+        )
+}
+
+fn render_search_body(
+    app: &VmdApp,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let hits = app.workspace_search_hits.clone();
+    let total = app.workspace_search_total;
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .p(px(10.))
+        .gap(px(10.))
+        .child(if let Some(inp) = &app.workspace_search_input {
+            Input::new(inp)
+                .prefix(Icon::new(IconName::Search).size(px(13.)))
+                .cleanable(true)
+                .into_any_element()
+        } else {
+            div()
+                .text_xs()
+                .text_color(palette.fg_muted)
+                .child("Press Ctrl+Shift+F to search.")
+                .into_any_element()
+        })
+        .when(total > 0, |el| {
+            el.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette.fg_muted)
+                    .child(format!("{total} match(es) with section breadcrumbs")),
+            )
+        })
+        .when(hits.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(palette.fg_muted)
+                    .child("Type search terms to find across workspace Markdown files with enclosing H1 › H2 › H3 breadcrumbs."),
+            )
+        })
+        .children(hits.into_iter().enumerate().map(|(i, hit)| {
+            let target_path = hit.abs_path.clone();
+            let target_line = hit.line;
+            div()
+                .id(("ws-search-hit", i))
+                .w_full()
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(palette.border_subtle)
+                .bg(palette.code_bg)
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .cursor_pointer()
+                .hover(|s| s.border_color(palette.accent).bg(palette.hover_bg))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_file_path(target_path.clone(), window, cx);
+                    this.scroll_to_source_line(target_line, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .text_size(px(11.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.link)
+                                .truncate()
+                                .child(hit.file),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(palette.fg_muted)
+                                .flex_shrink_0()
+                                .child(format!("L{}", hit.line)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(palette.accent)
+                        .truncate()
+                        .child(format!("§ {}", hit.breadcrumb)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.fg)
+                        .truncate()
+                        .child(hit.snippet),
+                )
+        }))
+}
+
+fn render_tasks_and_review_body(
+    app: &VmdApp,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let all_reviews = app.reviews.comments.clone();
+    let open_reviews_count = all_reviews.iter().filter(|c| !c.resolved).count();
+    let resolved_reviews_count = all_reviews.len().saturating_sub(open_reviews_count);
+
+    let active_tasks = app
+        .active_tab()
+        .map(|t| extract_file_tasks(&t.title, &t.content, &t.parsed))
+        .unwrap_or_default();
+    let tasks_total = active_tasks.len();
+    let tasks_done = active_tasks.iter().filter(|t| t.checked).count();
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .pb(px(20.))
+        // 1. Human -> Agent Review Queue
+        .child(
+            div()
+                .px(px(12.))
+                .py(px(10.))
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.review_accent)
+                                .child(format!("AGENT REVIEW QUEUE ({open_reviews_count})")),
+                        )
+                        .when(resolved_reviews_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .id("sidebar-clear-resolved-reviews")
+                                    .text_size(px(10.))
+                                    .text_color(palette.fg_muted)
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(palette.fg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_resolved_reviews(cx);
+                                    }))
+                                    .child(format!("Clear {resolved_reviews_count} resolved")),
+                            )
+                        }),
+                )
+                .when(open_reviews_count > 0, |el| {
+                    el.child(
+                        div()
+                            .id("sidebar-copy-review-prompt")
+                            .w_full()
+                            .py(px(6.))
+                            .px(px(10.))
+                            .rounded(px(5.))
+                            .bg(palette.review_accent)
+                            .text_color(rgb(0xffffff))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.))
+                            .cursor_pointer()
+                            .tooltip(tip_action(
+                                "Copy all open review comments as a structured prompt for your AI agent",
+                                CopyReviewPrompt,
+                            ))
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.copy_review_prompt_to_clipboard(false, cx);
+                            }))
+                            .child(Icon::new(IconName::Copy).size(px(12.)))
+                            .child("Copy Review Prompt for Agent"),
+                    )
+                })
+                .when(all_reviews.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.fg_muted)
+                            .child("Click '+ Review' on any heading, code block, or diagram in View mode to queue feedback for your AI agent (also exposed via `vmd review` & `vmd mcp`)."),
+                    )
+                })
+                .children(all_reviews.into_iter().map(|rev| {
+                    let id = rev.id;
+                    let file_path = rev.file.clone();
+                    let line = rev.start_line;
+                    let file_short = file_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| file_path.to_string_lossy().to_string());
+
+                    div()
+                        .id(("sidebar-rev", id as usize))
+                        .w_full()
+                        .p(px(8.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(if rev.resolved {
+                            palette.border_subtle
+                        } else {
+                            palette.review_accent
+                        })
+                        .bg(if rev.resolved {
+                            palette.code_bg
+                        } else {
+                            palette.review_bg
+                        })
+                        .opacity(if rev.resolved { 0.65 } else { 1.0 })
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if file_path.is_file() {
+                                this.open_file_path(file_path.clone(), window, cx);
+                                this.scroll_to_source_line(line, cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .text_size(px(10.))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.fg_heading)
+                                        .truncate()
+                                        .child(format!("#{id} · {file_short}:L{line}")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .id(("sidebar-rev-resolve", id as usize))
+                                                .p(px(2.))
+                                                .rounded(px(3.))
+                                                .text_color(if rev.resolved {
+                                                    palette.success
+                                                } else {
+                                                    palette.fg_muted
+                                                })
+                                                .tooltip(tip(if rev.resolved {
+                                                    "Reopen review comment"
+                                                } else {
+                                                    "Mark resolved"
+                                                }))
+                                                .hover(|s| s.text_color(palette.success))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_resolve_review(id, cx);
+                                                }))
+                                                .child(Icon::new(IconName::Check).size(px(11.))),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("sidebar-rev-del", id as usize))
+                                                .p(px(2.))
+                                                .rounded(px(3.))
+                                                .text_color(palette.fg_muted)
+                                                .tooltip(tip("Delete review comment"))
+                                                .hover(|s| s.text_color(palette.danger))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.delete_review_comment(id, cx);
+                                                }))
+                                                .child(Icon::new(IconName::Close).size(px(11.))),
+                                        ),
+                                ),
+                        )
+                        .when_some(rev.heading, |el, h| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(palette.review_accent)
+                                    .truncate()
+                                    .child(format!("§ {h}")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.fg)
+                                .child(rev.comment),
+                        )
+                })),
+        )
+        // 2. Active Document GFM Tasks
+        .child(
+            div()
+                .px(px(12.))
+                .py(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette.fg_muted)
+                        .child("DOCUMENT TASKS")
+                        .child(format!("{tasks_done}/{tasks_total}")),
+                )
+                .when(tasks_total == 0, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.fg_muted)
+                            .child("No `- [ ]` task items in the active document."),
+                    )
+                })
+                .children(active_tasks.into_iter().enumerate().map(|(i, task)| {
+                    let range = task.source_range.clone();
+                    let line = task.line;
+                    div()
+                        .id(("sidebar-task", i))
+                        .w_full()
+                        .px(px(6.))
+                        .py(px(4.))
+                        .rounded(px(4.))
+                        .flex()
+                        .items_start()
+                        .gap(px(7.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.hover_bg))
+                        .tooltip(tip(format!("L{line} — click to toggle task")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_task_item(range.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .mt(px(2.))
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .rounded(px(3.))
+                                .border_1()
+                                .border_color(if task.checked {
+                                    palette.accent
+                                } else {
+                                    palette.border
+                                })
+                                .bg(if task.checked {
+                                    palette.accent
+                                } else {
+                                    transparent_black()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(task.checked, |el| {
+                                    el.child(
+                                        Icon::new(IconName::Check)
+                                            .size(px(10.))
+                                            .text_color(rgb(0xffffff)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(if task.checked {
+                                    palette.fg_muted
+                                } else {
+                                    palette.fg
+                                })
+                                .child(task.text),
+                        )
+                })),
         )
 }
 
@@ -306,7 +770,6 @@ fn render_explorer_body(
         .flex_col()
         .w_full()
         .pb(px(16.))
-        // Section 1: Active Workspace Folder
         .child(section_header(
             "explorer-sec-workspace",
             root_name
@@ -465,7 +928,6 @@ fn render_explorer_body(
                 )
             }
         })
-        // Section 2: Cached Recent Parent Folders (with remove button)
         .child(section_header(
             "explorer-sec-recent-folders",
             format!("RECENT FOLDERS ({})", recent_folders.len()),
@@ -521,7 +983,6 @@ fn render_explorer_body(
                 ))
             }
         })
-        // Section 3: Cached Recent Files (with remove button)
         .child(section_header(
             "explorer-sec-recent-files",
             format!("RECENT FILES ({})", recent_files.len()),
@@ -722,6 +1183,7 @@ fn render_outline_body(
             let indent = px(12. + ((h.level.saturating_sub(1)) as f32 * 12.));
             let block_idx = h.block_index;
             let level_badge = format!("H{}", h.level);
+            let h_for_copy = h.text.clone();
 
             div()
                 .id(("outline-h", i))
@@ -731,7 +1193,7 @@ fn render_outline_body(
                 .items_center()
                 .gap(px(6.))
                 .pl(indent)
-                .pr(px(10.))
+                .pr(px(8.))
                 .text_xs()
                 .cursor_pointer()
                 .text_color(if h.level <= 2 {
@@ -752,11 +1214,26 @@ fn render_outline_body(
                         .child(level_badge),
                 )
                 .child(div().flex_1().truncate().child(h.text))
+                .child(
+                    div()
+                        .id(("outline-copy-sec", i))
+                        .px(px(4.))
+                        .py(px(1.))
+                        .rounded(px(3.))
+                        .text_size(px(10.))
+                        .text_color(palette.fg_muted)
+                        .tooltip(tip("Copy section as @file#L-L context for AI agent"))
+                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.accent))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.copy_section_agent_ref(&h_for_copy, cx);
+                        }))
+                        .child("@"),
+                )
         }))
         .into_any_element()
 }
 
-/// Helper used by Welcome screen for displaying compact path text.
 pub fn short_path_label(path: &PathBuf) -> (String, String) {
     let name = path
         .file_name()

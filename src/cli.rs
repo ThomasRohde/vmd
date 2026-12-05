@@ -6,10 +6,14 @@ use serde::Serialize;
 
 use crate::app::LaunchTarget;
 use crate::diagrams::mermaid::MermaidBackend;
-use crate::markdown::{
-    Block, BlockKind, Inline, MarkdownDocument, parse_markdown, toggle_task_checkbox,
+use crate::ipc::{IpcRequest, IpcResponse, try_send_ipc};
+use crate::markdown::{Block, BlockKind, Inline, MarkdownDocument, parse_markdown};
+use crate::state::{HistoryCache, ReviewStore, ViewMode, VmdSettings, normalize_path};
+use crate::workspace::{
+    SectionWriteOp, add_task_to_content, approx_tokens, build_context_pack, build_markdown_graph,
+    collect_tasks_across_target, extract_file_tasks, mutate_frontmatter, mutate_section,
+    search_markdown, set_task_state_in_content,
 };
-use crate::state::{HistoryCache, ViewMode, VmdSettings, normalize_path};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -20,28 +24,46 @@ pub struct GuiLaunchOptions {
     pub mode: Option<ViewMode>,
     pub dark_mode: Option<bool>,
     pub sidebar_open: Option<bool>,
+    pub section: Option<String>,
+    pub line: Option<usize>,
+    pub follow_agent: Option<bool>,
+    pub always_on_top: Option<bool>,
     pub no_restore: bool,
     pub open_settings: bool,
+    pub new_window: bool,
 }
 
 /// Outcome of parsing CLI arguments before initializing GPUI.
 pub enum CliOutcome {
-    /// Proceed to launch the GPU GUI window with these options.
+    /// Proceed to launch (or IPC-forward to) the GPU GUI window with these options.
     LaunchGui(GuiLaunchOptions),
     /// A headless CLI command executed; exit immediately with this status code.
     Exit(i32),
 }
 
-/// On Windows GUI-subsystem builds, attach to the parent console (if any) when executing
-/// headless CLI commands so interactive terminals receive stdout/stderr cleanly.
+/// On Windows GUI-subsystem builds, attach to the parent console ONLY when stdout is not
+/// already redirected/piped (preserving piped stdio for `vmd mcp`, `vmd-cli`, and shell pipes).
 #[cfg(windows)]
 fn attach_parent_console_if_needed() {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn AttachConsole(dwProcessId: u32) -> i32;
+        fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
+        fn GetFileType(hFile: *mut std::ffi::c_void) -> u32;
     }
     const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // (DWORD)-11
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const FILE_TYPE_UNKNOWN: u32 = 0x0000;
+
     unsafe {
+        let out_h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if !out_h.is_null()
+            && (out_h as isize) != INVALID_HANDLE_VALUE
+            && GetFileType(out_h) != FILE_TYPE_UNKNOWN
+        {
+            return;
+        }
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
 }
@@ -60,6 +82,11 @@ pub fn handle_cli_args(args: &[String]) -> CliOutcome {
     }
 
     let first = args[0].as_str();
+    if first == "mcp" {
+        let code = crate::mcp::run_mcp_stdio_server();
+        return CliOutcome::Exit(code);
+    }
+
     let is_cli_subcommand = matches!(
         first,
         "-h" | "--help"
@@ -67,15 +94,24 @@ pub fn handle_cli_args(args: &[String]) -> CliOutcome {
             | "-V"
             | "--version"
             | "version"
+            | "mcp-config"
+            | "present"
+            | "status"
+            | "review"
             | "inspect"
             | "outline"
             | "section"
+            | "frontmatter"
             | "validate"
             | "render-diagram"
             | "tasks"
+            | "search"
+            | "graph"
+            | "context"
             | "query"
             | "history"
             | "settings"
+            | "update"
     );
 
     if is_cli_subcommand {
@@ -90,8 +126,13 @@ pub fn handle_cli_args(args: &[String]) -> CliOutcome {
     let mut mode = None;
     let mut dark_mode = None;
     let mut sidebar_open = None;
+    let mut section = None;
+    let mut line = None;
+    let mut follow_agent = None;
+    let mut always_on_top = None;
     let mut no_restore = false;
     let mut open_settings = false;
+    let mut new_window = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -115,7 +156,9 @@ pub fn handle_cli_args(args: &[String]) -> CliOutcome {
                         "edit" => Some(ViewMode::Edit),
                         _ => {
                             attach_parent_console_if_needed();
-                            eprintln!("error: invalid --mode `{val}` (expected: view, split, edit)");
+                            eprintln!(
+                                "error: invalid --mode `{val}` (expected: view, split, edit)"
+                            );
                             return CliOutcome::Exit(2);
                         }
                     };
@@ -149,8 +192,29 @@ pub fn handle_cli_args(args: &[String]) -> CliOutcome {
                     };
                 }
             }
+            "--section" | "-s" => {
+                i += 1;
+                if let Some(val) = args.get(i) {
+                    section = Some(val.clone());
+                }
+            }
+            "--line" | "-l" => {
+                i += 1;
+                if let Some(val) = args.get(i) {
+                    line = val.parse::<usize>().ok();
+                }
+            }
+            "--follow" => {
+                follow_agent = Some(true);
+            }
+            "--pin" | "--always-on-top" => {
+                always_on_top = Some(true);
+            }
             "--no-restore" | "--new" => {
                 no_restore = true;
+            }
+            "--new-window" => {
+                new_window = true;
             }
             "--settings" => {
                 open_settings = true;
@@ -185,8 +249,13 @@ pub fn handle_cli_args(args: &[String]) -> CliOutcome {
         mode,
         dark_mode,
         sidebar_open,
+        section,
+        line,
+        follow_agent,
+        always_on_top,
         no_restore,
         open_settings,
+        new_window,
     })
 }
 
@@ -205,7 +274,9 @@ fn run_subcommand(cmd: &str, args: &[String]) -> i32 {
                         "name": "vmd",
                         "version": APP_VERSION,
                         "dialects": ["commonmark", "gfm", "mermaid"],
-                        "renderer": "pure-rust-merman"
+                        "renderer": "pure-rust-merman",
+                        "mcp": true,
+                        "live_sidecar_ipc": true
                     })
                 );
             } else {
@@ -213,15 +284,24 @@ fn run_subcommand(cmd: &str, args: &[String]) -> i32 {
             }
             0
         }
+        "mcp-config" => cmd_mcp_config(args),
+        "present" => cmd_present(args),
+        "status" => cmd_status(args),
+        "review" => cmd_review(args),
         "inspect" => cmd_inspect(args),
         "outline" => cmd_outline(args),
         "section" => cmd_section(args),
+        "frontmatter" => cmd_frontmatter(args),
         "validate" => cmd_validate(args),
         "render-diagram" => cmd_render_diagram(args),
         "tasks" => cmd_tasks(args),
+        "search" => cmd_search(args),
+        "graph" => cmd_graph(args),
+        "context" => cmd_context(args),
         "query" => cmd_query(args),
         "history" => cmd_history(args),
         "settings" => cmd_settings(args),
+        "update" => cmd_update(args),
         _ => {
             eprintln!("error: unknown command `{cmd}`");
             2
@@ -245,6 +325,24 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         i += 1;
     }
     None
+}
+
+fn flag_values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+    let mut vals = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            if let Some(v) = args.get(i + 1) {
+                vals.push(v.as_str());
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = args[i].strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
+            vals.push(rest);
+        }
+        i += 1;
+    }
+    vals
 }
 
 fn positional_args<'a>(args: &'a [String], value_flags: &[&str]) -> Vec<&'a str> {
@@ -281,6 +379,18 @@ fn read_input(target: &str) -> Result<(String, Option<PathBuf>), String> {
     }
 }
 
+fn resolve_inline_or_stdin(val: &str) -> Result<String, String> {
+    if val == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed to read stdin: {e}"))?;
+        Ok(buf)
+    } else {
+        Ok(val.replace("\\n", "\n"))
+    }
+}
+
 fn byte_offset_to_line(content: &str, byte_offset: usize) -> usize {
     let clamped = byte_offset.min(content.len());
     content[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
@@ -301,6 +411,278 @@ pub fn heading_slug(text: &str) -> String {
         }
     }
     slug.trim_end_matches('-').to_string()
+}
+
+// ============================================================================
+// Subcommands: mcp-config, present, status, review
+// ============================================================================
+
+fn cmd_mcp_config(args: &[String]) -> i32 {
+    let client = flag_value(args, "--client").unwrap_or("antigravity");
+    println!("{}", crate::mcp::mcp_config_snippet(client));
+    0
+}
+
+fn cmd_present(args: &[String]) -> i32 {
+    let json = has_flag(args, "--json");
+    let section = flag_value(args, "--section").map(ToString::to_string);
+    let line = flag_value(args, "--line").and_then(|v| v.parse::<usize>().ok());
+    let mode = flag_value(args, "--mode").and_then(|m| match m.to_ascii_lowercase().as_str() {
+        "view" => Some(ViewMode::View),
+        "split" => Some(ViewMode::Split),
+        "edit" => Some(ViewMode::Edit),
+        _ => None,
+    });
+    let follow_agent = has_flag(args, "--follow").then_some(true);
+    let always_on_top = (has_flag(args, "--pin") || has_flag(args, "--always-on-top")).then_some(true);
+    let focus = !has_flag(args, "--no-focus");
+
+    let pos = positional_args(args, &["--section", "--line", "--mode"]);
+    let Some(raw_target) = pos.first() else {
+        eprintln!(
+            "usage: vmd present <file|folder> [--section <heading>] [--line N] [--mode view|split|edit] [--follow] [--pin] [--no-focus] [--json]"
+        );
+        return 2;
+    };
+
+    let norm = normalize_path(Path::new(raw_target));
+    let (files, folder) = if norm.is_dir() {
+        (Vec::new(), Some(norm.clone()))
+    } else {
+        (vec![norm.clone()], None)
+    };
+
+    let req = IpcRequest::Present {
+        files,
+        folder,
+        section: section.clone(),
+        line,
+        mode,
+        dark_mode: None,
+        sidebar_open: None,
+        open_settings: false,
+        follow_agent,
+        always_on_top,
+        focus,
+    };
+
+    if let Some(IpcResponse::Ok { message }) = try_send_ipc(&req, focus) {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "presented": true,
+                    "reused_instance": true,
+                    "target": norm,
+                    "section": section,
+                    "line": line,
+                    "message": message
+                })
+            );
+        } else {
+            println!("Presented `{}` in live VMD sidecar.", norm.display());
+        }
+        return 0;
+    }
+
+    match crate::mcp::spawn_detached_gui(&norm, section.as_deref(), line, mode, follow_agent) {
+        Ok(()) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "presented": true,
+                        "reused_instance": false,
+                        "spawned_new_window": true,
+                        "target": norm,
+                        "section": section,
+                        "line": line
+                    })
+                );
+            } else {
+                println!("Launched VMD sidecar presenting `{}`.", norm.display());
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: failed to launch VMD sidecar: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_status(args: &[String]) -> i32 {
+    let json = has_flag(args, "--json");
+    let store = ReviewStore::load();
+    let open_reviews = store.open_comments(None);
+
+    match try_send_ipc(&IpcRequest::GetStatus, false) {
+        Some(IpcResponse::LiveStatus { state }) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&state).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                println!("VMD Sidecar:  RUNNING (PID {})", state.pid);
+                println!(
+                    "Active Tab:   {} ({})",
+                    state.active_file.as_deref().unwrap_or("<none>"),
+                    state.active_mode.as_deref().unwrap_or("READY")
+                );
+                if let Some(sec) = &state.active_section {
+                    println!("Viewport:     § {sec} (~{}%)", state.approx_scroll_pct);
+                }
+                println!(
+                    "Sidecar Mode: follow_agent={}, always_on_top={}, open_tabs={}",
+                    state.follow_agent,
+                    state.always_on_top,
+                    state.open_tabs.len()
+                );
+                println!("Open Reviews: {}", state.open_reviews_count);
+            }
+            0
+        }
+        _ => {
+            if json {
+                let session = crate::state::SessionState::load();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "running": false,
+                        "last_workspace": session.workspace_root,
+                        "last_open_tabs": session.open_tabs,
+                        "open_reviews_count": open_reviews.len(),
+                        "open_reviews": open_reviews
+                    }))
+                    .unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                println!("VMD Sidecar:  NOT RUNNING");
+                println!("Open Reviews: {}", open_reviews.len());
+            }
+            0
+        }
+    }
+}
+
+fn cmd_review(args: &[String]) -> i32 {
+    let json = has_flag(args, "--json");
+    let want_prompt = has_flag(args, "--prompt");
+    let include_resolved = has_flag(args, "--include-resolved");
+    let resolve_all = has_flag(args, "--resolve-all");
+    let clear_resolved = has_flag(args, "--clear-resolved");
+    let resolve_id = flag_value(args, "--resolve").and_then(|v| v.parse::<u64>().ok());
+    let delete_id = flag_value(args, "--delete").and_then(|v| v.parse::<u64>().ok());
+    let add_text = flag_value(args, "--add");
+    let line_opt = flag_value(args, "--line").and_then(|v| v.parse::<usize>().ok());
+    let section_opt = flag_value(args, "--section");
+
+    let pos = positional_args(
+        args,
+        &["--resolve", "--delete", "--add", "--line", "--section"],
+    );
+    let file_filter = pos.first().map(|p| normalize_path(Path::new(p)));
+
+    let mut store = ReviewStore::load();
+    let mut mutated = false;
+
+    if let Some(comment_text) = add_text {
+        let Some(target_file) = file_filter.as_deref() else {
+            eprintln!("error: specify a file path when adding a review comment");
+            return 2;
+        };
+        let line = line_opt.unwrap_or(1);
+        let slug = section_opt.map(heading_slug);
+        store.add_comment(
+            target_file,
+            section_opt.map(ToString::to_string),
+            slug,
+            line,
+            line,
+            "",
+            comment_text,
+        );
+        mutated = true;
+    }
+
+    if let Some(id) = resolve_id {
+        mutated |= store.resolve_comment(id, true);
+    }
+    if resolve_all {
+        mutated |= store.resolve_all(file_filter.as_deref()) > 0;
+    }
+    if let Some(id) = delete_id {
+        mutated |= store.delete_comment(id);
+    }
+    if clear_resolved {
+        mutated |= store.clear_resolved(file_filter.as_deref()) > 0;
+    }
+
+    if mutated {
+        store.save();
+        let _ = try_send_ipc(&IpcRequest::ReloadReviews, false);
+    }
+
+    let items: Vec<_> = if let Some(f) = file_filter.as_deref() {
+        store.comments_for_file(f, include_resolved)
+    } else if include_resolved {
+        store.comments.clone()
+    } else {
+        store.open_comments(None)
+    };
+
+    if want_prompt {
+        let prompt = store.format_agent_prompt(file_filter.as_deref());
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "open_count": items.iter().filter(|c| !c.resolved).count(),
+                    "prompt": prompt
+                })
+            );
+        } else if prompt.is_empty() {
+            println!("No open review comments.");
+        } else {
+            println!("{prompt}");
+        }
+        return 0;
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "count": items.len(),
+                "open_count": items.iter().filter(|c| !c.resolved).count(),
+                "prompt": store.format_agent_prompt(file_filter.as_deref()),
+                "comments": items
+            }))
+            .unwrap_or_else(|_| "{}".to_string())
+        );
+    } else if items.is_empty() {
+        println!("No open review comments.");
+    } else {
+        for c in &items {
+            let state = if c.resolved { "RESOLVED" } else { "OPEN" };
+            let sec = c
+                .heading
+                .as_deref()
+                .map(|h| format!(" (§ {h})"))
+                .unwrap_or_default();
+            println!(
+                "#{} [{}] {}:L{}{}: {}",
+                c.id,
+                state,
+                c.file.display(),
+                c.start_line,
+                sec,
+                c.comment
+            );
+        }
+    }
+    0
 }
 
 // ============================================================================
@@ -325,6 +707,7 @@ struct InspectStats {
     lines: usize,
     words: usize,
     chars: usize,
+    approx_tokens: usize,
     reading_time_mins: usize,
     block_count: usize,
     heading_count: usize,
@@ -373,6 +756,14 @@ struct LinkEntry {
     line: usize,
 }
 
+pub fn inspect_document_value(
+    source: String,
+    content: &str,
+    doc: &MarkdownDocument,
+) -> serde_json::Value {
+    serde_json::to_value(build_inspect_output(source, content, doc)).unwrap_or_default()
+}
+
 fn cmd_inspect(args: &[String]) -> i32 {
     let json = has_flag(args, "--json");
     let pos = positional_args(args, &[]);
@@ -404,8 +795,11 @@ fn cmd_inspect(args: &[String]) -> i32 {
     } else {
         println!("Source:       {}", output.source);
         println!(
-            "Stats:        {} lines, {} words, ~{} min read",
-            output.stats.lines, output.stats.words, output.stats.reading_time_mins
+            "Stats:        {} lines, {} words, ~{} tokens, ~{} min read",
+            output.stats.lines,
+            output.stats.words,
+            output.stats.approx_tokens,
+            output.stats.reading_time_mins
         );
         println!(
             "Structure:    {} headings, {} tables, {} code blocks, {} diagrams, {} links",
@@ -465,6 +859,7 @@ fn build_inspect_output(source: String, content: &str, doc: &MarkdownDocument) -
         lines: doc.stats.lines,
         words: doc.stats.words,
         chars: doc.stats.chars,
+        approx_tokens: approx_tokens(content),
         reading_time_mins: doc.stats.reading_time_mins,
         block_count: doc.blocks.len(),
         heading_count: headings.len(),
@@ -646,35 +1041,23 @@ fn cmd_outline(args: &[String]) -> i32 {
 }
 
 // ============================================================================
-// Subcommand: section
+// Subcommand: section (Read & Surgical AST-Safe Write)
 // ============================================================================
 
 #[derive(Serialize)]
 pub struct SectionOutput {
     pub heading: String,
+    pub slug: String,
     pub level: u8,
     pub start_line: usize,
     pub end_line: usize,
+    pub approx_tokens: usize,
     pub markdown: String,
 }
 
 pub fn extract_section(content: &str, query: &str) -> Option<SectionOutput> {
     let doc = parse_markdown(content);
-    let q_lower = query.trim().to_ascii_lowercase();
-    let q_slug = heading_slug(query);
-
-    // Prefer exact text or exact slug match, then substring match
-    let matched_idx = doc
-        .headings
-        .iter()
-        .position(|h| {
-            h.text.to_ascii_lowercase() == q_lower || heading_slug(&h.text) == q_slug
-        })
-        .or_else(|| {
-            doc.headings
-                .iter()
-                .position(|h| h.text.to_ascii_lowercase().contains(&q_lower))
-        })?;
+    let matched_idx = crate::workspace::find_heading_index(&doc, query)?;
 
     let target_heading = &doc.headings[matched_idx];
     let start_byte = target_heading.source_range.start;
@@ -691,21 +1074,34 @@ pub fn extract_section(content: &str, query: &str) -> Option<SectionOutput> {
 
     Some(SectionOutput {
         heading: target_heading.text.clone(),
+        slug: heading_slug(&target_heading.text),
         level: target_heading.level,
         start_line,
         end_line,
+        approx_tokens: approx_tokens(slice),
         markdown: slice.to_string(),
     })
 }
 
 fn cmd_section(args: &[String]) -> i32 {
     let json = has_flag(args, "--json");
-    let pos = positional_args(args, &[]);
+    let replace_val = flag_value(args, "--replace");
+    let append_val = flag_value(args, "--append");
+    let prepend_val = flag_value(args, "--prepend");
+    let insert_after_val = flag_value(args, "--insert-after");
+    let delete_sec = has_flag(args, "--delete");
+
+    let pos = positional_args(
+        args,
+        &["--replace", "--append", "--prepend", "--insert-after"],
+    );
     if pos.len() < 2 {
-        eprintln!("usage: vmd section <file|-> <heading-query> [--json]");
+        eprintln!(
+            "usage: vmd section <file|-> <heading-query> [--replace <text|-> | --append <text|-> | --prepend <text|-> | --insert-after <text|-> | --delete] [--json]"
+        );
         return 2;
     }
-    let (content, _) = match read_input(pos[0]) {
+    let (content, path_opt) = match read_input(pos[0]) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -713,29 +1109,211 @@ fn cmd_section(args: &[String]) -> i32 {
         }
     };
     let query = pos[1..].join(" ");
-    match extract_section(&content, &query) {
-        Some(sec) => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&sec).unwrap_or_else(|_| "{}".to_string())
-                );
-            } else {
-                println!("{}", sec.markdown);
+
+    let write_op: Option<SectionWriteOp> = if let Some(v) = replace_val {
+        match resolve_inline_or_stdin(v) {
+            Ok(text) => Some(SectionWriteOp::Replace(text)),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
             }
-            0
         }
-        None => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({ "error": format!("section not found matching `{query}`") })
-                );
-            } else {
-                eprintln!("error: no heading matching `{query}`");
+    } else if let Some(v) = append_val {
+        match resolve_inline_or_stdin(v) {
+            Ok(text) => Some(SectionWriteOp::Append(text)),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
             }
-            1
         }
+    } else if let Some(v) = prepend_val {
+        match resolve_inline_or_stdin(v) {
+            Ok(text) => Some(SectionWriteOp::Prepend(text)),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
+    } else if let Some(v) = insert_after_val {
+        match resolve_inline_or_stdin(v) {
+            Ok(text) => Some(SectionWriteOp::InsertAfter(text)),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
+    } else if delete_sec {
+        Some(SectionWriteOp::Delete)
+    } else {
+        None
+    };
+
+    if let Some(op) = write_op {
+        match mutate_section(&content, &query, op) {
+            Ok((updated, outcome)) => {
+                if let Some(path) = path_opt {
+                    if let Err(e) = std::fs::write(&path, &updated) {
+                        eprintln!("error: failed to write `{}`: {e}", path.display());
+                        return 1;
+                    }
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&outcome)
+                                .unwrap_or_else(|_| "{}".to_string())
+                        );
+                    } else {
+                        println!(
+                            "Updated section `{}` ({}) in `{}` ({} lines, ~{} tokens).",
+                            outcome.heading,
+                            outcome.operation,
+                            path.display(),
+                            outcome.new_lines_total,
+                            outcome.approx_tokens_total
+                        );
+                    }
+                } else {
+                    print!("{updated}");
+                }
+                0
+            }
+            Err(e) => {
+                if json {
+                    println!("{}", serde_json::json!({ "error": e }));
+                } else {
+                    eprintln!("error: {e}");
+                }
+                1
+            }
+        }
+    } else {
+        match extract_section(&content, &query) {
+            Some(sec) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&sec).unwrap_or_else(|_| "{}".to_string())
+                    );
+                } else {
+                    println!("{}", sec.markdown);
+                }
+                0
+            }
+            None => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "error": format!("section not found matching `{query}`") })
+                    );
+                } else {
+                    eprintln!("error: no heading matching `{query}`");
+                }
+                1
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Subcommand: frontmatter
+// ============================================================================
+
+fn cmd_frontmatter(args: &[String]) -> i32 {
+    let json = has_flag(args, "--json");
+    let get_key = flag_value(args, "--get");
+    let set_raw = flag_values(args, "--set");
+    let del_raw = flag_values(args, "--delete");
+
+    let pos = positional_args(args, &["--get", "--set", "--delete"]);
+    let Some(target) = pos.first() else {
+        eprintln!(
+            "usage: vmd frontmatter <file|-> [--get <key>] [--set <key=val>...] [--delete <key>...] [--json]"
+        );
+        return 2;
+    };
+
+    let (content, path_opt) = match read_input(target) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    let mut sets = Vec::new();
+    for pair in set_raw {
+        let Some((k, v)) = pair.split_once('=') else {
+            eprintln!("error: invalid --set `{pair}` (expected `key=value`)");
+            return 2;
+        };
+        sets.push((k.trim().to_string(), v.trim().to_string()));
+    }
+    let deletes: Vec<String> = del_raw.into_iter().map(ToString::to_string).collect();
+
+    if !sets.is_empty() || !deletes.is_empty() {
+        let (updated, entries) = mutate_frontmatter(&content, &sets, &deletes);
+        if let Some(p) = &path_opt
+            && let Err(e) = std::fs::write(p, &updated)
+        {
+            eprintln!("error: failed to write `{}`: {e}", p.display());
+            return 1;
+        }
+        if json {
+            let map: serde_json::Map<String, serde_json::Value> = entries
+                .into_iter()
+                .map(|(k, v)| (k, serde_json::Value::String(v)))
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::Value::Object(map))
+                    .unwrap_or_else(|_| "{}".to_string())
+            );
+        } else if path_opt.is_some() {
+            for (k, v) in entries {
+                println!("{k}: {v}");
+            }
+        } else {
+            print!("{updated}");
+        }
+        return 0;
+    }
+
+    let doc = parse_markdown(&content);
+    let entries = doc.frontmatter.map(|f| f.entries).unwrap_or_default();
+
+    if let Some(wanted) = get_key {
+        let val = entries
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(wanted))
+            .map(|(_, v)| v.clone());
+        match val {
+            Some(v) => {
+                if json {
+                    println!("{}", serde_json::json!({ "key": wanted, "value": v }));
+                } else {
+                    println!("{v}");
+                }
+                0
+            }
+            None => 1,
+        }
+    } else {
+        if json {
+            let map: serde_json::Map<String, serde_json::Value> = entries
+                .into_iter()
+                .map(|(k, v)| (k, serde_json::Value::String(v)))
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::Value::Object(map))
+                    .unwrap_or_else(|_| "{}".to_string())
+            );
+        } else {
+            for (k, v) in entries {
+                println!("{k}: {v}");
+            }
+        }
+        0
     }
 }
 
@@ -760,6 +1338,47 @@ struct ValidateReport {
     warnings: usize,
     ok: bool,
     issues: Vec<ValidationIssue>,
+}
+
+pub fn validate_path_report(path: &Path, strict: bool) -> Result<serde_json::Value, String> {
+    let mut targets: Vec<(String, Option<PathBuf>, String)> = Vec::new();
+    if path.is_dir() {
+        let mut md_files = Vec::new();
+        collect_markdown_files(path, &mut md_files);
+        for f in md_files {
+            if let Ok(c) = std::fs::read_to_string(&f) {
+                targets.push((f.to_string_lossy().to_string(), Some(f), c));
+            }
+        }
+    } else {
+        let c = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+        targets.push((path.to_string_lossy().to_string(), Some(path.to_path_buf()), c));
+    }
+
+    let mut issues = Vec::new();
+    let mut diagrams_checked = 0usize;
+    let backend = MermaidBackend;
+    for (label, p_opt, content) in &targets {
+        let (f_issues, d_count) =
+            validate_document(label, p_opt.as_deref(), content, true, true, &backend);
+        diagrams_checked += d_count;
+        issues.extend(f_issues);
+    }
+
+    let errors = issues.iter().filter(|i| i.severity == "error").count();
+    let warnings = issues.iter().filter(|i| i.severity == "warning").count();
+    let ok = errors == 0 && (!strict || warnings == 0);
+
+    serde_json::to_value(ValidateReport {
+        files_checked: targets.len(),
+        diagrams_checked,
+        errors,
+        warnings,
+        ok,
+        issues,
+    })
+    .map_err(|e| e.to_string())
 }
 
 fn cmd_validate(args: &[String]) -> i32 {
@@ -871,7 +1490,6 @@ pub fn validate_document(
     let mut issues = Vec::new();
     let mut diagrams_checked = 0usize;
 
-    // Heading slugs for anchor link checking + duplicate heading warning
     let mut slugs = HashSet::new();
     for h in &doc.headings {
         let slug = heading_slug(&h.text);
@@ -886,7 +1504,6 @@ pub fn validate_document(
         }
     }
 
-    // Validate Mermaid diagrams in pure Rust
     if check_diagrams {
         let mut raw_diagrams = Vec::new();
         collect_raw_diagrams(&doc.blocks, content, &mut raw_diagrams);
@@ -904,7 +1521,6 @@ pub fn validate_document(
         }
     }
 
-    // Validate links (empty URLs, broken #anchors, broken relative local file paths)
     if check_links {
         let mut links = Vec::new();
         let mut _d = Vec::new();
@@ -956,7 +1572,6 @@ pub fn validate_document(
             {
                 continue;
             }
-            // Local relative path check (strip #fragment and ?query)
             if let Some(dir) = base_dir {
                 let clean = url.split(['#', '?']).next().unwrap_or("");
                 if !clean.is_empty() {
@@ -982,7 +1597,10 @@ fn collect_raw_diagrams(blocks: &[Block], content: &str, out: &mut Vec<(usize, S
     for b in blocks {
         match &b.kind {
             BlockKind::Diagram { source, .. } => {
-                out.push((byte_offset_to_line(content, b.source_range.start), source.clone()));
+                out.push((
+                    byte_offset_to_line(content, b.source_range.start),
+                    source.clone(),
+                ));
             }
             BlockKind::BlockQuote(c) | BlockKind::Alert { blocks: c, .. } => {
                 collect_raw_diagrams(c, content, out);
@@ -1044,7 +1662,10 @@ fn cmd_render_diagram(args: &[String]) -> i32 {
     let index_opt: Option<usize> = flag_value(args, "--index").and_then(|v| v.parse().ok());
     let render_all = has_flag(args, "--all");
 
-    let pos = positional_args(args, &["--format", "--theme", "--scale", "--out", "--index"]);
+    let pos = positional_args(
+        args,
+        &["--format", "--theme", "--scale", "--out", "--index"],
+    );
     let Some(target) = pos.first() else {
         eprintln!(
             "usage: vmd render-diagram <file.md|file.mmd|-> [--index N | --all] [--out <path|dir>] [--format png|svg] [--theme dark|light] [--scale 2.0] [--json]"
@@ -1116,10 +1737,8 @@ fn cmd_render_diagram(args: &[String]) -> i32 {
                 }
                 Some(p.clone())
             }
-            None if format == "png" => {
-                Some(PathBuf::from(format!("diagram-{idx}.png")))
-            }
-            None => None, // SVG without --out prints directly to stdout!
+            None if format == "png" => Some(PathBuf::from(format!("diagram-{idx}.png"))),
+            None => None,
         };
 
         if format == "svg" {
@@ -1188,68 +1807,60 @@ fn cmd_render_diagram(args: &[String]) -> i32 {
         );
     } else {
         for r in &results {
-            println!("Rendered diagram #{} -> {} ({} bytes)", r.index, r.output, r.bytes);
+            println!(
+                "Rendered diagram #{} -> {} ({} bytes)",
+                r.index, r.output, r.bytes
+            );
         }
     }
     0
 }
 
 // ============================================================================
-// Subcommand: tasks (List & Surgically Toggle GFM Checklists)
+// Subcommand: tasks (Single File & Workspace-Wide Task Board)
 // ============================================================================
-
-#[derive(Serialize)]
-struct TaskItemOut {
-    index: usize,
-    checked: bool,
-    line: usize,
-    text: String,
-    #[serde(skip)]
-    source_range: std::ops::Range<usize>,
-}
-
-fn collect_tasks(blocks: &[Block], content: &str, out: &mut Vec<TaskItemOut>) {
-    for b in blocks {
-        match &b.kind {
-            BlockKind::List { items, .. } => {
-                for item in items {
-                    if let Some(checked) = item.checked {
-                        let text = item
-                            .blocks
-                            .first()
-                            .map(|first| match &first.kind {
-                                BlockKind::Paragraph(inlines) => Inline::plain_text(inlines),
-                                _ => String::new(),
-                            })
-                            .unwrap_or_default();
-                        let index = out.len();
-                        out.push(TaskItemOut {
-                            index,
-                            checked,
-                            line: byte_offset_to_line(content, item.source_range.start),
-                            text,
-                            source_range: item.source_range.clone(),
-                        });
-                    }
-                    collect_tasks(&item.blocks, content, out);
-                }
-            }
-            BlockKind::BlockQuote(c) | BlockKind::Alert { blocks: c, .. } => {
-                collect_tasks(c, content, out);
-            }
-            _ => {}
-        }
-    }
-}
 
 fn cmd_tasks(args: &[String]) -> i32 {
     let json = has_flag(args, "--json");
+    let todo_only = has_flag(args, "--todo-only");
     let toggle_idx: Option<usize> = flag_value(args, "--toggle").and_then(|v| v.parse().ok());
-    let pos = positional_args(args, &["--toggle"]);
-    let Some(target) = pos.first() else {
-        eprintln!("usage: vmd tasks <file|-> [--toggle N] [--json]");
-        return 2;
-    };
+    let check_idx: Option<usize> = flag_value(args, "--check").and_then(|v| v.parse().ok());
+    let uncheck_idx: Option<usize> = flag_value(args, "--uncheck").and_then(|v| v.parse().ok());
+    let add_text = flag_value(args, "--add");
+    let under_heading = flag_value(args, "--under");
+
+    let pos = positional_args(
+        args,
+        &["--toggle", "--check", "--uncheck", "--add", "--under"],
+    );
+    let target = pos.first().copied().unwrap_or(".");
+
+    // Directory-wide task listing
+    if target != "-" && Path::new(target).is_dir() {
+        let items = collect_tasks_across_target(Path::new(target), todo_only);
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_string())
+            );
+        } else if items.is_empty() {
+            println!("No matching tasks found in `{target}`.");
+        } else {
+            for t in &items {
+                let box_str = if t.checked { "[x]" } else { "[ ]" };
+                let sec = t
+                    .section
+                    .as_deref()
+                    .map(|s| format!(" ({s})"))
+                    .unwrap_or_default();
+                println!(
+                    "{}:L{} #{} {} {}{}",
+                    t.file, t.line, t.index_in_file, box_str, t.text, sec
+                );
+            }
+        }
+        return 0;
+    }
 
     let (mut content, path_opt) = match read_input(target) {
         Ok(v) => v,
@@ -1259,30 +1870,53 @@ fn cmd_tasks(args: &[String]) -> i32 {
         }
     };
 
-    let doc = parse_markdown(&content);
-    let mut tasks = Vec::new();
-    collect_tasks(&doc.blocks, &content, &mut tasks);
-
-    if let Some(idx) = toggle_idx {
-        let Some(task) = tasks.get(idx) else {
-            eprintln!("error: task index {idx} out of range (found {} tasks)", tasks.len());
-            return 1;
-        };
-        let Some(updated) = toggle_task_checkbox(&content, task.source_range.clone()) else {
-            eprintln!("error: failed to toggle task #{idx}");
-            return 1;
-        };
-        content = updated;
-        if let Some(path) = &path_opt
-            && let Err(e) = std::fs::write(path, &content)
-        {
-            eprintln!("error: failed to write `{}`: {e}", path.display());
-            return 1;
+    let mut mutated = false;
+    if let Some(text) = add_text {
+        match add_task_to_content(&content, text, under_heading) {
+            Ok(updated) => {
+                content = updated;
+                mutated = true;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
         }
-        // Re-collect updated state
-        let new_doc = parse_markdown(&content);
-        tasks.clear();
-        collect_tasks(&new_doc.blocks, &content, &mut tasks);
+    }
+
+    let state_mutation = if let Some(idx) = check_idx {
+        Some((idx, Some(true)))
+    } else if let Some(idx) = uncheck_idx {
+        Some((idx, Some(false)))
+    } else {
+        toggle_idx.map(|idx| (idx, None))
+    };
+
+    if let Some((idx, desired)) = state_mutation {
+        match set_task_state_in_content(target, &content, idx, desired) {
+            Ok((updated, _)) => {
+                content = updated;
+                mutated = true;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
+    }
+
+    if mutated
+        && let Some(path) = &path_opt
+        && let Err(e) = std::fs::write(path, &content)
+    {
+        eprintln!("error: failed to write `{}`: {e}", path.display());
+        return 1;
+    }
+
+    let doc = parse_markdown(&content);
+    let mut tasks = extract_file_tasks(target, &content, &doc);
+    if todo_only {
+        tasks.retain(|t| !t.checked);
     }
 
     if json {
@@ -1293,7 +1927,145 @@ fn cmd_tasks(args: &[String]) -> i32 {
     } else {
         for t in &tasks {
             let box_str = if t.checked { "[x]" } else { "[ ]" };
-            println!("#{} [L{}] {} {}", t.index, t.line, box_str, t.text);
+            println!("#{} [L{}] {} {}", t.index_in_file, t.line, box_str, t.text);
+        }
+    }
+    0
+}
+
+// ============================================================================
+// Subcommands: search, graph, context
+// ============================================================================
+
+fn cmd_search(args: &[String]) -> i32 {
+    let json = has_flag(args, "--json");
+    let max_results: usize = flag_value(args, "--max")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30)
+        .clamp(1, 500);
+    let pos = positional_args(args, &["--max"]);
+    if pos.is_empty() {
+        eprintln!("usage: vmd search [<dir|file>] <query> [--max N] [--json]");
+        return 2;
+    }
+
+    let (target_path, query) = if pos.len() == 1 {
+        (Path::new("."), pos[0].to_string())
+    } else if Path::new(pos[0]).exists() {
+        (Path::new(pos[0]), pos[1..].join(" "))
+    } else {
+        (Path::new("."), pos.join(" "))
+    };
+
+    let report = search_markdown(target_path, &query, max_results);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else if report.hits.is_empty() {
+        println!("No Markdown matches for `{}`.", report.query);
+    } else {
+        for h in &report.hits {
+            println!("{}:L{} [{}]", h.file, h.line, h.breadcrumb);
+            println!("  {}", h.snippet);
+        }
+        println!(
+            "\n{} match(es) across {} Markdown file(s).",
+            report.total_matches, report.files_scanned
+        );
+    }
+    0
+}
+
+fn cmd_graph(args: &[String]) -> i32 {
+    let json = has_flag(args, "--json");
+    let want_mermaid = has_flag(args, "--mermaid");
+    let pos = positional_args(args, &[]);
+    let target = pos.first().copied().unwrap_or(".");
+
+    let report = build_markdown_graph(Path::new(target));
+    if want_mermaid && !json {
+        print!("{}", report.to_mermaid_flowchart());
+        return 0;
+    }
+
+    if json {
+        if want_mermaid {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "graph": report,
+                    "mermaid": report.to_mermaid_flowchart()
+                }))
+                .unwrap_or_else(|_| "{}".to_string())
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+            );
+        }
+    } else {
+        println!(
+            "Workspace Graph: {} Markdown doc(s), {} cross-doc link(s), {} broken, {} orphan(s)",
+            report.nodes.len(),
+            report.edges.len(),
+            report.broken_edges,
+            report.orphan_files.len()
+        );
+        for n in &report.nodes {
+            println!(
+                "  {} (~{} tok, in:{}, out:{}, tasks:{}/{})",
+                n.file,
+                n.approx_tokens,
+                n.inbound_links,
+                n.outbound_links,
+                n.tasks_done,
+                n.tasks_done + n.tasks_todo
+            );
+        }
+    }
+    0
+}
+
+fn cmd_context(args: &[String]) -> i32 {
+    let json = has_flag(args, "--json");
+    let budget: usize = flag_value(args, "--budget")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4000)
+        .clamp(250, 100_000);
+    let pos = positional_args(args, &["--budget"]);
+    let target = pos.first().copied().unwrap_or(".");
+
+    let pack = build_context_pack(Path::new(target), budget);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&pack).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!(
+            "# VMD Agent Context Pack (`{}`)\nFiles: {} (~{} total doc tokens, pack ~{} tokens, {} open tasks)\n",
+            pack.root,
+            pack.total_markdown_files,
+            pack.total_repo_doc_tokens,
+            pack.pack_approx_tokens,
+            pack.open_tasks_total
+        );
+        for doc in &pack.documents {
+            println!(
+                "## {} [{}] (~{} tokens, {} diagrams)",
+                doc.file, doc.role, doc.approx_tokens, doc.diagrams
+            );
+            for h in &doc.outline {
+                let indent = "  ".repeat(h.level.saturating_sub(1) as usize);
+                println!("  {indent}- L{}: {} (#{})", h.line, h.text, h.slug);
+            }
+            for t in &doc.open_tasks {
+                println!("  - [ ] {t}");
+            }
+            println!();
         }
     }
     0
@@ -1421,7 +2193,11 @@ fn cmd_query(args: &[String]) -> i32 {
                 out.push(QueryTableOut {
                     index,
                     line: byte_offset_to_line(&content, b.source_range.start),
-                    headers: table.headers.iter().map(|c| Inline::plain_text(c)).collect(),
+                    headers: table
+                        .headers
+                        .iter()
+                        .map(|c| Inline::plain_text(c))
+                        .collect(),
                     rows: table
                         .rows
                         .iter()
@@ -1466,7 +2242,10 @@ fn cmd_query(args: &[String]) -> i32 {
             );
         } else {
             for d in &out {
-                println!("--- Diagram #{} [L{}] ({}) ---\n{}\n", d.index, d.line, d.dialect, d.source);
+                println!(
+                    "--- Diagram #{} [L{}] ({}) ---\n{}\n",
+                    d.index, d.line, d.dialect, d.source
+                );
             }
         }
         return 0;
@@ -1509,7 +2288,7 @@ fn cmd_query(args: &[String]) -> i32 {
 }
 
 // ============================================================================
-// Subcommand: history
+// Subcommands: history & settings
 // ============================================================================
 
 fn cmd_history(args: &[String]) -> i32 {
@@ -1595,23 +2374,162 @@ fn cmd_settings(args: &[String]) -> i32 {
     0
 }
 
+fn cmd_update(args: &[String]) -> i32 {
+    let json = has_flag(args, "--json");
+    let check_only = has_flag(args, "--check");
+    let include_pre = has_flag(args, "--pre") || VmdSettings::load().update_include_prereleases;
+
+    match crate::updater::check_for_updates_blocking(APP_VERSION, include_pre) {
+        Ok(None) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "current_version": APP_VERSION,
+                        "update_available": false
+                    })
+                );
+            } else {
+                println!("VMD {APP_VERSION} is already up to date.");
+            }
+            0
+        }
+        Ok(Some(info)) => {
+            if check_only {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "current_version": APP_VERSION,
+                            "update_available": true,
+                            "release": info
+                        }))
+                        .unwrap_or_default()
+                    );
+                } else {
+                    println!(
+                        "Update available: VMD {} -> {} ({})",
+                        APP_VERSION, info.version, info.html_url
+                    );
+                }
+                return 0;
+            }
+
+            if !json {
+                println!(
+                    "Downloading {} ({:.1} MB) and verifying SHA-256...",
+                    info.installer_name,
+                    info.installer_size as f64 / 1_048_576.0
+                );
+            }
+            match crate::updater::download_and_verify_update_blocking(&info) {
+                Ok(installer_path) => {
+                    match crate::updater::spawn_silent_update_and_relaunch(&installer_path, false) {
+                        Ok(()) => {
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "updating": true,
+                                        "from": APP_VERSION,
+                                        "to": info.version,
+                                        "installer": installer_path
+                                    })
+                                );
+                            } else {
+                                println!(
+                                    "SHA-256 verified. Applying VMD {} update silently in the background...",
+                                    info.version
+                                );
+                            }
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            1
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            }
+        }
+        Err(e) => {
+            if json {
+                println!("{}", serde_json::json!({ "error": e }));
+            } else {
+                eprintln!("error: update check failed: {e}");
+            }
+            1
+        }
+    }
+}
+
 fn print_help(json: bool) {
     if json {
         let schema = serde_json::json!({
             "name": "vmd",
             "version": APP_VERSION,
-            "description": "Ultra-fast native Markdown viewer, editor, and pure-Rust Mermaid CLI",
+            "description": "Ultra-fast native Markdown sidecar, viewer, editor, MCP server & pure-Rust Mermaid CLI",
             "gui_flags": [
                 "--mode <view|split|edit>",
                 "--theme <dark|light>",
                 "--sidebar <open|closed>",
-                "--no-restore"
+                "--section <heading|slug>",
+                "--line <N>",
+                "--follow",
+                "--pin",
+                "--no-restore",
+                "--new-window",
+                "--settings"
             ],
             "commands": [
                 {
+                    "name": "mcp",
+                    "usage": "vmd mcp",
+                    "description": "Run the built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server"
+                },
+                {
+                    "name": "mcp-config",
+                    "usage": "vmd mcp-config [--client antigravity|claude|cursor|vscode]",
+                    "description": "Print ready-to-paste MCP server configuration JSON"
+                },
+                {
+                    "name": "present",
+                    "usage": "vmd present <file|folder> [--section <heading>] [--line N] [--mode view|split|edit] [--follow] [--pin] [--no-focus] [--json]",
+                    "description": "Open or navigate a document in the human's live VMD sidecar window (<2ms IPC)"
+                },
+                {
+                    "name": "status",
+                    "usage": "vmd status [--json]",
+                    "description": "Query the live VMD sidecar window state (active file, section in viewport, open tabs, pending reviews)"
+                },
+                {
+                    "name": "review",
+                    "usage": "vmd review [<file>] [--prompt] [--add <text> --line N] [--resolve <id>|--resolve-all] [--clear-resolved] [--json]",
+                    "description": "Read, format as an agent prompt, add, or resolve human Markdown review comments"
+                },
+                {
+                    "name": "context",
+                    "usage": "vmd context [<dir|file>] [--budget 4000] [--json]",
+                    "description": "Build a token-budgeted workspace documentation map (AGENTS.md, PLAN.md, README.md, outlines & open tasks)"
+                },
+                {
+                    "name": "search",
+                    "usage": "vmd search [<dir|file>] <query> [--max 30] [--json]",
+                    "description": "Heading-scoped full-text Markdown search with H1 › H2 › H3 section breadcrumbs"
+                },
+                {
+                    "name": "graph",
+                    "usage": "vmd graph [<dir>] [--mermaid] [--json]",
+                    "description": "Analyze workspace Markdown link graph, broken cross-doc links, orphans, and emit Mermaid diagram"
+                },
+                {
                     "name": "inspect",
                     "usage": "vmd inspect <file|-> [--json]",
-                    "description": "Inspect frontmatter, stats, headings, diagrams, code blocks, links, and tasks"
+                    "description": "Inspect frontmatter, token/word stats, headings, diagrams, code blocks, links, and tasks"
                 },
                 {
                     "name": "outline",
@@ -1620,8 +2538,18 @@ fn print_help(json: bool) {
                 },
                 {
                     "name": "section",
-                    "usage": "vmd section <file|-> <heading-query> [--json]",
-                    "description": "Surgically extract the Markdown content under a matching heading"
+                    "usage": "vmd section <file|-> <heading-query> [--replace <text|->|--append <text|->|--prepend <text|->|--insert-after <text|->|--delete] [--json]",
+                    "description": "Surgically read or AST-safely mutate a Markdown section by heading title or slug"
+                },
+                {
+                    "name": "frontmatter",
+                    "usage": "vmd frontmatter <file|-> [--get <key>] [--set <key=val>...] [--delete <key>...] [--json]",
+                    "description": "Read, set, or delete YAML frontmatter properties"
+                },
+                {
+                    "name": "tasks",
+                    "usage": "vmd tasks [<file|dir|->] [--toggle N|--check N|--uncheck N] [--add <text> [--under <heading>]] [--todo-only] [--json]",
+                    "description": "List, toggle, check/uncheck, or add GFM checklist tasks across a file or entire workspace"
                 },
                 {
                     "name": "validate",
@@ -1632,11 +2560,6 @@ fn print_help(json: bool) {
                     "name": "render-diagram",
                     "usage": "vmd render-diagram <file.md|file.mmd|-> [--index N|--all] [--out <path|dir>] [--format png|svg] [--theme dark|light] [--scale 2.0] [--json]",
                     "description": "Headlessly render Mermaid diagrams to PNG or SVG using pure-Rust merman"
-                },
-                {
-                    "name": "tasks",
-                    "usage": "vmd tasks <file|-> [--toggle N] [--json]",
-                    "description": "List or surgically toggle GFM checklist items"
                 },
                 {
                     "name": "query",
@@ -1652,6 +2575,11 @@ fn print_help(json: bool) {
                     "name": "settings",
                     "usage": "vmd settings [--reset] [--json]",
                     "description": "Inspect or reset VMD user settings (settings.json)"
+                },
+                {
+                    "name": "update",
+                    "usage": "vmd update [--check] [--pre] [--json]",
+                    "description": "Check GitHub Releases for VMD updates, verify SHA-256, and install silently"
                 }
             ]
         });
@@ -1663,32 +2591,58 @@ fn print_help(json: bool) {
     }
 
     println!(
-        r#"VMD {APP_VERSION} — Ultra-Fast Native Markdown Viewer, Editor & Agent CLI
+        r#"VMD {APP_VERSION} — Native Markdown Sidecar, Viewer, Editor, MCP Server & Agent CLI
 
 USAGE:
-  vmd [OPTIONS] [FILE|FOLDER...]           Open GUI viewer/editor (resumes last session if empty)
-  vmd <COMMAND> [ARGS...]                  Run fast headless CLI tool (supports --json and `-` stdin)
+  vmd [OPTIONS] [FILE|FOLDER...]           Open GUI sidecar (wakes running/tray instance in <2ms)
+  vmd <COMMAND> [ARGS...]                  Run headless CLI / MCP tool (supports --json and `-` stdin)
 
-GUI OPTIONS:
+GUI SIDECAR OPTIONS:
   -m, --mode <view|split|edit>             Initial mode for opened file(s)
+  -s, --section <heading|slug>             Scroll straight to matching heading section
+  -l, --line <N>                           Scroll straight to 1-based line number
+      --follow                             Enable live Follow Agent auto-scroll on external writes
+      --pin, --always-on-top               Pin VMD window always-on-top as a floating sidecar
   -t, --theme <dark|light>                 Override UI & diagram theme
-      --sidebar <open|closed>              Override Explorer sidebar state
+      --sidebar <open|closed>              Override primary sidebar state
       --no-restore                         Skip restoring previous session on empty launch
+      --new-window                         Open a separate VMD window instead of reusing running instance
+      --settings                           Open directly in VS Code-style Settings
 
-HEADLESS CLI COMMANDS (Agent & Automation Friendly):
-  inspect <file|-> [--json]                Document metadata, stats, headings, diagrams, code & tasks
+LIVE SIDECAR & MCP COMMANDS:
+  mcp                                      Start built-in Model Context Protocol (MCP) stdio server
+  mcp-config [--client antigravity|claude|cursor|vscode]
+                                           Print ready-to-paste MCP configuration JSON
+  present <file|dir> [--section <h>] [--line N] [--mode M] [--follow] [--pin] [--no-focus] [--json]
+                                           Drive the human's live VMD sidecar window remotely
+  status [--json]                          Inspect live VMD sidecar window tabs, viewport & reviews
+  review [<file>] [--prompt] [--add <txt> --line N] [--resolve <id>|--resolve-all] [--json]
+                                           Inspect, export prompt for, or resolve human review comments
+
+WORKSPACE & SURGICAL AST COMMANDS:
+  context [<dir|file>] [--budget 4000] [--json]
+                                           Token-budgeted workspace doc map (AGENTS.md, PLAN.md, tasks)
+  search [<dir|file>] <query> [--max 30] [--json]
+                                           Heading-scoped Markdown search with section breadcrumbs
+  graph [<dir>] [--mermaid] [--json]       Workspace Markdown link graph, broken links & Mermaid output
+  inspect <file|-> [--json]                Frontmatter, token/word stats, headings, diagrams & tasks
   outline <file|-> [--max-depth N] [--json] Heading tree with slugs and line numbers
-  section <file|-> <query> [--json]        Extract a single section by heading name or slug
+  section <file|-> <query> [--replace|--append|--prepend|--insert-after <txt|->|--delete] [--json]
+                                           Surgically read or AST-safely mutate a heading section
+  frontmatter <file|-> [--get K] [--set K=V...] [--delete K...] [--json]
+                                           Read, set, or delete YAML frontmatter metadata
+  tasks [<file|dir|->] [--toggle|--check|--uncheck N] [--add <txt> [--under <h>]] [--todo-only] [--json]
+                                           List or mutate GFM checklist items across a file or repo
   validate <file|dir>... [--strict] [--no-diagrams] [--no-links] [--json]
-                                           Lint Markdown links, anchors & render-check Mermaid in pure Rust
-  render-diagram <file|-> [--index N|--all] [--out <path|dir>] [--format png|svg] [--theme dark|light] [--scale 2.0] [--json]
-                                           Render Mermaid diagrams headlessly to PNG or SVG
-  tasks <file|-> [--toggle N] [--json]     List or toggle GFM task list checkboxes
+                                           Lint Markdown links, anchors & compile-check Mermaid in Rust
+  render-diagram <file|-> [--index N|--all] [--out <path>] [--format png|svg] [--scale 2.0] [--json]
+                                           Headlessly render Mermaid diagrams to crisp PNG or SVG
   query <file|-> <--frontmatter|--code [--lang X]|--links|--tables|--diagrams> [--json]
                                            Extract structured blocks as text or JSON
   history [--remove <path>] [--clear] [--json]
                                            Inspect or prune cached recent files & folders
   settings [--reset] [--json]              Inspect or reset VMD user settings (settings.json)
+  update [--check] [--pre] [--json]        Check GitHub Releases, verify SHA-256 & self-update
   help [--json]                            Show this help (or machine-readable CLI schema with --json)
   version [--json]                         Show version and capabilities"#
     );
@@ -1701,9 +2655,11 @@ mod tests {
     #[test]
     fn extracts_section_by_heading_or_slug() {
         let md = "# Title\n\nIntro\n\n## Architecture Overview\n\nDetails here.\n\n### Sub\n\nMore.\n\n## Next\n\nEnd.\n";
-        let sec = extract_section(md, "architecture-overview").expect("section should match slug");
+        let sec =
+            extract_section(md, "architecture-overview").expect("section should match slug");
         assert_eq!(sec.heading, "Architecture Overview");
         assert_eq!(sec.level, 2);
+        assert!(sec.approx_tokens > 5);
         assert!(sec.markdown.contains("Details here."));
         assert!(sec.markdown.contains("### Sub"));
         assert!(!sec.markdown.contains("## Next"));
@@ -1725,7 +2681,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_gui_launch_flags() {
+    fn parses_gui_launch_flags_including_sidecar_options() {
         let args: Vec<String> = vec![
             "--mode".into(),
             "split".into(),
@@ -1733,6 +2689,10 @@ mod tests {
             "light".into(),
             "--sidebar".into(),
             "open".into(),
+            "--section".into(),
+            "auth-flow".into(),
+            "--follow".into(),
+            "--pin".into(),
             "README.md".into(),
         ];
         match handle_cli_args(&args) {
@@ -1740,6 +2700,9 @@ mod tests {
                 assert_eq!(opts.mode, Some(ViewMode::Split));
                 assert_eq!(opts.dark_mode, Some(false));
                 assert_eq!(opts.sidebar_open, Some(true));
+                assert_eq!(opts.section.as_deref(), Some("auth-flow"));
+                assert_eq!(opts.follow_agent, Some(true));
+                assert_eq!(opts.always_on_top, Some(true));
                 assert!(matches!(opts.target, LaunchTarget::Files(f) if f.len() == 1));
             }
             CliOutcome::Exit(code) => panic!("expected GUI launch, got Exit({code})"),

@@ -5,12 +5,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::VmdApp;
-use crate::state::{MermaidPreset, ViewMode, VmdSettings};
+use crate::state::{MermaidPreset, UpdateMode, ViewMode, VmdSettings};
 use crate::ui::{VmdPalette, tip};
+use crate::updater::UpdateState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsCategory {
     CommonlyUsed,
+    SidecarAndAgent,
     Appearance,
     FilesAndAutoSave,
     Editor,
@@ -21,6 +23,7 @@ pub enum SettingsCategory {
 impl SettingsCategory {
     pub const ALL: &'static [Self] = &[
         Self::CommonlyUsed,
+        Self::SidecarAndAgent,
         Self::Appearance,
         Self::FilesAndAutoSave,
         Self::Editor,
@@ -31,17 +34,19 @@ impl SettingsCategory {
     pub const fn label(self) -> &'static str {
         match self {
             Self::CommonlyUsed => "Commonly Used",
+            Self::SidecarAndAgent => "Sidecar & Agent",
             Self::Appearance => "Appearance",
             Self::FilesAndAutoSave => "Files & Auto-Save",
             Self::Editor => "Editor",
             Self::MarkdownAndDiagrams => "Markdown & Diagrams",
-            Self::WindowAndSystem => "Window & System",
+            Self::WindowAndSystem => "Window & Updates",
         }
     }
 
     pub const fn icon(self) -> IconName {
         match self {
             Self::CommonlyUsed => IconName::Star,
+            Self::SidecarAndAgent => IconName::Eye,
             Self::Appearance => IconName::Palette,
             Self::FilesAndAutoSave => IconName::FileText,
             Self::Editor => IconName::SquareTerminal,
@@ -61,6 +66,47 @@ struct SettingMeta {
 }
 
 const ALL_SETTINGS: &[SettingMeta] = &[
+    // Sidecar & Agent
+    SettingMeta {
+        id: "sidecar.liveWatch",
+        category: SettingsCategory::SidecarAndAgent,
+        common: true,
+        prefix: "Sidecar",
+        title: "Live Disk Watch & Hot Reload",
+        description: "Automatically detect external disk edits from AI coding agents or Git, hot-reloading clean tabs while protecting dirty tabs with a conflict banner.",
+    },
+    SettingMeta {
+        id: "sidecar.followAgent",
+        category: SettingsCategory::SidecarAndAgent,
+        common: true,
+        prefix: "Sidecar",
+        title: "Follow Agent Auto-Scroll",
+        description: "Automatically scroll the viewer to the latest block modified or appended on disk by an external agent.",
+    },
+    SettingMeta {
+        id: "sidecar.showDiffGutter",
+        category: SettingsCategory::SidecarAndAgent,
+        common: false,
+        prefix: "Sidecar",
+        title: "Live External Diff Gutter",
+        description: "Highlight blocks recently added or modified externally with colored left diff gutter bars.",
+    },
+    SettingMeta {
+        id: "sidecar.singleInstance",
+        category: SettingsCategory::SidecarAndAgent,
+        common: false,
+        prefix: "Sidecar",
+        title: "Single-Instance Fast Wakeup (<2ms IPC)",
+        description: "Forward new file opens and `vmd present` commands to the warm running or tray-resident VMD window instead of spawning duplicate windows.",
+    },
+    SettingMeta {
+        id: "window.alwaysOnTop",
+        category: SettingsCategory::SidecarAndAgent,
+        common: false,
+        prefix: "Sidecar",
+        title: "Pin Window Always-on-Top",
+        description: "Keep VMD floating above your IDE or terminal window as a persistent engineering sidecar.",
+    },
     // Appearance
     SettingMeta {
         id: "workbench.colorTheme",
@@ -101,6 +147,14 @@ const ALL_SETTINGS: &[SettingMeta] = &[
         prefix: "Appearance",
         title: "Reader Line Height",
         description: "Line height multiplier for paragraphs in the Markdown viewer.",
+    },
+    SettingMeta {
+        id: "workbench.breadcrumbs.enabled",
+        category: SettingsCategory::Appearance,
+        common: false,
+        prefix: "Appearance",
+        title: "Show Document Breadcrumbs & Agent Bar",
+        description: "Show section breadcrumb trail, token count, task progress, and 1-click @Copy pills below the tab bar.",
     },
     SettingMeta {
         id: "workbench.statusBar.visible",
@@ -209,7 +263,23 @@ const ALL_SETTINGS: &[SettingMeta] = &[
         title: "Clickable GFM Task Checkboxes",
         description: "Allow toggling [ ] / [x] checklist items directly inside View mode.",
     },
-    // Window & System
+    // Window & Updates
+    SettingMeta {
+        id: "update.mode",
+        category: SettingsCategory::WindowAndSystem,
+        common: true,
+        prefix: "Update",
+        title: "Auto-Update Mode",
+        description: "Configure how VMD checks GitHub Releases (`ThomasRohde/vmd`), verifies SHA-256 checksums, and downloads updates in the background.",
+    },
+    SettingMeta {
+        id: "update.includePrereleases",
+        category: SettingsCategory::WindowAndSystem,
+        common: false,
+        prefix: "Update",
+        title: "Include Pre-Release Builds",
+        description: "Opt into `-rc` and `-beta` pre-release updates from GitHub Releases.",
+    },
     SettingMeta {
         id: "window.escMinimizesToTray",
         category: SettingsCategory::WindowAndSystem,
@@ -278,6 +348,8 @@ pub fn render_settings_surface(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| "settings.json".to_string());
 
+    let update_banner = render_update_status_card(app, palette, cx).into_any_element();
+
     div()
         .size_full()
         .flex()
@@ -285,7 +357,6 @@ pub fn render_settings_surface(
         .bg(palette.editor_bg)
         .text_color(palette.fg)
         .overflow_hidden()
-        // Top Settings Header + Search Bar (VS Code style)
         .child(
             div()
                 .w_full()
@@ -337,6 +408,29 @@ pub fn render_settings_surface(
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
+                                .child(
+                                    div()
+                                        .id("settings-copy-mcp")
+                                        .h(px(26.))
+                                        .px(px(10.))
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .bg(palette.code_header_bg)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .text_xs()
+                                        .text_color(palette.fg)
+                                        .cursor_pointer()
+                                        .tooltip(tip("Copy stdio MCP Server config (`vmd mcp`) for Claude / Antigravity / Cursor"))
+                                        .hover(|s| s.bg(palette.hover_bg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.copy_mcp_config(cx);
+                                        }))
+                                        .child(Icon::new(IconName::Network).size(px(12.)))
+                                        .child("Copy MCP Config"),
+                                )
                                 .child(
                                     div()
                                         .id("settings-open-json")
@@ -416,9 +510,10 @@ pub fn render_settings_surface(
                             .items_center()
                             .gap(px(10.))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(search_state).prefix(Icon::new(IconName::Search).size(px(14.)))),
+                                div().flex_1().child(
+                                    Input::new(search_state)
+                                        .prefix(Icon::new(IconName::Search).size(px(14.))),
+                                ),
                             )
                             .when(!q_lower.is_empty(), |row| {
                                 row.child(
@@ -431,7 +526,6 @@ pub fn render_settings_surface(
                     )
                 }),
         )
-        // Main body: Left Category Tree + Right Settings Scroll Pane
         .child(
             div()
                 .flex_1()
@@ -439,7 +533,6 @@ pub fn render_settings_surface(
                 .flex()
                 .overflow_hidden()
                 .child(
-                    // Left Category Tree
                     div()
                         .w(px(210.))
                         .h_full()
@@ -504,7 +597,6 @@ pub fn render_settings_surface(
                         })),
                 )
                 .child(
-                    // Right Settings List
                     div()
                         .relative()
                         .flex_1()
@@ -524,8 +616,9 @@ pub fn render_settings_surface(
                                         .max_w(px(760.))
                                         .flex()
                                         .flex_col()
-                                        .gap(px(6.))
+                                        .gap(px(10.))
                                         .pb(px(64.))
+                                        .child(update_banner)
                                         .when(setting_rows.is_empty(), |el| {
                                             el.child(
                                                 div()
@@ -546,6 +639,175 @@ pub fn render_settings_surface(
         )
 }
 
+fn render_update_status_card(
+    app: &VmdApp,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let cur_ver = env!("CARGO_PKG_VERSION");
+    let (status_line, cta_label, cta_primary) = match &app.update_state {
+        UpdateState::Idle => (
+            format!("VMD v{cur_ver} · Automatic SHA-256 verified updates from GitHub Releases"),
+            "Check for Updates".to_string(),
+            false,
+        ),
+        UpdateState::Checking { .. } => (
+            "Checking GitHub Releases (ThomasRohde/vmd) for updates…".to_string(),
+            "Checking…".to_string(),
+            false,
+        ),
+        UpdateState::UpToDate { version } => (
+            format!("VMD v{version} is up to date."),
+            "Check Again".to_string(),
+            false,
+        ),
+        UpdateState::Available { info } => (
+            format!("New release VMD v{} is available! {}", info.version, info.notes_excerpt),
+            format!("Download v{}", info.version),
+            true,
+        ),
+        UpdateState::Downloading { info } => (
+            format!("Downloading {} and verifying SHA-256 checksum…", info.installer_name),
+            "Downloading…".to_string(),
+            false,
+        ),
+        UpdateState::ReadyToInstall { info, .. } => (
+            format!(
+                "VMD v{} is downloaded and SHA-256 verified. Restart to upgrade silently and resume your session.",
+                info.version
+            ),
+            format!("Restart to Update (v{})", info.version),
+            true,
+        ),
+        UpdateState::Applying { version } => (
+            format!("Applying VMD v{version} update…"),
+            "Updating…".to_string(),
+            false,
+        ),
+        UpdateState::Error { message } => (
+            format!("Update check note: {message}"),
+            "Retry Check".to_string(),
+            false,
+        ),
+    };
+
+    div()
+        .w_full()
+        .px(px(16.))
+        .py(px(12.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(if cta_primary {
+            palette.accent
+        } else {
+            palette.border
+        })
+        .bg(palette.code_bg)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(14.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.fg_heading)
+                                .child(format!("VMD v{cur_ver}")),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(palette.accent_soft)
+                                .text_size(px(10.))
+                                .text_color(palette.accent)
+                                .child(format!("Updates: {}", app.settings.update_mode.label())),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.fg_muted)
+                        .child(status_line),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id("settings-release-notes")
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.code_header_bg)
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .text_color(palette.fg_muted)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_release_notes(cx);
+                        }))
+                        .child("Release Notes"),
+                )
+                .child(
+                    div()
+                        .id("settings-update-cta")
+                        .h(px(28.))
+                        .px(px(12.))
+                        .rounded(px(4.))
+                        .bg(if cta_primary {
+                            palette.accent
+                        } else {
+                            palette.code_header_bg
+                        })
+                        .border_1()
+                        .border_color(if cta_primary {
+                            palette.accent
+                        } else {
+                            palette.border
+                        })
+                        .text_color(if cta_primary {
+                            rgb(0xffffff).into()
+                        } else {
+                            palette.fg
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.handle_update_action(window, cx);
+                        }))
+                        .child(Icon::new(IconName::RefreshCw).size(px(12.)))
+                        .child(cta_label),
+                ),
+        )
+}
+
 fn render_setting_row(
     row_idx: usize,
     meta: &SettingMeta,
@@ -555,6 +817,71 @@ fn render_setting_row(
     cx: &mut Context<VmdApp>,
 ) -> impl IntoElement {
     let (modified, control, reset_fn): (bool, AnyElement, fn(&mut VmdSettings)) = match meta.id {
+        "sidecar.liveWatch" => (
+            s.live_watch != d.live_watch,
+            bool_toggle(
+                meta.id,
+                s.live_watch,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| s.live_watch = !s.live_watch);
+                }),
+            )
+            .into_any_element(),
+            |s| s.live_watch = VmdSettings::default().live_watch,
+        ),
+        "sidecar.followAgent" => (
+            s.follow_agent != d.follow_agent,
+            bool_toggle(
+                meta.id,
+                s.follow_agent,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.toggle_follow_agent(window, cx);
+                }),
+            )
+            .into_any_element(),
+            |s| s.follow_agent = VmdSettings::default().follow_agent,
+        ),
+        "sidecar.showDiffGutter" => (
+            s.show_diff_gutter != d.show_diff_gutter,
+            bool_toggle(
+                meta.id,
+                s.show_diff_gutter,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| s.show_diff_gutter = !s.show_diff_gutter);
+                }),
+            )
+            .into_any_element(),
+            |s| s.show_diff_gutter = VmdSettings::default().show_diff_gutter,
+        ),
+        "sidecar.singleInstance" => (
+            s.single_instance != d.single_instance,
+            bool_toggle(
+                meta.id,
+                s.single_instance,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| s.single_instance = !s.single_instance);
+                }),
+            )
+            .into_any_element(),
+            |s| s.single_instance = VmdSettings::default().single_instance,
+        ),
+        "window.alwaysOnTop" => (
+            s.always_on_top != d.always_on_top,
+            bool_toggle(
+                meta.id,
+                s.always_on_top,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.toggle_always_on_top(window, cx);
+                }),
+            )
+            .into_any_element(),
+            |s| s.always_on_top = VmdSettings::default().always_on_top,
+        ),
         "workbench.colorTheme" => (
             s.dark_mode != d.dark_mode,
             segmented_pills(
@@ -649,6 +976,19 @@ fn render_setting_row(
             )
             .into_any_element(),
             |s| s.line_height_pct = VmdSettings::default().line_height_pct,
+        ),
+        "workbench.breadcrumbs.enabled" => (
+            s.show_breadcrumbs != d.show_breadcrumbs,
+            bool_toggle(
+                meta.id,
+                s.show_breadcrumbs,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| s.show_breadcrumbs = !s.show_breadcrumbs);
+                }),
+            )
+            .into_any_element(),
+            |s| s.show_breadcrumbs = VmdSettings::default().show_breadcrumbs,
         ),
         "workbench.statusBar.visible" => (
             s.show_status_bar != d.show_status_bar,
@@ -853,6 +1193,40 @@ fn render_setting_row(
             )
             .into_any_element(),
             |s| s.clickable_task_lists = VmdSettings::default().clickable_task_lists,
+        ),
+        "update.mode" => {
+            let opts: Vec<(UpdateMode, &'static str)> =
+                UpdateMode::ALL.iter().map(|m| (*m, m.label())).collect();
+            (
+                s.update_mode != d.update_mode,
+                segmented_pills(
+                    meta.id,
+                    &opts,
+                    s.update_mode,
+                    palette,
+                    cx,
+                    |this, val, window, cx| {
+                        this.update_settings(window, cx, |s| s.update_mode = val);
+                    },
+                )
+                .into_any_element(),
+                |s| s.update_mode = VmdSettings::default().update_mode,
+            )
+        }
+        "update.includePrereleases" => (
+            s.update_include_prereleases != d.update_include_prereleases,
+            bool_toggle(
+                meta.id,
+                s.update_include_prereleases,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| {
+                        s.update_include_prereleases = !s.update_include_prereleases;
+                    });
+                }),
+            )
+            .into_any_element(),
+            |s| s.update_include_prereleases = VmdSettings::default().update_include_prereleases,
         ),
         "window.escMinimizesToTray" => (
             s.esc_minimizes_to_tray != d.esc_minimizes_to_tray,
@@ -1149,11 +1523,17 @@ fn numeric_stepper(
 
 fn count_modified(s: &VmdSettings, d: &VmdSettings) -> usize {
     [
+        s.live_watch != d.live_watch,
+        s.follow_agent != d.follow_agent,
+        s.show_diff_gutter != d.show_diff_gutter,
+        s.single_instance != d.single_instance,
+        s.always_on_top != d.always_on_top,
         s.dark_mode != d.dark_mode,
         s.viewer_font_size != d.viewer_font_size,
         s.code_font_size != d.code_font_size,
         s.reader_max_width != d.reader_max_width,
         s.line_height_pct != d.line_height_pct,
+        s.show_breadcrumbs != d.show_breadcrumbs,
         s.show_status_bar != d.show_status_bar,
         s.auto_save != d.auto_save,
         s.auto_save_delay_ms != d.auto_save_delay_ms,
@@ -1167,6 +1547,8 @@ fn count_modified(s: &VmdSettings, d: &VmdSettings) -> usize {
         s.mermaid_scale_tenths != d.mermaid_scale_tenths,
         s.frontmatter_expanded != d.frontmatter_expanded,
         s.clickable_task_lists != d.clickable_task_lists,
+        s.update_mode != d.update_mode,
+        s.update_include_prereleases != d.update_include_prereleases,
         s.esc_minimizes_to_tray != d.esc_minimizes_to_tray,
         s.explorer_markdown_only != d.explorer_markdown_only,
         s.show_cold_open_metric != d.show_cold_open_metric,

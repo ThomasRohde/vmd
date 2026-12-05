@@ -136,6 +136,17 @@ mod win {
         fn PostMessageW(h_wnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
         fn ShowWindow(h_wnd: Hwnd, n_cmd_show: i32) -> i32;
         fn SetForegroundWindow(h_wnd: Hwnd) -> i32;
+        fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+        fn IsIconic(h_wnd: Hwnd) -> i32;
+        fn SetWindowPos(
+            h_wnd: Hwnd,
+            h_wnd_insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
         fn GetForegroundWindow() -> Hwnd;
         fn GetActiveWindow() -> Hwnd;
         fn IsWindow(h_wnd: Hwnd) -> i32;
@@ -508,10 +519,73 @@ mod win {
             }
         }
     }
+
+    /// Restores the VMD window if hidden in the tray or minimized, and optionally brings it to foreground.
+    pub fn restore_or_focus_window(focus: bool) -> bool {
+        let hwnd = unsafe { find_main_window() };
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return false;
+        }
+        TARGET_HWND.store(hwnd as isize, Ordering::SeqCst);
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            if focus {
+                SetForegroundWindow(hwnd);
+            }
+        }
+        cleanup_tray();
+        true
+    }
+
+    /// Toggles native Win32 Always-on-Top (`HWND_TOPMOST` / `HWND_NOTOPMOST`) for sidecar pinning.
+    pub fn set_always_on_top(enabled: bool) -> bool {
+        const HWND_TOPMOST: isize = -1;
+        const HWND_NOTOPMOST: isize = -2;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+
+        let hwnd = unsafe { find_main_window() };
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return false;
+        }
+        TARGET_HWND.store(hwnd as isize, Ordering::SeqCst);
+        let insert_after = if enabled {
+            HWND_TOPMOST as Hwnd
+        } else {
+            HWND_NOTOPMOST as Hwnd
+        };
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            ) != 0
+        }
+    }
+
+    /// Grants foreground activation permission to a running VMD instance before sending an IPC command.
+    pub fn allow_foreground_process(pid: u32) {
+        unsafe {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+    }
 }
 
 #[cfg(windows)]
-pub use win::{cleanup_tray, minimize_to_tray};
+pub use win::{
+    allow_foreground_process, cleanup_tray, minimize_to_tray, restore_or_focus_window,
+    set_always_on_top,
+};
 
 #[cfg(not(windows))]
 pub fn minimize_to_tray() -> bool {
@@ -520,3 +594,16 @@ pub fn minimize_to_tray() -> bool {
 
 #[cfg(not(windows))]
 pub fn cleanup_tray() {}
+
+#[cfg(not(windows))]
+pub fn restore_or_focus_window(_focus: bool) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn set_always_on_top(_enabled: bool) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn allow_foreground_process(_pid: u32) {}

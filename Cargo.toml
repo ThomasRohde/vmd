@@ -1,12 +1,13 @@
 [package]
 name = "vmd"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/ThomasRohde/vmd"
 default-run = "vmd"
-description = "Extremely fast native Markdown viewer, editor, and pure-Rust Mermaid CLI built with Rust, GPUI, and GPUI Kit"
-keywords = ["markdown", "mermaid", "gpui", "viewer", "editor"]
-categories = ["text-editors", "command-line-utilities"]
+description = "Ultra-fast native Markdown sidecar, viewer, editor, embedded MCP server, and pure-Rust Mermaid CLI built with Rust, GPUI, and GPUI Kit"
+keywords = ["markdown", "mermaid", "mcp", "gpui", "sidecar"]
+categories = ["text-editors", "command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "vmd"

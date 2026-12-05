@@ -7,11 +7,12 @@
 !include "x64.nsh"
 
 !define APP_NAME "VMD"
-!define APP_DISPLAY_NAME "VMD — Fast Markdown Viewer & Editor"
+!define APP_DISPLAY_NAME "VMD — Native Markdown & Agentic Sidecar"
 !ifndef APP_VERSION
-    !define APP_VERSION "0.1.0"
+    !define APP_VERSION "0.2.0"
 !endif
-!define APP_PUBLISHER "VMD"
+!define APP_PUBLISHER "Thomas Rohde"
+!define APP_URL "https://github.com/ThomasRohde/vmd"
 !define APP_EXE "vmd.exe"
 !define PROG_ID "VMD.MarkdownFile"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
@@ -121,6 +122,8 @@ Section "!VMD Application (required)" SecCore
     WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_DISPLAY_NAME}"
     WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
     WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "${APP_PUBLISHER}"
+    WriteRegStr HKCU "${UNINST_KEY}" "URLInfoAbout" "${APP_URL}"
+    WriteRegStr HKCU "${UNINST_KEY}" "URLUpdateInfo" "${APP_URL}/releases"
     WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
     WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\vmd.ico"
     WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'

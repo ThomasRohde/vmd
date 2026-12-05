@@ -1,9 +1,10 @@
 //! Thin Windows console launcher installed as `<VMD>\bin\vmd.exe` on User `PATH`.
 //!
-//! - For headless CLI subcommands (`inspect`, `outline`, `section`, `validate`,
-//!   `render-diagram`, `tasks`, `query`, `history`, `help`, `version`), runs the
-//!   parent `vmd.exe` synchronously with inherited stdin/stdout/stderr and propagates
-//!   its exact exit code — ideal for PowerShell, CI, and AI agents like Antigravity.
+//! - For headless CLI & MCP subcommands (`mcp`, `mcp-config`, `present`, `status`, `review`,
+//!   `inspect`, `outline`, `section`, `frontmatter`, `validate`, `render-diagram`, `tasks`,
+//!   `search`, `graph`, `context`, `query`, `history`, `settings`, `help`, `version`), runs
+//!   the parent `vmd.exe` synchronously with inherited stdin/stdout/stderr and propagates its
+//!   exact exit code — ideal for PowerShell, MCP hosts, CI, and AI agents like Antigravity.
 //! - For GUI launches (`vmd`, `vmd README.md`, `vmd . --mode split`), spawns the
 //!   parent `vmd.exe` detached and returns immediately with zero console hang.
 
@@ -21,19 +22,30 @@ fn is_headless_cli(args: &[String]) -> bool {
             | "-V"
             | "--version"
             | "version"
+            | "mcp"
+            | "mcp-config"
+            | "present"
+            | "status"
+            | "review"
             | "inspect"
             | "outline"
             | "section"
+            | "frontmatter"
             | "validate"
             | "render-diagram"
             | "tasks"
+            | "search"
+            | "graph"
+            | "context"
             | "query"
             | "history"
             | "settings"
+            | "update"
     ) {
         return true;
     }
-    args.iter().any(|a| a == "-h" || a == "--help" || a == "-V" || a == "--version")
+    args.iter()
+        .any(|a| a == "-h" || a == "--help" || a == "-V" || a == "--version")
 }
 
 fn find_vmd_exe() -> PathBuf {

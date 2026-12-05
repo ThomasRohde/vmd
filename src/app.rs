@@ -1,24 +1,43 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::component::input::{Editor, Escape as InputEscape, InputEvent, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::{Icon, IconName, Theme, ThemeMode, TitleBar};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::cli::{extract_section, heading_slug, validate_document};
+use crate::diagrams::mermaid::MermaidBackend;
 use crate::diagrams::{DiagramCache, DiagramCacheKey, render_diagram_blocking};
-use crate::markdown::{Block, BlockKind, DiagramDialect, toggle_task_checkbox};
-use crate::state::{
-    DocumentTab, ExplorerTree, HistoryCache, SavedSidebarTab, SavedWindowBounds, SessionState,
-    SessionTab, ViewMode, VmdSettings, normalize_path, paths_equal,
+use crate::ipc::{
+    IncomingIpcCommand, IpcRequest, IpcResponse, LiveSidecarStatus, LiveTabInfo,
 };
+use crate::markdown::{Block, BlockKind, DiagramDialect, toggle_task_checkbox};
+use crate::state::document::DiskStamp;
+use crate::state::{
+    DocumentTab, ExplorerTree, HistoryCache, ReviewStore, SavedSidebarTab, SavedWindowBounds,
+    SessionState, SessionTab, UpdateMode, ViewMode, VmdSettings, normalize_path, paths_equal,
+};
+use crate::updater::{
+    GITHUB_RELEASES_PAGE, ReleaseUpdateInfo, UpdateState, check_for_updates_blocking,
+    download_and_verify_update_blocking, spawn_silent_update_and_relaunch,
+};
+use crate::ui::palette::{PaletteActionKind, PaletteMode, build_palette_items, render_palette_modal};
 use crate::ui::settings::render_settings_surface;
 use crate::ui::sidebar::{render_activity_bar, render_sidebar};
 use crate::ui::status_bar::render_status_bar;
-use crate::ui::tabs::render_tab_bar;
-use crate::ui::viewer::{render_markdown_viewer, render_welcome_surface};
+use crate::ui::tabs::{render_breadcrumb_bar, render_conflict_banner, render_tab_bar};
+use crate::ui::viewer::{
+    render_find_bar, render_lightbox_modal, render_markdown_viewer, render_welcome_surface,
+};
 use crate::ui::{SettingsCategory, VmdPalette, tip_action};
+use crate::workspace::{
+    SearchHit, approx_tokens, byte_offset_to_line, collect_workspace_markdown_files,
+    extract_file_tasks, search_markdown,
+};
 
 actions!(
     vmd,
@@ -37,6 +56,22 @@ actions!(
         NextTabAction,
         ToggleThemeAction,
         OpenSettingsAction,
+        OpenCommandPalette,
+        OpenQuickOpen,
+        GoToHeadingAction,
+        OpenFindInView,
+        FindNextAction,
+        FindPrevAction,
+        OpenWorkspaceSearch,
+        OpenTasksAndReview,
+        ToggleFollowAgent,
+        ToggleAlwaysOnTop,
+        NextExternalChange,
+        PrevExternalChange,
+        CopyAgentContext,
+        CopyReviewPrompt,
+        PaletteUp,
+        PaletteDown,
         MinimizeToTray,
         QuitApp,
     ]
@@ -46,6 +81,8 @@ actions!(
 pub enum SidebarTab {
     Explorer,
     Outline,
+    Search,
+    TasksAndReview,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -54,6 +91,29 @@ pub enum LaunchTarget {
     Empty,
     Files(Vec<PathBuf>),
     Folder(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewDraftTarget {
+    pub block_idx: usize,
+    pub heading: Option<String>,
+    pub heading_slug: Option<String>,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum LightboxContent {
+    Diagram {
+        dialect: String,
+        source: String,
+        content_hash: u64,
+    },
+    Image {
+        alt: String,
+        path: PathBuf,
+    },
 }
 
 pub struct VmdApp {
@@ -72,6 +132,9 @@ pub struct VmdApp {
     pub explorer: ExplorerTree,
     pub history: HistoryCache,
     pub diagram_cache: DiagramCache,
+    pub reviews: ReviewStore,
+    reviews_disk_mtime: Option<SystemTime>,
+    workspace_dir_count: Option<usize>,
 
     pub settings: VmdSettings,
     pub settings_open: bool,
@@ -80,10 +143,48 @@ pub struct VmdApp {
     pub settings_search: Option<Entity<InputState>>,
     settings_search_sub: Option<Subscription>,
 
+    // Command Palette & Quick Open (`Ctrl+Shift+P` / `Ctrl+P`)
+    pub palette_mode: Option<PaletteMode>,
+    pub palette_input: Option<Entity<InputState>>,
+    palette_input_sub: Option<Subscription>,
+    pub palette_selected: usize,
+    pub palette_scroll: ScrollHandle,
+    pub palette_workspace_files: Vec<PathBuf>,
+
+    // In-Viewer Find (`Ctrl+F`)
+    pub find_open: bool,
+    pub find_input: Option<Entity<InputState>>,
+    find_input_sub: Option<Subscription>,
+    pub find_matches: Vec<usize>,
+    pub find_cursor: usize,
+
+    // Workspace Search Sidebar (`Ctrl+Shift+F`)
+    pub workspace_search_input: Option<Entity<InputState>>,
+    workspace_search_sub: Option<Subscription>,
+    pub workspace_search_hits: Vec<SearchHit>,
+    pub workspace_search_total: usize,
+
+    // Inline Human Review Annotation Composer
+    pub review_draft: Option<ReviewDraftTarget>,
+    pub review_input: Option<Entity<InputState>>,
+    review_input_sub: Option<Subscription>,
+
+    // Full-window Diagram / Image Lightbox
+    pub lightbox: Option<LightboxContent>,
+
+    // VS Code-style Auto-Updater State
+    pub update_state: UpdateState,
+    _update_scheduler_task: Option<Task<()>>,
+
+    // Sidecar Runtime State
     pub dark_mode: bool,
     pub auto_save: bool,
+    pub follow_agent: bool,
+    pub always_on_top: bool,
     autosave_generation: u64,
     autosave_task: Option<Task<()>>,
+    _disk_watch_task: Option<Task<()>>,
+    _ipc_poll_task: Option<Task<()>>,
     pub cold_open_ms: Option<f64>,
     pub status_message: Option<String>,
     last_synced_editor_scroll_y: Option<f32>,
@@ -92,20 +193,36 @@ pub struct VmdApp {
 const BUILTIN_SHOWCASE: &str = include_str!("../examples/showcase.md");
 
 impl VmdApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         gui_opts: crate::cli::GuiLaunchOptions,
-        settings: VmdSettings,
+        mut settings: VmdSettings,
         session: SessionState,
+        ipc_rx: Option<Receiver<IncomingIpcCommand>>,
         startup_instant: Instant,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         let history = HistoryCache::load();
+        let reviews = ReviewStore::load();
+        let reviews_disk_mtime = ReviewStore::storage_path()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+
         let saved_sidebar_tab = match session.sidebar_tab {
             SavedSidebarTab::Explorer => SidebarTab::Explorer,
             SavedSidebarTab::Outline => SidebarTab::Outline,
+            SavedSidebarTab::Search => SidebarTab::Search,
+            SavedSidebarTab::TasksAndReview => SidebarTab::TasksAndReview,
         };
+
+        if let Some(follow) = gui_opts.follow_agent {
+            settings.follow_agent = follow;
+        }
+        if let Some(pin) = gui_opts.always_on_top {
+            settings.always_on_top = pin;
+        }
 
         let mut explorer = ExplorerTree::new_lazy(None);
         explorer.markdown_only = settings.explorer_markdown_only;
@@ -113,6 +230,8 @@ impl VmdApp {
         let initial_file_mode = gui_opts.mode.unwrap_or(settings.default_open_mode);
         let should_restore = !gui_opts.no_restore && settings.restore_session;
         let auto_save = settings.auto_save;
+        let follow_agent = settings.follow_agent;
+        let always_on_top = settings.always_on_top;
 
         let mut app = Self {
             focus_handle,
@@ -128,16 +247,44 @@ impl VmdApp {
             explorer,
             history,
             diagram_cache: DiagramCache::default(),
+            reviews,
+            reviews_disk_mtime,
+            workspace_dir_count: None,
             settings,
             settings_open: false,
             settings_category: SettingsCategory::CommonlyUsed,
             settings_scroll: ScrollHandle::new(),
             settings_search: None,
             settings_search_sub: None,
+            palette_mode: None,
+            palette_input: None,
+            palette_input_sub: None,
+            palette_selected: 0,
+            palette_scroll: ScrollHandle::new(),
+            palette_workspace_files: Vec::new(),
+            find_open: false,
+            find_input: None,
+            find_input_sub: None,
+            find_matches: Vec::new(),
+            find_cursor: 0,
+            workspace_search_input: None,
+            workspace_search_sub: None,
+            workspace_search_hits: Vec::new(),
+            workspace_search_total: 0,
+            review_draft: None,
+            review_input: None,
+            review_input_sub: None,
+            lightbox: None,
+            update_state: UpdateState::Idle,
+            _update_scheduler_task: None,
             dark_mode: effective_dark,
             auto_save,
+            follow_agent,
+            always_on_top,
             autosave_generation: 0,
             autosave_task: None,
+            _disk_watch_task: None,
+            _ipc_poll_task: None,
             cold_open_ms: None,
             status_message: None,
             last_synced_editor_scroll_y: None,
@@ -145,8 +292,6 @@ impl VmdApp {
 
         match gui_opts.target {
             LaunchTarget::Files(paths) => {
-                // Cold-open fast path: Explorer stays collapsed (zero directory scan),
-                // parent folder is lazily bound for when the user opens Explorer later.
                 app.sidebar_open = gui_opts.sidebar_open.unwrap_or(false);
                 let mut first_parent: Option<PathBuf> = None;
                 for path in paths {
@@ -177,8 +322,7 @@ impl VmdApp {
                 app.explorer.set_root(norm.clone(), app.sidebar_open);
                 app.history.record_folder(&norm);
 
-                // If the folder has a README.md, open it immediately in View (or requested) mode.
-                for candidate in ["README.md", "readme.md", "index.md"] {
+                for candidate in ["README.md", "readme.md", "AGENTS.md", "index.md"] {
                     let p = norm.join(candidate);
                     if p.is_file() {
                         app.open_file_fast(p, initial_file_mode, cx);
@@ -193,7 +337,6 @@ impl VmdApp {
                 app.persist_session_async(Some(window), cx);
             }
             LaunchTarget::Empty => {
-                // Resume right where the user left off (unless --no-restore was passed)!
                 app.sidebar_open = gui_opts.sidebar_open.unwrap_or(session.sidebar_open);
                 if let Some(root) = session.workspace_root
                     && root.is_dir()
@@ -240,14 +383,590 @@ impl VmdApp {
             }
         }
 
-        // Queue any Mermaid diagrams in the active tab on background threads (never blocks frame 1)
+        if app.sidebar_open && app.sidebar_tab == SidebarTab::Search {
+            app.ensure_workspace_search_input(window, cx);
+        }
+
+        // Apply optional initial section / line jump after initial layout settles
+        if let Some(sec_q) = gui_opts.section {
+            app.schedule_deferred_jump(Some(sec_q), gui_opts.line, cx);
+        } else if let Some(ln) = gui_opts.line {
+            app.schedule_deferred_jump(None, Some(ln), cx);
+        }
+
+        if always_on_top {
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |_, _| {
+                bg.timer(Duration::from_millis(120)).await;
+                let _ = crate::tray::set_always_on_top(true);
+            })
+            .detach();
+        }
+
         app.queue_diagrams_for_active_tab(cx);
         if gui_opts.open_settings {
             app.toggle_settings(window, cx);
         }
+
+        app.start_disk_watcher(window, cx);
+        app.start_auto_update_scheduler(cx);
+        if let Some(rx) = ipc_rx {
+            app.start_ipc_poller(rx, window, cx);
+        }
+
         window.focus(&app.focus_handle, cx);
         app
     }
+
+    fn schedule_deferred_jump(
+        &self,
+        section: Option<String>,
+        line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            bg.timer(Duration::from_millis(80)).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(sec) = &section {
+                    this.scroll_to_heading_query(sec, cx);
+                } else if let Some(ln) = line {
+                    this.scroll_to_source_line(ln, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ========================================================================
+    // VS Code-Style Auto-Update (Background Check, SHA-256 Download, Silent Restart)
+    // ========================================================================
+
+    fn start_auto_update_scheduler(&mut self, cx: &mut Context<Self>) {
+        let bg = cx.background_executor().clone();
+        self._update_scheduler_task = Some(cx.spawn(async move |this, cx| {
+            // Delay initial check by 4s so cold-open rendering has 100% of resources
+            bg.timer(Duration::from_secs(4)).await;
+            loop {
+                let should_check = this
+                    .update(cx, |this, cx| {
+                        if this.settings.update_mode != UpdateMode::None
+                            && !matches!(
+                                this.update_state,
+                                UpdateState::Checking { .. }
+                                    | UpdateState::Downloading { .. }
+                                    | UpdateState::ReadyToInstall { .. }
+                                    | UpdateState::Applying { .. }
+                            )
+                        {
+                            this.check_for_updates(false, cx);
+                        }
+                    })
+                    .is_ok();
+                if !should_check {
+                    break;
+                }
+                // Re-check every 4 hours while running / minimized in system tray
+                bg.timer(Duration::from_secs(4 * 3600)).await;
+            }
+        }));
+    }
+
+    pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking { .. } | UpdateState::Downloading { .. }
+        ) {
+            return;
+        }
+        let include_pre = self.settings.update_include_prereleases;
+        let mode = self.settings.update_mode;
+        self.update_state = UpdateState::Checking { manual };
+        if manual {
+            self.status_message = Some("Checking GitHub Releases for updates…".to_string());
+        }
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let cur_ver = env!("CARGO_PKG_VERSION");
+            let check_res = bg
+                .spawn(async move { check_for_updates_blocking(cur_ver, include_pre) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| match check_res {
+                Ok(None) => {
+                    this.update_state = UpdateState::UpToDate {
+                        version: cur_ver.to_string(),
+                    };
+                    if manual {
+                        this.status_message =
+                            Some(format!("VMD v{cur_ver} is up to date"));
+                    }
+                    cx.notify();
+                }
+                Ok(Some(info)) => {
+                    if manual || mode == UpdateMode::Default {
+                        this.start_downloading_update(info, cx);
+                    } else {
+                        let ver = info.version.clone();
+                        this.update_state = UpdateState::Available { info };
+                        this.status_message =
+                            Some(format!("Update available: VMD v{ver}"));
+                        cx.notify();
+                    }
+                }
+                Err(err) => {
+                    if manual {
+                        this.update_state = UpdateState::Error {
+                            message: err.clone(),
+                        };
+                        this.status_message = Some(format!("Update check failed: {err}"));
+                    } else {
+                        this.update_state = UpdateState::Idle;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn start_downloading_update(&mut self, info: ReleaseUpdateInfo, cx: &mut Context<Self>) {
+        let ver = info.version.clone();
+        self.update_state = UpdateState::Downloading { info: info.clone() };
+        self.status_message = Some(format!("Downloading VMD v{ver} update…"));
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let info_for_dl = info.clone();
+            let dl_res = bg
+                .spawn(async move { download_and_verify_update_blocking(&info_for_dl) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| match dl_res {
+                Ok(installer_path) => {
+                    let ver = info.version.clone();
+                    this.update_state = UpdateState::ReadyToInstall {
+                        info,
+                        installer_path,
+                    };
+                    this.status_message = Some(format!(
+                        "VMD v{ver} downloaded & SHA-256 verified — click Restart to Update"
+                    ));
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.update_state = UpdateState::Error {
+                        message: err.clone(),
+                    };
+                    this.status_message = Some(format!("Update download failed: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn handle_update_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.update_state.clone() {
+            UpdateState::Available { info } => {
+                self.start_downloading_update(info, cx);
+            }
+            UpdateState::ReadyToInstall {
+                info,
+                installer_path,
+            } => {
+                self.restart_to_apply_update(&info.version, &installer_path, window, cx);
+            }
+            UpdateState::Checking { .. } | UpdateState::Downloading { .. } => {}
+            _ => {
+                self.check_for_updates(true, cx);
+            }
+        }
+    }
+
+    pub fn restart_to_apply_update(
+        &mut self,
+        version: &str,
+        installer_path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_autosave_sync();
+        self.save_session_sync(Some(window));
+        match spawn_silent_update_and_relaunch(installer_path, true) {
+            Ok(()) => {
+                self.update_state = UpdateState::Applying {
+                    version: version.to_string(),
+                };
+                crate::tray::cleanup_tray();
+                cx.quit();
+            }
+            Err(err) => {
+                self.update_state = UpdateState::Error {
+                    message: err.clone(),
+                };
+                self.set_status(format!("Failed to apply update: {err}"), cx);
+            }
+        }
+    }
+
+    pub fn open_release_notes(&mut self, cx: &mut Context<Self>) {
+        let url = match &self.update_state {
+            UpdateState::Available { info }
+            | UpdateState::Downloading { info }
+            | UpdateState::ReadyToInstall { info, .. } => info.html_url.as_str(),
+            _ => GITHUB_RELEASES_PAGE,
+        };
+        open_external_uri(url);
+        self.set_status("Opened VMD Release Notes in browser", cx);
+    }
+
+    // ========================================================================
+    // Live Disk Watcher & Single-Instance Sidecar IPC Poller
+    // ========================================================================
+
+    fn start_disk_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bg = cx.background_executor().clone();
+        self._disk_watch_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                bg.timer(Duration::from_millis(380)).await;
+                let keep_going = this.update_in(cx, |this, window, cx| {
+                    this.poll_external_disk_changes(window, cx);
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn poll_external_disk_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 1. Sync external review changes (from `vmd review` CLI or `vmd mcp`)
+        if let Some(rev_path) = ReviewStore::storage_path()
+            && let Ok(meta) = std::fs::metadata(&rev_path)
+            && let Ok(mtime) = meta.modified()
+            && self.reviews_disk_mtime != Some(mtime)
+        {
+            self.reviews_disk_mtime = Some(mtime);
+            self.reviews = ReviewStore::load();
+            cx.notify();
+        }
+
+        if !self.settings.live_watch {
+            return;
+        }
+
+        // 2. Check open tabs for external writes (e.g. from Antigravity / Claude Code / git)
+        let active_idx = self.active_tab_index;
+        let mut reloaded_active_last_block: Option<usize> = None;
+        let mut reloaded_active_changed_count = 0usize;
+        let mut any_ui_change = false;
+
+        for idx in 0..self.tabs.len() {
+            let Some(path) = self.tabs[idx].path.clone() else {
+                continue;
+            };
+            let Some(new_stamp) = DiskStamp::for_path(&path) else {
+                continue;
+            };
+            if self.tabs[idx].disk_stamp == Some(new_stamp) {
+                continue;
+            }
+            let Ok(disk_content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+
+            if disk_content == self.tabs[idx].content {
+                self.tabs[idx].disk_stamp = Some(new_stamp);
+                continue;
+            }
+
+            if self.tabs[idx].is_dirty() {
+                self.tabs[idx].disk_stamp = Some(new_stamp);
+                if !self.tabs[idx].disk_conflict {
+                    self.tabs[idx].disk_conflict = true;
+                    any_ui_change = true;
+                }
+            } else {
+                self.tabs[idx].apply_external_disk_content(disk_content, Some(new_stamp));
+                self.tabs[idx].sync_editor_value(window, cx);
+                any_ui_change = true;
+
+                if Some(idx) == active_idx {
+                    reloaded_active_changed_count = self.tabs[idx].changed_block_indices.len();
+                    reloaded_active_last_block =
+                        self.tabs[idx].changed_block_indices.last().copied();
+                }
+            }
+        }
+
+        // 3. Auto-refresh Explorer if files were added/removed in workspace root while open
+        if self.sidebar_open
+            && self.sidebar_tab == SidebarTab::Explorer
+            && let Some(root) = &self.explorer.root
+            && let Ok(rd) = std::fs::read_dir(root)
+        {
+            let count = rd.count();
+            if self.workspace_dir_count.is_some_and(|prev| prev != count) {
+                self.explorer.refresh();
+                any_ui_change = true;
+            }
+            self.workspace_dir_count = Some(count);
+        }
+
+        if any_ui_change {
+            self.queue_diagrams_for_active_tab(cx);
+            if self.find_open {
+                self.recompute_find_matches(cx);
+            }
+            if reloaded_active_changed_count > 0 {
+                self.status_message = Some(format!(
+                    "Live reloaded · {reloaded_active_changed_count} block(s) updated"
+                ));
+            }
+            if self.follow_agent
+                && let Some(block_idx) = reloaded_active_last_block
+            {
+                self.scroll_viewer_to_block(block_idx, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn start_ipc_poller(
+        &mut self,
+        rx: Receiver<IncomingIpcCommand>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bg = cx.background_executor().clone();
+        self._ipc_poll_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                bg.timer(Duration::from_millis(50)).await;
+                let mut batch = Vec::new();
+                while let Ok(cmd) = rx.try_recv() {
+                    batch.push(cmd);
+                }
+                if batch.is_empty() {
+                    continue;
+                }
+                let res = this.update_in(cx, |this, window, cx| {
+                    for cmd in batch {
+                        let response = this.handle_ipc_request(cmd.request, window, cx);
+                        let _ = cmd.reply.send(response);
+                    }
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn handle_ipc_request(
+        &mut self,
+        request: IpcRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> IpcResponse {
+        match request {
+            IpcRequest::Ping => IpcResponse::Pong {
+                pid: std::process::id(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            },
+            IpcRequest::ReloadReviews => {
+                self.reviews = ReviewStore::load();
+                self.reviews_disk_mtime = ReviewStore::storage_path()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .and_then(|m| m.modified().ok());
+                cx.notify();
+                IpcResponse::Ok {
+                    message: "Reloaded review store".to_string(),
+                }
+            }
+            IpcRequest::GetStatus => {
+                let status = self.build_live_sidecar_status();
+                IpcResponse::LiveStatus {
+                    state: Box::new(status),
+                }
+            }
+            IpcRequest::Present {
+                files,
+                folder,
+                section,
+                line,
+                mode,
+                dark_mode,
+                sidebar_open,
+                open_settings,
+                follow_agent,
+                always_on_top,
+                focus,
+            } => {
+                crate::tray::restore_or_focus_window(focus);
+                if focus {
+                    window.activate_window();
+                }
+
+                if let Some(dark) = dark_mode
+                    && dark != self.dark_mode
+                {
+                    self.update_settings(window, cx, |s| s.dark_mode = dark);
+                }
+                if let Some(sb) = sidebar_open {
+                    self.sidebar_open = sb;
+                    if sb {
+                        self.ensure_explorer_loaded();
+                    }
+                }
+                if let Some(follow) = follow_agent
+                    && follow != self.follow_agent
+                {
+                    self.follow_agent = follow;
+                    self.settings.follow_agent = follow;
+                    self.persist_settings_async(cx);
+                }
+                if let Some(pin) = always_on_top
+                    && pin != self.always_on_top
+                {
+                    self.always_on_top = pin;
+                    self.settings.always_on_top = pin;
+                    crate::tray::set_always_on_top(pin);
+                    self.persist_settings_async(cx);
+                }
+
+                if let Some(dir) = folder {
+                    self.open_folder_path(dir, cx);
+                }
+                for f in files {
+                    self.open_file_path(f, window, cx);
+                    if let Some(m) = mode {
+                        self.set_view_mode(m, window, cx);
+                    }
+                }
+                if let Some(m) = mode {
+                    self.set_view_mode(m, window, cx);
+                }
+
+                if open_settings && !self.settings_open {
+                    self.toggle_settings(window, cx);
+                }
+
+                if section.is_some() || line.is_some() {
+                    if let Some(sec) = &section {
+                        self.scroll_to_heading_query(sec, cx);
+                    } else if let Some(ln) = line {
+                        self.scroll_to_source_line(ln, cx);
+                    }
+                    self.schedule_deferred_jump(section, line, cx);
+                }
+
+                cx.notify();
+                IpcResponse::Ok {
+                    message: "Presented in running VMD sidecar".to_string(),
+                }
+            }
+        }
+    }
+
+    pub fn build_live_sidecar_status(&self) -> LiveSidecarStatus {
+        let active_idx = self.active_tab_index;
+        let (active_section, scroll_pct) = self
+            .active_tab()
+            .map(|t| (self.current_viewport_heading(t), Self::tab_scroll_pct(t)))
+            .unwrap_or((None, 0));
+
+        let open_tabs: Vec<LiveTabInfo> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| {
+                let label = t
+                    .path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| t.title.clone());
+                let tasks = extract_file_tasks(&label, &t.content, &t.parsed);
+                let done = tasks.iter().filter(|x| x.checked).count();
+                LiveTabInfo {
+                    title: t.title.clone(),
+                    path: t.path.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    mode: t.mode.label().to_string(),
+                    active: Some(idx) == active_idx,
+                    dirty: t.is_dirty(),
+                    disk_conflict: t.disk_conflict,
+                    changed_blocks: t.changed_block_indices.len(),
+                    lines: t.parsed.stats.lines,
+                    words: t.parsed.stats.words,
+                    approx_tokens: approx_tokens(&t.content),
+                    tasks_done: done,
+                    tasks_todo: tasks.len().saturating_sub(done),
+                }
+            })
+            .collect();
+
+        let open_reviews = self.reviews.open_comments(None);
+
+        LiveSidecarStatus {
+            running: true,
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            active_file: self
+                .active_tab()
+                .and_then(|t| t.path.as_ref())
+                .map(|p| p.to_string_lossy().to_string()),
+            active_title: self.active_tab().map(|t| t.title.clone()),
+            active_mode: self.active_tab().map(|t| t.mode.label().to_string()),
+            active_section,
+            approx_scroll_pct: scroll_pct,
+            follow_agent: self.follow_agent,
+            always_on_top: self.always_on_top,
+            workspace_root: self
+                .explorer
+                .root
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            open_tabs,
+            open_reviews_count: open_reviews.len(),
+            open_reviews,
+        }
+    }
+
+    pub fn current_viewport_heading(&self, tab: &DocumentTab) -> Option<String> {
+        if tab.parsed.headings.is_empty() {
+            return None;
+        }
+        let max_y = f32::from(tab.viewer_scroll.max_offset().y).abs();
+        let cur_y = f32::from(tab.viewer_scroll.offset().y).abs();
+        let ratio = if max_y > 1.0 {
+            (cur_y / max_y).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let approx_block = ((tab.parsed.blocks.len() as f32) * ratio).round() as usize;
+        tab.parsed
+            .headings
+            .iter()
+            .rfind(|h| h.block_index <= approx_block)
+            .or_else(|| tab.parsed.headings.first())
+            .map(|h| h.text.clone())
+    }
+
+    fn tab_scroll_pct(tab: &DocumentTab) -> u8 {
+        let max_y = f32::from(tab.viewer_scroll.max_offset().y).abs();
+        if max_y <= 1.0 {
+            return 0;
+        }
+        let cur_y = f32::from(tab.viewer_scroll.offset().y).abs();
+        ((cur_y / max_y).clamp(0.0, 1.0) * 100.0).round() as u8
+    }
+
+    // ========================================================================
+    // Tab & File Management
+    // ========================================================================
 
     pub fn active_tab(&self) -> Option<&DocumentTab> {
         self.active_tab_index.and_then(|i| self.tabs.get(i))
@@ -257,7 +976,6 @@ impl VmdApp {
         self.active_tab_index.and_then(|i| self.tabs.get_mut(i))
     }
 
-    /// Opens a file directly into `mode` without allocating EditorState or scanning directories.
     fn open_file_fast(&mut self, path: PathBuf, mode: ViewMode, cx: &mut Context<Self>) {
         if let Some(existing_idx) = self
             .tabs
@@ -291,6 +1009,8 @@ impl VmdApp {
         let default_mode = self.settings.default_open_mode;
         self.open_file_fast(norm.clone(), default_mode, cx);
         self.settings_open = false;
+        self.palette_mode = None;
+        self.review_draft = None;
         if matches!(default_mode, ViewMode::Edit | ViewMode::Split) {
             self.ensure_active_editor_subscribed(window, cx);
         }
@@ -300,6 +1020,9 @@ impl VmdApp {
             self.explorer.set_root(parent.to_path_buf(), self.sidebar_open);
         } else if self.sidebar_open {
             self.explorer.reveal_path(&norm);
+        }
+        if self.find_open {
+            self.recompute_find_matches(cx);
         }
         self.persist_history_async(cx);
         self.persist_session_async(Some(window), cx);
@@ -344,6 +1067,7 @@ impl VmdApp {
         self.tabs.push(tab);
         let idx = self.tabs.len() - 1;
         self.active_tab_index = Some(idx);
+        self.settings_open = false;
         self.ensure_active_editor_subscribed(window, cx);
         cx.notify();
     }
@@ -351,6 +1075,7 @@ impl VmdApp {
     pub fn select_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx < self.tabs.len() {
             self.settings_open = false;
+            self.review_draft = None;
             self.active_tab_index = Some(idx);
             self.last_synced_editor_scroll_y = None;
             let needs_editor = self
@@ -359,6 +1084,9 @@ impl VmdApp {
                 .is_some_and(|t| matches!(t.mode, ViewMode::Edit | ViewMode::Split));
             if needs_editor {
                 self.ensure_active_editor_subscribed(window, cx);
+            }
+            if self.find_open {
+                self.recompute_find_matches(cx);
             }
             self.queue_diagrams_for_active_tab(cx);
             self.persist_session_async(Some(window), cx);
@@ -371,6 +1099,7 @@ impl VmdApp {
             return;
         }
         self.tabs.remove(idx);
+        self.review_draft = None;
         if self.tabs.is_empty() {
             self.active_tab_index = None;
         } else if let Some(active) = self.active_tab_index {
@@ -396,6 +1125,7 @@ impl VmdApp {
             return;
         };
         tab.mode = mode;
+        self.settings_open = false;
         self.last_synced_editor_scroll_y = None;
         if matches!(mode, ViewMode::Edit | ViewMode::Split) {
             self.ensure_active_editor_subscribed(window, cx);
@@ -480,7 +1210,764 @@ impl VmdApp {
         }
     }
 
-    /// Schedules a debounced autosave after the configured delay for all dirty disk-backed tabs.
+    // ========================================================================
+    // Live Sidecar Controls: Follow Agent, Always-on-Top, Diff Navigation, Conflicts
+    // ========================================================================
+
+    pub fn toggle_follow_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.follow_agent;
+        self.update_settings(window, cx, |s| s.follow_agent = next);
+        self.set_status(
+            if next {
+                "Follow Agent ON — viewer auto-scrolls to external edits"
+            } else {
+                "Follow Agent OFF"
+            },
+            cx,
+        );
+    }
+
+    pub fn toggle_always_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.always_on_top;
+        crate::tray::set_always_on_top(next);
+        self.update_settings(window, cx, |s| s.always_on_top = next);
+        self.set_status(
+            if next {
+                "Pinned VMD window Always-on-Top"
+            } else {
+                "Unpinned VMD window"
+            },
+            cx,
+        );
+    }
+
+    pub fn jump_external_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        if tab.changed_block_indices.is_empty() {
+            self.set_status("No recent external changes in this tab", cx);
+            return;
+        }
+        let len = tab.changed_block_indices.len();
+        tab.change_cursor = if forward {
+            (tab.change_cursor + 1) % len
+        } else if tab.change_cursor == 0 {
+            len - 1
+        } else {
+            tab.change_cursor - 1
+        };
+        let target_block = tab.changed_block_indices[tab.change_cursor];
+        let pos_num = tab.change_cursor + 1;
+        self.scroll_viewer_to_block(target_block, cx);
+        self.set_status(format!("External change {pos_num} of {len}"), cx);
+    }
+
+    pub fn clear_active_diff_markers(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.clear_diff_markers();
+            cx.notify();
+        }
+    }
+
+    pub fn accept_disk_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_idx) = self.active_tab_index else {
+            return;
+        };
+        let Some(path) = self.tabs.get(tab_idx).and_then(|t| t.path.clone()) else {
+            return;
+        };
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            let stamp = DiskStamp::for_path(&path);
+            self.tabs[tab_idx].apply_external_disk_content(content, stamp);
+            self.tabs[tab_idx].sync_editor_value(window, cx);
+            self.queue_diagrams_for_active_tab(cx);
+            self.set_status("Loaded external disk changes", cx);
+        }
+    }
+
+    pub fn dismiss_disk_conflict(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.disk_conflict = false;
+            cx.notify();
+        }
+    }
+
+    // ========================================================================
+    // Human -> Agent Bridge: Copy References, Context, MCP Config & Review Queue
+    // ========================================================================
+
+    pub fn copy_section_agent_ref(&mut self, heading_text: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let file_label = tab
+            .path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| tab.title.clone());
+
+        if let Some(sec) = extract_section(&tab.content, heading_text) {
+            let payload = format!(
+                "@{file_label}#L{}-L{} (§ {} · ~{} tokens)\n\n{}",
+                sec.start_line, sec.end_line, sec.heading, sec.approx_tokens, sec.markdown
+            );
+            cx.write_to_clipboard(ClipboardItem::new_string(payload));
+            self.set_status(
+                format!(
+                    "Copied § {} (L{}–L{}) for AI agent",
+                    sec.heading, sec.start_line, sec.end_line
+                ),
+                cx,
+            );
+        }
+    }
+
+    pub fn copy_active_doc_agent_context(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let file_label = tab
+            .path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| tab.title.clone());
+        let tokens = approx_tokens(&tab.content);
+        let tasks = extract_file_tasks(&file_label, &tab.content, &tab.parsed);
+        let open_tasks = tasks.iter().filter(|t| !t.checked).count();
+
+        let mut payload = format!(
+            "@{file_label} ({} lines · {} words · ~{} tokens · {} open tasks)\n\n",
+            tab.parsed.stats.lines, tab.parsed.stats.words, tokens, open_tasks
+        );
+        payload.push_str(&tab.content);
+
+        cx.write_to_clipboard(ClipboardItem::new_string(payload));
+        self.set_status(
+            format!("Copied @{file_label} (~{tokens} tokens) for agent"),
+            cx,
+        );
+    }
+
+    pub fn copy_mcp_config(&mut self, cx: &mut Context<Self>) {
+        let snippet = crate::mcp::mcp_config_snippet("antigravity");
+        cx.write_to_clipboard(ClipboardItem::new_string(snippet));
+        self.set_status("Copied VMD MCP server JSON config to clipboard", cx);
+    }
+
+    pub fn validate_active_document(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let label = tab.title.clone();
+        let backend = MermaidBackend;
+        let (issues, diagrams) = validate_document(
+            &label,
+            tab.path.as_deref(),
+            &tab.content,
+            true,
+            true,
+            &backend,
+        );
+        if issues.is_empty() {
+            self.set_status(
+                format!("Validated OK: 0 issues ({diagrams} Mermaid diagram(s) verified)"),
+                cx,
+            );
+        } else {
+            let first = &issues[0];
+            self.set_status(
+                format!(
+                    "{} issue(s) — L{} [{}]: {}",
+                    issues.len(),
+                    first.line,
+                    first.code,
+                    first.message
+                ),
+                cx,
+            );
+        }
+    }
+
+    pub fn start_review_comment(
+        &mut self,
+        target: ReviewDraftTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Add review note for agent (Press Enter to save, Esc to cancel)…")
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_review_comment(window, cx);
+            }
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        self.review_draft = Some(target);
+        self.review_input = Some(input);
+        self.review_input_sub = Some(sub);
+        cx.notify();
+    }
+
+    pub fn submit_review_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.review_draft.take() else {
+            return;
+        };
+        let text = self
+            .review_input
+            .as_ref()
+            .map(|inp| inp.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        self.review_input = None;
+        self.review_input_sub = None;
+
+        if text.is_empty() {
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+
+        let file_path = self
+            .active_tab()
+            .and_then(|t| t.path.clone())
+            .unwrap_or_else(|| {
+                PathBuf::from(
+                    self.active_tab()
+                        .map(|t| t.title.clone())
+                        .unwrap_or_else(|| "Untitled.md".to_string()),
+                )
+            });
+
+        let item = self.reviews.add_comment(
+            &file_path,
+            draft.heading,
+            draft.heading_slug,
+            draft.start_line,
+            draft.end_line,
+            &draft.excerpt,
+            &text,
+        );
+        self.save_reviews_sync();
+        window.focus(&self.focus_handle, cx);
+        self.set_status(
+            format!("Added Review #{} (L{}) — ready for agent", item.id, item.start_line),
+            cx,
+        );
+    }
+
+    pub fn cancel_review_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.review_draft = None;
+        self.review_input = None;
+        self.review_input_sub = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_resolve_review(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(existing) = self.reviews.comments.iter().find(|c| c.id == id) {
+            let next = !existing.resolved;
+            self.reviews.resolve_comment(id, next);
+            self.save_reviews_sync();
+            cx.notify();
+        }
+    }
+
+    pub fn delete_review_comment(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.reviews.delete_comment(id) {
+            self.save_reviews_sync();
+            cx.notify();
+        }
+    }
+
+    pub fn clear_resolved_reviews(&mut self, cx: &mut Context<Self>) {
+        let cleared = self.reviews.clear_resolved(None);
+        if cleared > 0 {
+            self.save_reviews_sync();
+            self.set_status(format!("Cleared {cleared} resolved review(s)"), cx);
+        }
+    }
+
+    pub fn copy_review_prompt_to_clipboard(
+        &mut self,
+        active_file_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let filter = if active_file_only {
+            self.active_tab().and_then(|t| t.path.clone())
+        } else {
+            None
+        };
+        let prompt = self.reviews.format_agent_prompt(filter.as_deref());
+        if prompt.is_empty() {
+            self.set_status("No open review comments to copy", cx);
+            return;
+        }
+        let count = self.reviews.open_comments(filter.as_deref()).len();
+        cx.write_to_clipboard(ClipboardItem::new_string(prompt));
+        self.set_status(
+            format!("Copied {count} review comment(s) as structured agent prompt"),
+            cx,
+        );
+    }
+
+    fn save_reviews_sync(&mut self) {
+        self.reviews.save();
+        self.reviews_disk_mtime = ReviewStore::storage_path()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+    }
+
+    // ========================================================================
+    // Link Navigation, Diagram Export & Lightbox
+    // ========================================================================
+
+    pub fn activate_markdown_link(
+        &mut self,
+        raw_url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let url = raw_url.trim();
+        if url.is_empty() {
+            return;
+        }
+
+        // 1. In-document heading anchor (`#section-slug`)
+        if let Some(anchor) = url.strip_prefix('#') {
+            self.scroll_to_heading_query(anchor, cx);
+            return;
+        }
+
+        // 2. External web/mailto URL
+        if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+            open_external_uri(url);
+            self.set_status(format!("Opened {url}"), cx);
+            return;
+        }
+
+        // 3. `file://` or relative workspace/document path (with optional `#anchor` or `#L123`)
+        let cleaned_file_url = url
+            .strip_prefix("file:///")
+            .or_else(|| url.strip_prefix("file://"))
+            .unwrap_or(url);
+        let (path_part, anchor_part) = match cleaned_file_url.split_once('#') {
+            Some((p, a)) => (p, Some(a.to_string())),
+            None => (cleaned_file_url, None),
+        };
+        let path_part = path_part.split('?').next().unwrap_or(path_part);
+
+        let base_dir = self
+            .active_tab()
+            .and_then(|t| t.path.as_ref())
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| self.explorer.root.clone());
+
+        let resolved = if Path::new(path_part).is_absolute() {
+            PathBuf::from(path_part)
+        } else if let Some(base) = base_dir {
+            base.join(path_part)
+        } else {
+            PathBuf::from(path_part)
+        };
+
+        if !resolved.exists() {
+            self.set_status(format!("Target not found: {}", resolved.display()), cx);
+            return;
+        }
+
+        if resolved.is_dir() {
+            self.open_folder_path(resolved, cx);
+            return;
+        }
+
+        if crate::state::explorer::is_markdown_path(&resolved) {
+            self.open_file_path(resolved, window, cx);
+            if let Some(anchor) = anchor_part {
+                if let Some(line_num) = anchor
+                    .strip_prefix('L')
+                    .and_then(|s| s.split('-').next())
+                    .and_then(|n| n.parse::<usize>().ok())
+                {
+                    self.scroll_to_source_line(line_num, cx);
+                    self.schedule_deferred_jump(None, Some(line_num), cx);
+                } else {
+                    self.scroll_to_heading_query(&anchor, cx);
+                    self.schedule_deferred_jump(Some(anchor), None, cx);
+                }
+            }
+        } else {
+            open_external_uri(&resolved.to_string_lossy());
+            self.set_status(format!("Opened {}", resolved.display()), cx);
+        }
+    }
+
+    pub fn copy_diagram_svg(&mut self, source: &str, cx: &mut Context<Self>) {
+        let backend = MermaidBackend;
+        match backend.render_svg(source, self.dark_mode) {
+            Ok(svg) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(svg));
+                self.set_status("Copied rendered Mermaid SVG to clipboard", cx);
+            }
+            Err(e) => {
+                self.set_status(format!("SVG render failed: {e}"), cx);
+            }
+        }
+    }
+
+    pub fn save_diagram_as_png(
+        &mut self,
+        block_idx: usize,
+        source: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let default_dir = self
+            .active_tab()
+            .and_then(|t| t.path.as_ref())
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| self.explorer.root.clone())
+            .or_else(dirs::download_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let suggested = format!("diagram-{}.png", block_idx + 1);
+        let dark = self.dark_mode;
+        let scale = self.settings.mermaid_scale().max(2.0);
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(chosen))) = rx.await {
+                let backend = MermaidBackend;
+                let res = if chosen
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+                {
+                    backend
+                        .render_svg(&source, dark)
+                        .and_then(|svg| std::fs::write(&chosen, svg).map_err(|e| e.to_string()))
+                } else {
+                    backend
+                        .render_png_with_scale(&source, dark, scale)
+                        .and_then(|png| {
+                            std::fs::write(&chosen, png.png_bytes).map_err(|e| e.to_string())
+                        })
+                };
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok(()) => {
+                        this.set_status(format!("Exported diagram to {}", chosen.display()), cx)
+                    }
+                    Err(e) => this.set_status(format!("Export failed: {e}"), cx),
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn open_diagram_lightbox(
+        &mut self,
+        dialect: String,
+        source: String,
+        content_hash: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.lightbox = Some(LightboxContent::Diagram {
+            dialect,
+            source,
+            content_hash,
+        });
+        cx.notify();
+    }
+
+    pub fn open_image_lightbox(&mut self, alt: String, path: PathBuf, cx: &mut Context<Self>) {
+        self.lightbox = Some(LightboxContent::Image { alt, path });
+        cx.notify();
+    }
+
+    pub fn close_lightbox(&mut self, cx: &mut Context<Self>) {
+        self.lightbox = None;
+        cx.notify();
+    }
+
+    // ========================================================================
+    // Command Palette (`Ctrl+Shift+P`), Quick Open (`Ctrl+P`), Find (`Ctrl+F`)
+    // ========================================================================
+
+    pub fn open_palette(
+        &mut self,
+        mode: PaletteMode,
+        initial_prefix: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root_for_files = self.explorer.root.clone().or_else(|| {
+            self.active_tab()
+                .and_then(|t| t.path.as_ref())
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf)
+        });
+        self.palette_workspace_files = root_for_files
+            .as_deref()
+            .map(collect_workspace_markdown_files)
+            .unwrap_or_default();
+
+        let placeholder = match mode {
+            PaletteMode::Commands => "Type a command to run…",
+            PaletteMode::QuickOpen => {
+                "Search Markdown files by name (type @ for headings, > for commands)…"
+            }
+        };
+
+        let init_val = initial_prefix.to_string();
+        let input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder(placeholder);
+            if !init_val.is_empty() {
+                st.set_value(init_val, window, cx);
+            }
+            st
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            InputEvent::Change => {
+                this.palette_selected = 0;
+                this.palette_scroll.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => {
+                this.execute_selected_palette_item(window, cx);
+            }
+            _ => {}
+        });
+
+        input.update(cx, |st, cx| st.focus(window, cx));
+        self.palette_mode = Some(mode);
+        self.palette_selected = 0;
+        self.palette_input = Some(input);
+        self.palette_input_sub = Some(sub);
+        cx.notify();
+    }
+
+    pub fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_mode = None;
+        self.palette_input = None;
+        self.palette_input_sub = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let items = build_palette_items(self, cx);
+        if items.is_empty() {
+            self.palette_selected = 0;
+            return;
+        }
+        let len = items.len() as isize;
+        let next = (self.palette_selected as isize + delta).rem_euclid(len) as usize;
+        self.palette_selected = next;
+        // Keep selected row visible in scrollable palette list (~38px per row)
+        let row_y = next as f32 * 38.0;
+        if row_y > 260.0 {
+            self.palette_scroll
+                .set_offset(point(px(0.), px(-(row_y - 220.0))));
+        } else {
+            self.palette_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        cx.notify();
+    }
+
+    pub fn execute_selected_palette_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = build_palette_items(self, cx);
+        if let Some(chosen) = items.get(self.palette_selected).cloned() {
+            self.execute_palette_action(chosen.action, window, cx);
+        } else {
+            self.close_palette(window, cx);
+        }
+    }
+
+    pub fn execute_palette_action(
+        &mut self,
+        action: PaletteActionKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_palette(window, cx);
+        match action {
+            PaletteActionKind::OpenFile(path) => self.open_file_path(path, window, cx),
+            PaletteActionKind::JumpToBlock(block_idx) => {
+                self.settings_open = false;
+                self.scroll_viewer_to_block(block_idx, cx);
+            }
+            PaletteActionKind::SetMode(m) => self.set_view_mode(m, window, cx),
+            PaletteActionKind::ToggleFollowAgent => self.toggle_follow_agent(window, cx),
+            PaletteActionKind::ToggleAlwaysOnTop => self.toggle_always_on_top(window, cx),
+            PaletteActionKind::ToggleTheme => self.toggle_theme(window, cx),
+            PaletteActionKind::ToggleAutoSave => self.toggle_auto_save(window, cx),
+            PaletteActionKind::ToggleSidebar(tab) => self.toggle_sidebar_tab(tab, window, cx),
+            PaletteActionKind::CopyAgentContext => self.copy_active_doc_agent_context(cx),
+            PaletteActionKind::CopyReviewPrompt => self.copy_review_prompt_to_clipboard(false, cx),
+            PaletteActionKind::CopyMcpConfig => self.copy_mcp_config(cx),
+            PaletteActionKind::ValidateDoc => self.validate_active_document(cx),
+            PaletteActionKind::ClearDiffMarkers => self.clear_active_diff_markers(cx),
+            PaletteActionKind::NextChange => self.jump_external_change(true, cx),
+            PaletteActionKind::OpenFind => self.open_find_bar(window, cx),
+            PaletteActionKind::OpenSettings => {
+                if !self.settings_open {
+                    self.toggle_settings(window, cx);
+                }
+            }
+            PaletteActionKind::OpenSettingsJson => self.open_settings_json(window, cx),
+            PaletteActionKind::PromptOpenFile => self.prompt_open_file(window, cx),
+            PaletteActionKind::PromptOpenFolder => self.prompt_open_folder(window, cx),
+            PaletteActionKind::NewTab => self.new_untitled_tab(window, cx),
+            PaletteActionKind::ReloadTab => self.reload_active_tab(window, cx),
+            PaletteActionKind::OpenShowcase => self.open_builtin_showcase(window, cx),
+            PaletteActionKind::CheckForUpdates => self.handle_update_action(window, cx),
+            PaletteActionKind::OpenReleaseNotes => self.open_release_notes(cx),
+            PaletteActionKind::MinimizeToTray => self.minimize_to_tray(window, cx),
+        }
+    }
+
+    pub fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            if let Some(s) = &self.settings_search {
+                s.update(cx, |st, cx| st.focus(window, cx));
+            }
+            return;
+        }
+        self.find_open = true;
+        if self.find_input.is_none() {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Find in document (Enter / Shift+Enter)…")
+            });
+            let sub = cx.subscribe_in(&input, window, |this, _, event, _window, cx| match event {
+                InputEvent::Change => {
+                    this.recompute_find_matches(cx);
+                    if let Some(&first_block) = this.find_matches.first() {
+                        this.scroll_viewer_to_block(first_block, cx);
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    this.jump_find_match(!shift, cx);
+                }
+                _ => {}
+            });
+            self.find_input = Some(input);
+            self.find_input_sub = Some(sub);
+        }
+        if let Some(inp) = &self.find_input {
+            inp.update(cx, |st, cx| st.focus(window, cx));
+        }
+        self.recompute_find_matches(cx);
+        cx.notify();
+    }
+
+    pub fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = false;
+        self.find_matches.clear();
+        self.find_cursor = 0;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn active_find_query(&self, cx: &App) -> String {
+        if !self.find_open {
+            return String::new();
+        }
+        self.find_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn recompute_find_matches(&mut self, cx: &mut Context<Self>) {
+        let query = self.active_find_query(cx).to_ascii_lowercase();
+        if query.is_empty() {
+            self.find_matches.clear();
+            self.find_cursor = 0;
+            return;
+        }
+        let mut matches = Vec::new();
+        if let Some(tab) = self.active_tab() {
+            for (idx, block) in tab.parsed.blocks.iter().enumerate() {
+                let start = block.source_range.start.min(tab.content.len());
+                let end = block.source_range.end.min(tab.content.len()).max(start);
+                if tab.content[start..end].to_ascii_lowercase().contains(&query) {
+                    matches.push(idx);
+                }
+            }
+        }
+        self.find_matches = matches;
+        if self.find_cursor >= self.find_matches.len() {
+            self.find_cursor = 0;
+        }
+    }
+
+    pub fn jump_find_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        let len = self.find_matches.len();
+        self.find_cursor = if forward {
+            (self.find_cursor + 1) % len
+        } else if self.find_cursor == 0 {
+            len - 1
+        } else {
+            self.find_cursor - 1
+        };
+        let block_idx = self.find_matches[self.find_cursor];
+        self.scroll_viewer_to_block(block_idx, cx);
+        cx.notify();
+    }
+
+    pub fn ensure_workspace_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_search_input.is_none() {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Search across Markdown files…")
+            });
+            let sub = cx.subscribe_in(&input, window, |this, _, event, _window, cx| {
+                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    this.run_workspace_search(cx);
+                }
+            });
+            self.workspace_search_input = Some(input);
+            self.workspace_search_sub = Some(sub);
+        }
+    }
+
+    pub fn run_workspace_search(&mut self, cx: &mut Context<Self>) {
+        let q = self
+            .workspace_search_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        if q.is_empty() {
+            self.workspace_search_hits.clear();
+            self.workspace_search_total = 0;
+            cx.notify();
+            return;
+        }
+        let target = self
+            .explorer
+            .root
+            .clone()
+            .or_else(|| self.active_tab().and_then(|t| t.path.clone()));
+        if let Some(root) = target {
+            let report = search_markdown(&root, &q, 80);
+            self.workspace_search_total = report.total_matches;
+            self.workspace_search_hits = report.hits;
+        } else {
+            self.workspace_search_hits.clear();
+            self.workspace_search_total = 0;
+        }
+        cx.notify();
+    }
+
+    // ========================================================================
+    // Auto-Save, Settings, Scroll Navigation & Persistence
+    // ========================================================================
+
     pub fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
         self.autosave_generation = self.autosave_generation.wrapping_add(1);
         let generation = self.autosave_generation;
@@ -500,7 +1987,6 @@ impl VmdApp {
         }));
     }
 
-    /// Synchronously writes every dirty disk-backed tab to disk. Returns count of saved files.
     pub fn flush_autosave_sync(&mut self) -> usize {
         if !self.auto_save {
             return 0;
@@ -542,7 +2028,7 @@ impl VmdApp {
         if self.settings_open && self.settings_search.is_none() {
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Search settings (e.g. autoSave, mermaid, font, tray)…")
+                    .placeholder("Search settings (e.g. followAgent, autoSave, mermaid, pin)…")
             });
             let sub = cx.subscribe_in(&input, window, |this, _input, event, _window, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -566,9 +2052,14 @@ impl VmdApp {
         mutate(&mut self.settings);
         self.settings.clamp();
 
-        // Sync derived runtime state live
         self.auto_save = self.settings.auto_save;
+        self.follow_agent = self.settings.follow_agent;
         self.explorer.markdown_only = self.settings.explorer_markdown_only;
+
+        if self.settings.always_on_top != prev.always_on_top {
+            self.always_on_top = self.settings.always_on_top;
+            crate::tray::set_always_on_top(self.always_on_top);
+        }
 
         if self.settings.dark_mode != prev.dark_mode {
             self.dark_mode = self.settings.dark_mode;
@@ -658,7 +2149,6 @@ impl VmdApp {
             return;
         }
 
-        // Untitled document -> Save As prompt
         let default_dir = self
             .explorer
             .root
@@ -710,9 +2200,9 @@ impl VmdApp {
         };
         match std::fs::read_to_string(&path) {
             Ok(content) => {
+                let stamp = DiskStamp::for_path(&path);
                 if let Some(tab) = self.tabs.get_mut(tab_idx) {
-                    tab.update_content_and_reparse(content);
-                    tab.mark_saved();
+                    tab.apply_external_disk_content(content, stamp);
                     tab.sync_editor_value(window, cx);
                 }
                 self.queue_diagrams_for_active_tab(cx);
@@ -775,6 +2265,11 @@ impl VmdApp {
             self.sidebar_tab = tab;
             if tab == SidebarTab::Explorer {
                 self.ensure_explorer_loaded();
+            } else if tab == SidebarTab::Search {
+                self.ensure_workspace_search_input(window, cx);
+                if let Some(inp) = &self.workspace_search_input {
+                    inp.update(cx, |st, cx| st.focus(window, cx));
+                }
             }
         }
         self.persist_session_async(Some(window), cx);
@@ -846,11 +2341,54 @@ impl VmdApp {
             return;
         };
         let total = tab.parsed.blocks.len().max(1);
-        let ratio = (block_index as f32 / total as f32).clamp(0.0, 1.0);
+        let ratio = if total <= 1 {
+            0.0
+        } else {
+            (block_index as f32 / (total.saturating_sub(1)) as f32).clamp(0.0, 1.0)
+        };
         let max_y = f32::from(tab.viewer_scroll.max_offset().y).abs();
         let target_y = -(max_y * ratio);
         tab.viewer_scroll.set_offset(point(px(0.), px(target_y)));
         cx.notify();
+    }
+
+    pub fn scroll_to_heading_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let q_lower = query.trim().to_ascii_lowercase();
+        let q_slug = heading_slug(query);
+        let found = tab
+            .parsed
+            .headings
+            .iter()
+            .find(|h| h.text.to_ascii_lowercase() == q_lower || heading_slug(&h.text) == q_slug)
+            .or_else(|| {
+                tab.parsed
+                    .headings
+                    .iter()
+                    .find(|h| h.text.to_ascii_lowercase().contains(&q_lower))
+            })
+            .map(|h| h.block_index);
+        if let Some(block_idx) = found {
+            self.scroll_viewer_to_block(block_idx, cx);
+        }
+    }
+
+    pub fn scroll_to_source_line(&mut self, target_line: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let mut best_block = 0usize;
+        for (idx, block) in tab.parsed.blocks.iter().enumerate() {
+            let line = byte_offset_to_line(&tab.content, block.source_range.start);
+            if line <= target_line {
+                best_block = idx;
+            } else {
+                break;
+            }
+        }
+        self.scroll_viewer_to_block(best_block, cx);
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -902,6 +2440,8 @@ impl VmdApp {
             sidebar_tab: match self.sidebar_tab {
                 SidebarTab::Explorer => SavedSidebarTab::Explorer,
                 SidebarTab::Outline => SavedSidebarTab::Outline,
+                SidebarTab::Search => SavedSidebarTab::Search,
+                SidebarTab::TasksAndReview => SavedSidebarTab::TasksAndReview,
             },
             markdown_only: self.explorer.markdown_only,
             dark_mode: self.dark_mode,
@@ -923,8 +2463,6 @@ impl VmdApp {
             .detach();
     }
 
-    /// Scans the active tab's AST for diagram blocks and renders uncached ones
-    /// asynchronously on GPUI's background thread pool (zero UI thread stalling).
     pub fn queue_diagrams_for_active_tab(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab() else {
             return;
@@ -966,7 +2504,6 @@ impl VmdApp {
         }
     }
 
-    /// Synchronizes viewer scroll proportionally with editor scroll while in Split mode.
     fn sync_split_scroll(&mut self, cx: &App) {
         if !self.settings.sync_split_scroll {
             return;
@@ -991,7 +2528,6 @@ impl VmdApp {
         let viewer_scroll = tab.viewer_scroll.clone();
         self.last_synced_editor_scroll_y = Some(editor_y);
 
-        // Approximate total editor scrollable height based on standard 21px line height
         let approx_editor_max = (line_count * 21.0).max(1.0);
         let ratio = (editor_y.abs() / approx_editor_max).clamp(0.0, 1.0);
         let viewer_max = f32::from(viewer_scroll.max_offset().y).abs();
@@ -1000,7 +2536,9 @@ impl VmdApp {
         }
     }
 
-    // --- Keyboard Action Handlers ---
+    // ========================================================================
+    // Keyboard Action Handlers
+    // ========================================================================
 
     fn on_toggle_edit(&mut self, _: &ToggleEditMode, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mode) = self.active_tab().map(|t| t.mode.toggle_edit()) {
@@ -1098,9 +2636,159 @@ impl VmdApp {
         self.toggle_settings(window, cx);
     }
 
+    fn on_open_command_palette(
+        &mut self,
+        _: &OpenCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.palette_mode == Some(PaletteMode::Commands) {
+            self.close_palette(window, cx);
+        } else {
+            self.open_palette(PaletteMode::Commands, "", window, cx);
+        }
+    }
+
+    fn on_open_quick_open(
+        &mut self,
+        _: &OpenQuickOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.palette_mode == Some(PaletteMode::QuickOpen) {
+            self.close_palette(window, cx);
+        } else {
+            self.open_palette(PaletteMode::QuickOpen, "", window, cx);
+        }
+    }
+
+    fn on_goto_heading(
+        &mut self,
+        _: &GoToHeadingAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_palette(PaletteMode::QuickOpen, "@", window, cx);
+    }
+
+    fn on_open_find(&mut self, _: &OpenFindInView, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find_bar(window, cx);
+    }
+
+    fn on_find_next(&mut self, _: &FindNextAction, _window: &mut Window, cx: &mut Context<Self>) {
+        self.jump_find_match(true, cx);
+    }
+
+    fn on_find_prev(&mut self, _: &FindPrevAction, _window: &mut Window, cx: &mut Context<Self>) {
+        self.jump_find_match(false, cx);
+    }
+
+    fn on_open_workspace_search(
+        &mut self,
+        _: &OpenWorkspaceSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_open = false; // ensure toggle opens Search directly
+        self.toggle_sidebar_tab(SidebarTab::Search, window, cx);
+    }
+
+    fn on_open_tasks_and_review(
+        &mut self,
+        _: &OpenTasksAndReview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_sidebar_tab(SidebarTab::TasksAndReview, window, cx);
+    }
+
+    fn on_toggle_follow_agent(
+        &mut self,
+        _: &ToggleFollowAgent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_follow_agent(window, cx);
+    }
+
+    fn on_toggle_always_on_top(
+        &mut self,
+        _: &ToggleAlwaysOnTop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_always_on_top(window, cx);
+    }
+
+    fn on_next_change(
+        &mut self,
+        _: &NextExternalChange,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.jump_external_change(true, cx);
+    }
+
+    fn on_prev_change(
+        &mut self,
+        _: &PrevExternalChange,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.jump_external_change(false, cx);
+    }
+
+    fn on_copy_agent_context(
+        &mut self,
+        _: &CopyAgentContext,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_active_doc_agent_context(cx);
+    }
+
+    fn on_copy_review_prompt(
+        &mut self,
+        _: &CopyReviewPrompt,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_review_prompt_to_clipboard(false, cx);
+    }
+
+    fn on_palette_up(&mut self, _: &PaletteUp, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_mode.is_some() {
+            self.move_palette_selection(-1, cx);
+        }
+    }
+
+    fn on_palette_down(&mut self, _: &PaletteDown, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_mode.is_some() {
+            self.move_palette_selection(1, cx);
+        }
+    }
+
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lightbox.is_some() {
+            self.lightbox = None;
+            cx.notify();
+            return;
+        }
+        if self.palette_mode.is_some() {
+            self.close_palette(window, cx);
+            return;
+        }
+        if self.review_draft.is_some() {
+            self.cancel_review_comment(window, cx);
+            return;
+        }
+        if self.find_open {
+            self.close_find_bar(window, cx);
+            return;
+        }
         if self.settings_open {
             self.settings_open = false;
+            window.focus(&self.focus_handle, cx);
             cx.notify();
             return;
         }
@@ -1127,6 +2815,18 @@ impl VmdApp {
         self.save_session_sync(Some(window));
         crate::tray::cleanup_tray();
         cx.quit();
+    }
+}
+
+fn open_external_uri(target: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", target])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
     }
 }
 
@@ -1158,12 +2858,24 @@ impl Render for VmdApp {
         self.sync_split_scroll(cx);
         let palette = VmdPalette::for_mode(self.dark_mode);
 
+        let show_conflict = !self.settings_open
+            && self.active_tab().is_some_and(|t| t.disk_conflict);
+        let show_breadcrumbs = !self.settings_open
+            && self.settings.show_breadcrumbs
+            && self.active_tab().is_some();
+        let show_find = !self.settings_open
+            && self.find_open
+            && self
+                .active_tab()
+                .is_some_and(|t| matches!(t.mode, ViewMode::View | ViewMode::Split));
+
         let main_surface: AnyElement = if self.settings_open {
             render_settings_surface(self, &palette, cx).into_any_element()
         } else if let Some(tab) = self.active_tab() {
             match tab.mode {
-                ViewMode::View => render_markdown_viewer(self, tab, &palette, window, cx)
-                    .into_any_element(),
+                ViewMode::View => {
+                    render_markdown_viewer(self, tab, &palette, window, cx).into_any_element()
+                }
                 ViewMode::Edit => {
                     if let Some(editor) = &tab.editor {
                         div()
@@ -1225,15 +2937,29 @@ impl Render for VmdApp {
             .overflow_hidden()
             .bg(palette.editor_bg)
             .child(render_tab_bar(self, &palette, cx))
-            .child(div().flex_1().w_full().overflow_hidden().child(main_surface));
+            .when(show_breadcrumbs, |el| {
+                el.child(render_breadcrumb_bar(self, &palette, cx))
+            })
+            .when(show_conflict, |el| {
+                el.child(render_conflict_banner(self, &palette, cx))
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(main_surface)
+                    .when(show_find, |el| el.child(render_find_bar(self, &palette, cx))),
+            );
 
         let body: AnyElement = if self.sidebar_open {
             let sidebar = render_sidebar(self, &palette, cx).into_any_element();
             h_resizable("vmd-workspace-layout")
                 .child(
                     resizable_panel()
-                        .size(px(260.))
-                        .size_range(px(180.)..px(520.))
+                        .size(px(268.))
+                        .size_range(px(190.)..px(540.))
                         .child(sidebar),
                 )
                 .child(resizable_panel().child(right_workspace))
@@ -1242,11 +2968,11 @@ impl Render for VmdApp {
             right_workspace.into_any_element()
         };
 
-        let title_text = match (self.active_tab(), self.explorer.root_name()) {
-            (Some(tab), Some(folder)) => format!("{} — {} — VMD", tab.title, folder),
-            (Some(tab), None) => format!("{} — VMD", tab.title),
-            (None, Some(folder)) => format!("{} — VMD", folder),
-            (None, None) => "VMD — Fast Markdown Viewer & Editor".to_string(),
+        let command_center_label = match (self.active_tab(), self.explorer.root_name()) {
+            (Some(tab), Some(folder)) => format!("{folder}  ›  {}", tab.title),
+            (Some(tab), None) => tab.title.clone(),
+            (None, Some(folder)) => folder,
+            (None, None) => "Search files, @headings, or >commands…".to_string(),
         };
 
         let title_bar = TitleBar::new()
@@ -1279,18 +3005,145 @@ impl Render for VmdApp {
                                     .child("VMD"),
                             ),
                     )
+                    // VS Code-style clickable Command Center pill
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(palette.fg_muted)
-                            .truncate()
-                            .child(title_text),
+                            .id("titlebar-command-center")
+                            .h(px(22.))
+                            .w(px(340.))
+                            .px(px(10.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.code_bg)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .cursor_pointer()
+                            .tooltip(tip_action(
+                                "Quick Open files, @headings, or >Command Palette",
+                                OpenQuickOpen,
+                            ))
+                            .hover(|s| s.border_color(palette.accent))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_palette(PaletteMode::QuickOpen, "", window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .min_w_0()
+                                    .child(
+                                        Icon::new(IconName::Search)
+                                            .size(px(12.))
+                                            .text_color(palette.fg_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.fg_muted)
+                                            .truncate()
+                                            .child(command_center_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(palette.fg_muted)
+                                    .flex_shrink_0()
+                                    .child("Ctrl+P"),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(4.))
+                            // Follow Agent toggle pill
+                            .child(
+                                div()
+                                    .id("titlebar-follow-agent")
+                                    .h(px(22.))
+                                    .px(px(7.))
+                                    .rounded(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_size(px(11.))
+                                    .cursor_pointer()
+                                    .bg(if self.follow_agent {
+                                        palette.accent_soft
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .text_color(if self.follow_agent {
+                                        palette.accent
+                                    } else {
+                                        palette.fg_muted
+                                    })
+                                    .tooltip(tip_action(
+                                        if self.follow_agent {
+                                            "Follow Agent is ON (auto-scrolls to live external edits) — click to disable"
+                                        } else {
+                                            "Follow Agent: auto-scroll viewer as AI agents edit Markdown on disk"
+                                        },
+                                        ToggleFollowAgent,
+                                    ))
+                                    .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_follow_agent(window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .rounded_full()
+                                            .bg(if self.follow_agent {
+                                                palette.success
+                                            } else {
+                                                palette.fg_muted
+                                            }),
+                                    )
+                                    .child("Follow"),
+                            )
+                            // Pin Always-on-Top toggle
+                            .child(
+                                div()
+                                    .id("titlebar-pin-top")
+                                    .h(px(22.))
+                                    .px(px(6.))
+                                    .rounded(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(px(11.))
+                                    .cursor_pointer()
+                                    .bg(if self.always_on_top {
+                                        palette.accent_soft
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .text_color(if self.always_on_top {
+                                        palette.accent
+                                    } else {
+                                        palette.fg_muted
+                                    })
+                                    .tooltip(tip_action(
+                                        if self.always_on_top {
+                                            "Window pinned Always-on-Top — click to unpin"
+                                        } else {
+                                            "Pin VMD window Always-on-Top as floating sidecar"
+                                        },
+                                        ToggleAlwaysOnTop,
+                                    ))
+                                    .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_always_on_top(window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::ExternalLink).size(px(12.)))
+                                    .when(self.always_on_top, |el| el.child("Pinned")),
+                            )
                             .child(
                                 div()
                                     .id("titlebar-toggle-sidebar")
@@ -1331,10 +3184,7 @@ impl Render for VmdApp {
                                     .rounded(px(4.))
                                     .text_color(palette.fg_muted)
                                     .cursor_pointer()
-                                    .tooltip(tip_action(
-                                        "Minimize to System Tray",
-                                        MinimizeToTray,
-                                    ))
+                                    .tooltip(tip_action("Minimize to System Tray", MinimizeToTray))
                                     .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.minimize_to_tray(window, cx);
@@ -1344,8 +3194,12 @@ impl Render for VmdApp {
                     ),
             );
 
+        let show_palette = self.palette_mode.is_some();
+        let show_lightbox = self.lightbox.is_some();
+
         div()
             .id("vmd-root")
+            .relative()
             .key_context("VmdWorkspace")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_toggle_edit))
@@ -1362,6 +3216,22 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_open_command_palette))
+            .on_action(cx.listener(Self::on_open_quick_open))
+            .on_action(cx.listener(Self::on_goto_heading))
+            .on_action(cx.listener(Self::on_open_find))
+            .on_action(cx.listener(Self::on_find_next))
+            .on_action(cx.listener(Self::on_find_prev))
+            .on_action(cx.listener(Self::on_open_workspace_search))
+            .on_action(cx.listener(Self::on_open_tasks_and_review))
+            .on_action(cx.listener(Self::on_toggle_follow_agent))
+            .on_action(cx.listener(Self::on_toggle_always_on_top))
+            .on_action(cx.listener(Self::on_next_change))
+            .on_action(cx.listener(Self::on_prev_change))
+            .on_action(cx.listener(Self::on_copy_agent_context))
+            .on_action(cx.listener(Self::on_copy_review_prompt))
+            .on_action(cx.listener(Self::on_palette_up))
+            .on_action(cx.listener(Self::on_palette_down))
             .on_action(cx.listener(Self::on_minimize_to_tray))
             .on_action(cx.listener(Self::on_input_escape))
             .on_action(cx.listener(Self::on_quit))
@@ -1385,6 +3255,12 @@ impl Render for VmdApp {
                     .show_status_bar
                     .then(|| render_status_bar(self, &palette, cx)),
             )
+            .when(show_palette, |el| {
+                el.child(render_palette_modal(self, &palette, cx))
+            })
+            .when(show_lightbox, |el| {
+                el.child(render_lightbox_modal(self, &palette, cx))
+            })
     }
 }
 
@@ -1413,6 +3289,30 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-t", ToggleThemeAction, None),
         KeyBinding::new("ctrl-,", OpenSettingsAction, None),
         KeyBinding::new("cmd-,", OpenSettingsAction, None),
+        KeyBinding::new("ctrl-shift-p", OpenCommandPalette, None),
+        KeyBinding::new("cmd-shift-p", OpenCommandPalette, None),
+        KeyBinding::new("f1", OpenCommandPalette, None),
+        KeyBinding::new("ctrl-p", OpenQuickOpen, None),
+        KeyBinding::new("cmd-p", OpenQuickOpen, None),
+        KeyBinding::new("ctrl-g", GoToHeadingAction, None),
+        KeyBinding::new("ctrl-f", OpenFindInView, Some("VmdWorkspace")),
+        KeyBinding::new("cmd-f", OpenFindInView, Some("VmdWorkspace")),
+        KeyBinding::new("f3", FindNextAction, None),
+        KeyBinding::new("shift-f3", FindPrevAction, None),
+        KeyBinding::new("ctrl-shift-f", OpenWorkspaceSearch, None),
+        KeyBinding::new("cmd-shift-f", OpenWorkspaceSearch, None),
+        KeyBinding::new("ctrl-shift-l", ToggleFollowAgent, None),
+        KeyBinding::new("cmd-shift-l", ToggleFollowAgent, None),
+        KeyBinding::new("ctrl-shift-a", ToggleAlwaysOnTop, None),
+        KeyBinding::new("cmd-shift-a", ToggleAlwaysOnTop, None),
+        KeyBinding::new("alt-down", NextExternalChange, None),
+        KeyBinding::new("alt-up", PrevExternalChange, None),
+        KeyBinding::new("ctrl-shift-c", CopyAgentContext, None),
+        KeyBinding::new("ctrl-shift-r", CopyReviewPrompt, None),
+        KeyBinding::new("up", PaletteUp, Some("VmdPalette > Input")),
+        KeyBinding::new("down", PaletteDown, Some("VmdPalette > Input")),
+        KeyBinding::new("up", PaletteUp, Some("VmdPalette")),
+        KeyBinding::new("down", PaletteDown, Some("VmdPalette")),
         KeyBinding::new("escape", MinimizeToTray, None),
         KeyBinding::new("ctrl-q", QuitApp, None),
         KeyBinding::new("cmd-q", QuitApp, None),

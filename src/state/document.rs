@@ -1,7 +1,8 @@
-use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use gpui_kit::component::input::EditorState;
 use gpui_kit::{App, AppContext as _, Entity, ScrollHandle, Subscription, Window};
@@ -39,6 +40,29 @@ impl ViewMode {
     }
 }
 
+/// Classification of a top-level block changed during an external hot-reload (e.g. by an AI agent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockChangeKind {
+    Added,
+    Modified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskStamp {
+    pub modified: Option<SystemTime>,
+    pub len: u64,
+}
+
+impl DiskStamp {
+    pub fn for_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
+}
+
 /// One open Markdown tab.
 /// `editor` is lazily initialized (`None` on cold open in View mode) so opening a Markdown
 /// file to read allocates zero Tree-sitter/Rope editor state until the user switches to Edit/Split.
@@ -48,6 +72,7 @@ pub struct DocumentTab {
     pub title: String,
     pub content: String,
     pub saved_hash: u64,
+    pub disk_stamp: Option<DiskStamp>,
     pub parsed: MarkdownDocument,
     pub mode: ViewMode,
     pub editor: Option<Entity<EditorState>>,
@@ -58,6 +83,13 @@ pub struct DocumentTab {
     pub frontmatter_expanded: bool,
     /// Suppresses recursive re-parse when programmatically updating `EditorState`.
     pub syncing_editor: bool,
+    /// Live external diff markers keyed by top-level block index (`0..parsed.blocks.len()`).
+    pub block_changes: HashMap<usize, BlockChangeKind>,
+    pub changed_block_indices: Vec<usize>,
+    pub change_cursor: usize,
+    pub external_reload_count: usize,
+    /// Non-destructive external disk conflict flag when file changed on disk while tab had unsaved edits.
+    pub disk_conflict: bool,
 }
 
 impl DocumentTab {
@@ -67,6 +99,7 @@ impl DocumentTab {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| format!("Untitled-{id}.md"));
+        let disk_stamp = path.as_deref().and_then(DiskStamp::for_path);
         let saved_hash = hash_str(&content);
         let parsed = parse_markdown(&content);
         Self {
@@ -75,6 +108,7 @@ impl DocumentTab {
             title,
             content,
             saved_hash,
+            disk_stamp,
             parsed,
             mode,
             editor: None,
@@ -83,6 +117,11 @@ impl DocumentTab {
             show_diagram_source: HashSet::new(),
             frontmatter_expanded: true,
             syncing_editor: false,
+            block_changes: HashMap::new(),
+            changed_block_indices: Vec::new(),
+            change_cursor: 0,
+            external_reload_count: 0,
+            disk_conflict: false,
         }
     }
 
@@ -92,11 +131,56 @@ impl DocumentTab {
 
     pub fn mark_saved(&mut self) {
         self.saved_hash = hash_str(&self.content);
+        self.disk_stamp = self.path.as_deref().and_then(DiskStamp::for_path);
+        self.disk_conflict = false;
     }
 
     pub fn update_content_and_reparse(&mut self, new_content: String) {
         self.content = new_content;
         self.parsed = parse_markdown(&self.content);
+    }
+
+    /// Applies an external disk update cleanly, computing shift-resilient block-level diff markers
+    /// so blocks added or edited by an AI agent light up in the live diff gutter.
+    pub fn apply_external_disk_content(&mut self, new_content: String, stamp: Option<DiskStamp>) {
+        let old_block_hashes: HashSet<u64> = self
+            .parsed
+            .blocks
+            .iter()
+            .map(|b| hash_block_slice(&self.content, &b.source_range))
+            .collect();
+        let old_block_count = self.parsed.blocks.len();
+
+        self.content = new_content;
+        self.parsed = parse_markdown(&self.content);
+        self.saved_hash = hash_str(&self.content);
+        self.disk_stamp = stamp.or_else(|| self.path.as_deref().and_then(DiskStamp::for_path));
+        self.disk_conflict = false;
+        self.external_reload_count += 1;
+
+        self.block_changes.clear();
+        self.changed_block_indices.clear();
+        let grew = self.parsed.blocks.len() > old_block_count;
+
+        for (idx, block) in self.parsed.blocks.iter().enumerate() {
+            let h = hash_block_slice(&self.content, &block.source_range);
+            if !old_block_hashes.contains(&h) {
+                let kind = if grew && idx >= old_block_count.saturating_sub(1) {
+                    BlockChangeKind::Added
+                } else {
+                    BlockChangeKind::Modified
+                };
+                self.block_changes.insert(idx, kind);
+                self.changed_block_indices.push(idx);
+            }
+        }
+        self.change_cursor = self.changed_block_indices.len().saturating_sub(1);
+    }
+
+    pub fn clear_diff_markers(&mut self) {
+        self.block_changes.clear();
+        self.changed_block_indices.clear();
+        self.change_cursor = 0;
     }
 
     /// Lazily instantiates the GPUI Kit Tree-sitter `EditorState` on first switch to Edit/Split.
@@ -171,8 +255,36 @@ impl DocumentTab {
     }
 }
 
+fn hash_block_slice(content: &str, range: &std::ops::Range<usize>) -> u64 {
+    let start = range.start.min(content.len());
+    let end = range.end.min(content.len()).max(start);
+    hash_str(content[start..end].trim())
+}
+
 pub fn hash_str(s: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     s.hash(&mut hasher);
     hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_reload_marks_only_changed_and_added_blocks() {
+        let initial = "# Plan\n\nUnchanged intro.\n\n## Step 1\n\nOriginal details.\n";
+        let mut tab = DocumentTab::from_content(1, None, initial.to_string(), ViewMode::View);
+
+        let updated = "# Plan\n\nUnchanged intro.\n\n## Step 1\n\nUpdated by agent!\n\n## Step 2\n\nBrand new section.\n";
+        tab.apply_external_disk_content(updated.to_string(), None);
+
+        // `# Plan`, `Unchanged intro.`, and `## Step 1` did not change!
+        assert!(!tab.block_changes.contains_key(&0));
+        assert!(!tab.block_changes.contains_key(&1));
+        assert!(!tab.block_changes.contains_key(&2));
+        // `Updated by agent!`, `## Step 2`, and `Brand new section.` should be marked changed/added!
+        assert_eq!(tab.changed_block_indices, vec![3, 4, 5]);
+        assert_eq!(tab.block_changes.get(&5), Some(&BlockChangeKind::Added));
+    }
 }

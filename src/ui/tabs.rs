@@ -2,9 +2,14 @@ use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::app::{CloseTabAction, ModeEdit, ModeSplit, ModeView, NewFileAction, SaveFileAction, VmdApp};
+use crate::app::{
+    CloseTabAction, CopyAgentContext, CopyReviewPrompt, GoToHeadingAction, ModeEdit, ModeSplit,
+    ModeView, NewFileAction, NextExternalChange, SaveFileAction, SidebarTab, VmdApp,
+};
 use crate::state::ViewMode;
+use crate::ui::palette::PaletteMode;
 use crate::ui::{VmdPalette, tip, tip_action};
+use crate::workspace::{approx_tokens, extract_file_tasks};
 
 pub fn render_tab_bar(
     app: &VmdApp,
@@ -16,7 +21,7 @@ pub fn render_tab_bar(
     let active_dirty = app.active_tab().is_some_and(|t| t.is_dirty());
     let active_has_path = app.active_tab().is_some_and(|t| t.path.is_some());
 
-    let tabs_data: Vec<(usize, u64, String, String, bool)> = app
+    let tabs_data: Vec<(usize, u64, String, String, bool, usize, bool)> = app
         .tabs
         .iter()
         .enumerate()
@@ -26,7 +31,15 @@ pub fn render_tab_bar(
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|| format!("{} (unsaved)", t.title));
-            (i, t.id, t.title.clone(), full_path, t.is_dirty())
+            (
+                i,
+                t.id,
+                t.title.clone(),
+                full_path,
+                t.is_dirty(),
+                t.changed_block_indices.len(),
+                t.disk_conflict,
+            )
         })
         .collect();
 
@@ -40,93 +53,108 @@ pub fn render_tab_bar(
         .border_b_1()
         .border_color(palette.border)
         .child(
-            // Scrollable left tab strip
             div()
                 .flex()
                 .items_center()
                 .flex_1()
                 .h_full()
                 .overflow_hidden()
-                .children(tabs_data.into_iter().map(|(idx, tab_id, title, full_path, dirty)| {
-                    let is_active = active_idx == Some(idx);
-                    div()
-                        .id(("tab", tab_id))
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .px(px(12.))
-                        .border_r_1()
-                        .border_color(palette.border_subtle)
-                        .bg(if is_active {
-                            palette.tab_active_bg
-                        } else {
-                            palette.tab_inactive_bg
-                        })
-                        .when(is_active, |el| {
-                            el.border_t_2().border_color(palette.accent)
-                        })
-                        .text_color(if is_active {
-                            palette.fg_heading
-                        } else {
-                            palette.fg_muted
-                        })
-                        .text_xs()
-                        .cursor_pointer()
-                        .tooltip(tip(full_path))
-                        .hover(|s| {
-                            if is_active {
-                                s
+                .children(tabs_data.into_iter().map(
+                    |(idx, tab_id, title, full_path, dirty, ext_changes, conflict)| {
+                        let is_active = active_idx == Some(idx);
+                        div()
+                            .id(("tab", tab_id))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(12.))
+                            .border_r_1()
+                            .border_color(palette.border_subtle)
+                            .bg(if is_active {
+                                palette.tab_active_bg
                             } else {
-                                s.bg(palette.hover_bg).text_color(palette.fg)
-                            }
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_tab(idx, window, cx);
-                        }))
-                        .child(
-                            Icon::new(IconName::FileText)
-                                .size(px(13.))
-                                .text_color(if is_active {
-                                    palette.accent
+                                palette.tab_inactive_bg
+                            })
+                            .when(is_active, |el| {
+                                el.border_t_2().border_color(palette.accent)
+                            })
+                            .text_color(if is_active {
+                                palette.fg_heading
+                            } else {
+                                palette.fg_muted
+                            })
+                            .text_xs()
+                            .cursor_pointer()
+                            .tooltip(tip(full_path))
+                            .hover(|s| {
+                                if is_active {
+                                    s
                                 } else {
-                                    palette.fg_muted
-                                }),
-                        )
-                        .child(
-                            div()
-                                .max_w(px(180.))
-                                .truncate()
-                                .font_weight(if is_active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .child(title),
-                        )
-                        .when(dirty, |el| {
-                            el.child(
-                                div()
-                                    .size(px(7.))
-                                    .rounded_full()
-                                    .bg(palette.dirty_dot),
+                                    s.bg(palette.hover_bg).text_color(palette.fg)
+                                }
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_tab(idx, window, cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::FileText)
+                                    .size(px(13.))
+                                    .text_color(if conflict {
+                                        palette.warning
+                                    } else if is_active {
+                                        palette.accent
+                                    } else {
+                                        palette.fg_muted
+                                    }),
                             )
-                        })
-                        .child(
-                            div()
-                                .id(("tab-close", tab_id))
-                                .ml(px(2.))
-                                .p(px(2.))
-                                .rounded(px(3.))
-                                .tooltip(tip_action("Close Tab", CloseTabAction))
-                                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.close_tab(idx, window, cx);
-                                }))
-                                .child(Icon::new(IconName::Close).size(px(11.))),
-                        )
-                }))
+                            .child(
+                                div()
+                                    .max_w(px(180.))
+                                    .truncate()
+                                    .font_weight(if is_active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .child(title),
+                            )
+                            .when(ext_changes > 0 && !dirty, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(4.))
+                                        .rounded(px(3.))
+                                        .bg(rgba(0x3fb95026))
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.success)
+                                        .child(format!("+{ext_changes}")),
+                                )
+                            })
+                            .when(dirty, |el| {
+                                el.child(
+                                    div()
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .bg(palette.dirty_dot),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(("tab-close", tab_id))
+                                    .ml(px(2.))
+                                    .p(px(2.))
+                                    .rounded(px(3.))
+                                    .tooltip(tip_action("Close Tab", CloseTabAction))
+                                    .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.close_tab(idx, window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).size(px(11.))),
+                            )
+                    },
+                ))
                 .child(
                     div()
                         .id("new-tab-btn")
@@ -147,7 +175,6 @@ pub fn render_tab_bar(
                 ),
         )
         .child(
-            // Right toolbar: View / Split / Edit switcher + Save + Reload
             div()
                 .flex()
                 .items_center()
@@ -214,6 +241,320 @@ pub fn render_tab_bar(
                                 .child("Save"),
                         )
                 }),
+        )
+}
+
+/// VS Code-style Document Breadcrumb & Agent Sidecar Bar below the tab strip.
+pub fn render_breadcrumb_bar(
+    app: &VmdApp,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let Some(tab) = app.active_tab() else {
+        return div().into_any_element();
+    };
+
+    let folder_name = app.explorer.root_name();
+    let title = tab.title.clone();
+    let current_heading = app.current_viewport_heading(tab);
+    let tokens = approx_tokens(&tab.content);
+    let changed_count = tab.changed_block_indices.len();
+
+    let tasks = extract_file_tasks(&title, &tab.content, &tab.parsed);
+    let tasks_total = tasks.len();
+    let tasks_done = tasks.iter().filter(|t| t.checked).count();
+
+    let open_reviews = if let Some(p) = &tab.path {
+        app.reviews.open_comments(Some(p)).len()
+    } else {
+        0
+    };
+    let total_open_reviews = app.reviews.open_comments(None).len();
+
+    div()
+        .h(px(28.))
+        .w_full()
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .bg(palette.editor_bg)
+        .border_b_1()
+        .border_color(palette.border_subtle)
+        .text_xs()
+        .child(
+            // Left breadcrumb trail
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .min_w_0()
+                .overflow_hidden()
+                .when_some(folder_name, |el, folder| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_color(palette.fg_muted)
+                            .child(Icon::new(IconName::Folder).size(px(12.)))
+                            .child(folder),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(px(11.))
+                            .text_color(palette.fg_muted),
+                    )
+                })
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.fg)
+                        .truncate()
+                        .child(title),
+                )
+                .when_some(current_heading, |el, heading| {
+                    el.child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(px(11.))
+                            .text_color(palette.fg_muted),
+                    )
+                    .child(
+                        div()
+                            .id("breadcrumb-heading-jump")
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_color(palette.fg_muted)
+                            .cursor_pointer()
+                            .tooltip(tip_action(
+                                "Jump to any heading in this document (@)",
+                                GoToHeadingAction,
+                            ))
+                            .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg_heading))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_palette(PaletteMode::QuickOpen, "@", window, cx);
+                            }))
+                            .child(format!("§ {heading}")),
+                    )
+                }),
+        )
+        .child(
+            // Right agent & live-diff pills
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .flex_shrink_0()
+                // Live external change badge + Next/Clear controls
+                .when(changed_count > 0, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(rgba(0x3fb95022))
+                            .text_size(px(11.))
+                            .text_color(palette.success)
+                            .child(
+                                div()
+                                    .id("breadcrumb-next-change")
+                                    .cursor_pointer()
+                                    .tooltip(tip_action(
+                                        "Jump to next block updated externally on disk",
+                                        NextExternalChange,
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.jump_external_change(true, cx);
+                                    }))
+                                    .child(format!("● {changed_count} live change(s) ▾")),
+                            )
+                            .child(
+                                div()
+                                    .id("breadcrumb-clear-diff")
+                                    .ml(px(2.))
+                                    .cursor_pointer()
+                                    .tooltip(tip("Clear live diff gutter markers"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_active_diff_markers(cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).size(px(10.))),
+                            ),
+                    )
+                })
+                // Review comments pill -> Copy Agent Prompt
+                .when(total_open_reviews > 0, |el| {
+                    let label = if open_reviews > 0 {
+                        format!("{open_reviews} review(s) · Copy Prompt")
+                    } else {
+                        format!("{total_open_reviews} review(s) · Copy Prompt")
+                    };
+                    el.child(
+                        div()
+                            .id("breadcrumb-copy-reviews")
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(palette.review_bg)
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.review_accent)
+                            .cursor_pointer()
+                            .tooltip(tip_action(
+                                "Copy anchored human review comments as a structured agent prompt",
+                                CopyReviewPrompt,
+                            ))
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.copy_review_prompt_to_clipboard(false, cx);
+                            }))
+                            .child(label),
+                    )
+                })
+                // Task progress pill
+                .when(tasks_total > 0, |el| {
+                    el.child(
+                        div()
+                            .id("breadcrumb-tasks-pill")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_size(px(11.))
+                            .text_color(if tasks_done == tasks_total {
+                                palette.success
+                            } else {
+                                palette.fg_muted
+                            })
+                            .cursor_pointer()
+                            .tooltip(tip("Open Tasks & Human Review sidebar"))
+                            .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_sidebar_tab(SidebarTab::TasksAndReview, window, cx);
+                            }))
+                            .child(Icon::new(IconName::CircleCheck).size(px(11.)))
+                            .child(format!("{tasks_done}/{tasks_total}")),
+                    )
+                })
+                // Token count + Copy @Context pill
+                .child(
+                    div()
+                        .id("breadcrumb-copy-agent-ctx")
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(px(11.))
+                        .text_color(palette.fg_muted)
+                        .cursor_pointer()
+                        .tooltip(tip_action(
+                            "Copy @file context with token budget for AI coding agent",
+                            CopyAgentContext,
+                        ))
+                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.copy_active_doc_agent_context(cx);
+                        }))
+                        .child(Icon::new(IconName::Copy).size(px(11.)))
+                        .child(format!("~{tokens} tok · @Copy")),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Non-destructive external disk conflict banner shown when an agent modifies a dirty tab.
+pub fn render_conflict_banner(
+    _app: &VmdApp,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .px(px(14.))
+        .py(px(7.))
+        .bg(rgba(0xd2992222))
+        .border_b_1()
+        .border_color(palette.warning)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .text_xs()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_color(palette.fg_heading)
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .size(px(14.))
+                        .text_color(palette.warning),
+                )
+                .child("This file changed on disk externally while you have unsaved edits."),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id("conflict-accept-disk")
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .bg(palette.accent)
+                        .text_color(rgb(0xffffff))
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.accept_disk_conflict(window, cx);
+                        }))
+                        .child("Load Disk Version"),
+                )
+                .child(
+                    div()
+                        .id("conflict-keep-mine")
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.code_header_bg)
+                        .text_color(palette.fg)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.hover_bg))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_active_tab(window, cx);
+                        }))
+                        .child("Overwrite with Mine"),
+                )
+                .child(
+                    div()
+                        .id("conflict-dismiss")
+                        .p(px(3.))
+                        .rounded(px(3.))
+                        .text_color(palette.fg_muted)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismiss_disk_conflict(cx);
+                        }))
+                        .child(Icon::new(IconName::Close).size(px(12.))),
+                ),
         )
 }
 

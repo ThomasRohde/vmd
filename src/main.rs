@@ -6,19 +6,25 @@
 mod app;
 mod cli;
 mod diagrams;
+mod ipc;
 mod markdown;
+mod mcp;
 mod state;
 mod tray;
 mod ui;
+mod updater;
+mod workspace;
 
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
 
-use crate::app::{VmdApp, bind_app_keys};
-use crate::cli::{CliOutcome, handle_cli_args};
-use crate::state::{SessionState, VmdSettings};
+use crate::app::{LaunchTarget, VmdApp, bind_app_keys};
+use crate::cli::{CliOutcome, GuiLaunchOptions, handle_cli_args};
+use crate::ipc::{IpcRequest, IpcResponse, start_ipc_server, try_send_ipc};
+use crate::state::{SessionState, VmdSettings, normalize_path};
 
 fn restore_window_bounds(session: &SessionState, cx: &App) -> WindowBounds {
     if let Some(saved) = session.window_bounds {
@@ -37,17 +43,53 @@ fn restore_window_bounds(session: &SessionState, cx: &App) -> WindowBounds {
     }
 }
 
+/// If a warm VMD sidecar instance is already running (even minimized to the system tray),
+/// hand off the launch target over localhost IPC in <2ms and exit immediately.
+fn try_handoff_to_running_instance(opts: &GuiLaunchOptions) -> bool {
+    let (files, folder) = match &opts.target {
+        LaunchTarget::Files(paths) => (paths.iter().map(|p| normalize_path(p)).collect(), None),
+        LaunchTarget::Folder(dir) => (Vec::new(), Some(normalize_path(dir))),
+        LaunchTarget::Empty => (Vec::new(), None),
+    };
+
+    let req = IpcRequest::Present {
+        files,
+        folder,
+        section: opts.section.clone(),
+        line: opts.line,
+        mode: opts.mode,
+        dark_mode: opts.dark_mode,
+        sidebar_open: opts.sidebar_open,
+        open_settings: opts.open_settings,
+        follow_agent: opts.follow_agent,
+        always_on_top: opts.always_on_top,
+        focus: true,
+    };
+
+    matches!(try_send_ipc(&req, true), Some(IpcResponse::Ok { .. }))
+}
+
 fn main() {
     let startup_instant = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    // Fast headless CLI dispatch — executes and exits before touching GPU / GPUI!
+    // Fast headless CLI & MCP dispatch — executes and exits before touching GPU / GPUI!
     let gui_opts = match handle_cli_args(&args) {
         CliOutcome::Exit(code) => std::process::exit(code),
         CliOutcome::LaunchGui(opts) => opts,
     };
 
     let settings = VmdSettings::load();
+    if !gui_opts.new_window && settings.single_instance && try_handoff_to_running_instance(&gui_opts)
+    {
+        std::process::exit(0);
+    }
+
+    let (ipc_rx, ipc_guard) = match start_ipc_server() {
+        Some((rx, guard)) => (Some(rx), Arc::new(Mutex::new(Some(guard)))),
+        None => (None, Arc::new(Mutex::new(None))),
+    };
+
     let session = SessionState::load();
     let effective_dark = gui_opts.dark_mode.unwrap_or(settings.dark_mode);
 
@@ -68,7 +110,7 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(window_bounds),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("VMD — Fast Markdown Viewer & Editor".into()),
+                    title: Some("VMD — Native Markdown & Agentic Sidecar".into()),
                     ..TitleBar::title_bar_options()
                 }),
                 focus: true,
@@ -76,10 +118,19 @@ fn main() {
                 ..TitleBar::window_options()
             };
 
+            let guard_for_close = ipc_guard.clone();
             let (_window_handle, app_entity) =
                 gpui_kit::open_window(options, cx, move |window, cx| {
                     let entity = cx.new(|cx| {
-                        VmdApp::new(gui_opts, settings, session, startup_instant, window, cx)
+                        VmdApp::new(
+                            gui_opts,
+                            settings,
+                            session,
+                            ipc_rx,
+                            startup_instant,
+                            window,
+                            cx,
+                        )
                     });
                     let weak = entity.downgrade();
                     window.on_window_should_close(cx, move |window, cx| {
@@ -88,6 +139,11 @@ fn main() {
                                 this.flush_autosave_sync();
                                 this.save_session_sync(Some(window));
                             });
+                        }
+                        if let Ok(mut slot) = guard_for_close.lock()
+                            && let Some(g) = slot.take()
+                        {
+                            g.cleanup();
                         }
                         crate::tray::cleanup_tray();
                         true

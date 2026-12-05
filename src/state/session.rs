@@ -9,6 +9,8 @@ pub enum SavedSidebarTab {
     #[default]
     Explorer,
     Outline,
+    Search,
+    TasksAndReview,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

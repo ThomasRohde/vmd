@@ -1,3 +1,4 @@
+pub mod palette;
 pub mod settings;
 pub mod sidebar;
 pub mod status_bar;
