@@ -30,7 +30,9 @@ use crate::updater::{
 };
 use crate::ui::palette::{PaletteActionKind, PaletteMode, build_palette_items, render_palette_modal};
 use crate::ui::settings::render_settings_surface;
-use crate::ui::sidebar::{render_activity_bar, render_sidebar};
+use crate::ui::sidebar::{
+    render_activity_bar, render_explorer_context_menu, render_sidebar,
+};
 use crate::ui::status_bar::render_status_bar;
 use crate::ui::tabs::{
     render_breadcrumb_bar, render_conflict_banner, render_tab_bar, render_tab_context_menu,
@@ -58,6 +60,8 @@ actions!(
         OpenFolderAction,
         SaveFileAction,
         NewFileAction,
+        NewVaultNoteAction,
+        RenameActiveNoteAction,
         CloseTabAction,
         NextTabAction,
         ToggleThemeAction,
@@ -112,6 +116,27 @@ pub struct ReviewDraftTarget {
 #[derive(Debug, Clone, Copy)]
 pub struct TabContextMenuState {
     pub tab_index: usize,
+    pub position: Point<Pixels>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplorerPromptKind {
+    NewNote,
+    NewFolder,
+    Rename,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExplorerPromptState {
+    pub kind: ExplorerPromptKind,
+    pub target_dir: PathBuf,
+    pub target_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExplorerContextMenuState {
+    pub path: PathBuf,
+    pub is_dir: bool,
     pub position: Point<Pixels>,
 }
 
@@ -186,6 +211,12 @@ pub struct VmdApp {
 
     // Tab Bar Right-Click Context Menu
     pub tab_context_menu: Option<TabContextMenuState>,
+
+    // Explorer File CRUD Inline Prompt & Right-Click Context Menu
+    pub explorer_prompt: Option<ExplorerPromptState>,
+    pub explorer_prompt_input: Option<Entity<InputState>>,
+    explorer_prompt_sub: Option<Subscription>,
+    pub explorer_context_menu: Option<ExplorerContextMenuState>,
 
     // Obsidian Vault Index, Backlinks & Unresolved Wikilink Confirmation
     pub vault_index: Option<VaultIndex>,
@@ -295,6 +326,10 @@ impl VmdApp {
             review_input_sub: None,
             lightbox: None,
             tab_context_menu: None,
+            explorer_prompt: None,
+            explorer_prompt_input: None,
+            explorer_prompt_sub: None,
+            explorer_context_menu: None,
             vault_index: None,
             active_backlinks: Vec::new(),
             pending_create_note: None,
@@ -1141,6 +1176,7 @@ impl VmdApp {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.explorer_context_menu = None;
         if tab_index < self.tabs.len() {
             self.tab_context_menu = Some(TabContextMenuState {
                 tab_index,
@@ -1153,6 +1189,401 @@ impl VmdApp {
     pub fn close_tab_context_menu(&mut self, cx: &mut Context<Self>) {
         if self.tab_context_menu.take().is_some() {
             cx.notify();
+        }
+    }
+
+    // ========================================================================
+    // Explorer Vault CRUD (New Note/Folder, Rename + Link Update, Duplicate, Trash)
+    // ========================================================================
+
+    pub fn open_explorer_context_menu(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_context_menu = None;
+        self.explorer_context_menu = Some(ExplorerContextMenuState {
+            path,
+            is_dir,
+            position,
+        });
+        cx.notify();
+    }
+
+    pub fn close_explorer_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.explorer_context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn default_vault_dir(&self) -> Option<PathBuf> {
+        self.explorer.root.clone().or_else(|| {
+            self.active_tab()
+                .and_then(|t| t.path.as_ref())
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf)
+        })
+    }
+
+    pub fn start_explorer_prompt(
+        &mut self,
+        kind: ExplorerPromptKind,
+        target_dir: PathBuf,
+        target_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.explorer_context_menu = None;
+        self.tab_context_menu = None;
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Explorer;
+        self.section_workspace_open = true;
+        self.ensure_explorer_loaded();
+
+        let placeholder = match kind {
+            ExplorerPromptKind::NewNote => "note-name.md (Enter to create)…",
+            ExplorerPromptKind::NewFolder => "folder-name (Enter to create)…",
+            ExplorerPromptKind::Rename => "New name (Enter to rename & update links)…",
+        };
+        let initial_value = if kind == ExplorerPromptKind::Rename {
+            target_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder(placeholder);
+            if !initial_value.is_empty() {
+                st.set_value(initial_value, window, cx);
+            }
+            st
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_explorer_prompt(window, cx);
+            }
+        });
+        input.update(cx, |st, cx| st.focus(window, cx));
+
+        self.explorer_prompt = Some(ExplorerPromptState {
+            kind,
+            target_dir,
+            target_path,
+        });
+        self.explorer_prompt_input = Some(input);
+        self.explorer_prompt_sub = Some(sub);
+        cx.notify();
+    }
+
+    pub fn cancel_explorer_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.explorer_prompt = None;
+        self.explorer_prompt_input = None;
+        self.explorer_prompt_sub = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn submit_explorer_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.explorer_prompt.take() else {
+            return;
+        };
+        let value = self
+            .explorer_prompt_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        self.explorer_prompt_input = None;
+        self.explorer_prompt_sub = None;
+        window.focus(&self.focus_handle, cx);
+
+        if value.is_empty() {
+            cx.notify();
+            return;
+        }
+
+        match prompt.kind {
+            ExplorerPromptKind::NewNote => {
+                match crate::vault_ops::create_note(&prompt.target_dir, &value) {
+                    Ok(created) => {
+                        self.explorer.refresh();
+                        self.explorer.reveal_path(&created);
+                        self.open_file_path(created.clone(), window, cx);
+                        self.set_view_mode(ViewMode::Split, window, cx);
+                        self.set_status(
+                            format!(
+                                "Created note {}",
+                                created
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default()
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(err) => self.set_status(err, cx),
+                }
+            }
+            ExplorerPromptKind::NewFolder => {
+                match crate::vault_ops::create_folder(&prompt.target_dir, &value) {
+                    Ok(created) => {
+                        self.explorer.refresh();
+                        self.explorer.reveal_path(&created);
+                        self.set_status(
+                            format!(
+                                "Created folder {}",
+                                created
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default()
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(err) => self.set_status(err, cx),
+                }
+            }
+            ExplorerPromptKind::Rename => {
+                let Some(old_path) = prompt.target_path else {
+                    cx.notify();
+                    return;
+                };
+                match crate::vault_ops::resolve_sibling_rename(&old_path, &value).and_then(
+                    |new_path| {
+                        crate::vault_ops::rename_with_link_update(
+                            self.explorer.root.as_deref(),
+                            &old_path,
+                            &new_path,
+                            true,
+                        )
+                    },
+                ) {
+                    Ok(report) => {
+                        self.sync_tabs_after_rename(&report, window, cx);
+                        self.explorer.refresh();
+                        self.explorer.reveal_path(&report.new_path);
+                        self.refresh_vault_and_backlinks(cx);
+                        self.persist_history_async(cx);
+                        self.persist_session_async(Some(window), cx);
+
+                        let new_name = report
+                            .new_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| report.new_path.to_string_lossy().to_string());
+                        if report.links_updated > 0 {
+                            self.set_status(
+                                format!(
+                                    "Renamed to {new_name} · updated {} link(s) across {} file(s)",
+                                    report.links_updated,
+                                    report.updated_files.len()
+                                ),
+                                cx,
+                            );
+                        } else {
+                            self.set_status(format!("Renamed to {new_name}"), cx);
+                        }
+                    }
+                    Err(err) => self.set_status(err, cx),
+                }
+            }
+        }
+    }
+
+    fn sync_tabs_after_rename(
+        &mut self,
+        report: &crate::vault_ops::RenameReport,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let old_p = &report.old_path;
+        let new_p = &report.new_path;
+        let is_dir_rename = new_p.is_dir();
+
+        for tab in &mut self.tabs {
+            let Some(tab_path) = tab.path.clone() else {
+                continue;
+            };
+            if paths_equal(&tab_path, old_p) {
+                tab.path = Some(new_p.clone());
+                tab.title = new_p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| new_p.to_string_lossy().to_string());
+                tab.disk_stamp = DiskStamp::for_path(new_p);
+            } else if is_dir_rename
+                && let Ok(rel) = tab_path.strip_prefix(old_p)
+            {
+                let remapped = normalize_path(&new_p.join(rel));
+                tab.path = Some(remapped.clone());
+                tab.disk_stamp = DiskStamp::for_path(&remapped);
+            }
+        }
+
+        // Reload any clean open tabs whose links were rewritten on disk.
+        for tab in &mut self.tabs {
+            let Some(tab_path) = tab.path.clone() else {
+                continue;
+            };
+            if !tab.is_dirty()
+                && report
+                    .updated_files
+                    .iter()
+                    .any(|u| paths_equal(u, &tab_path))
+                && let Ok(fresh) = std::fs::read_to_string(&tab_path)
+            {
+                let stamp = DiskStamp::for_path(&tab_path);
+                tab.apply_external_disk_content(fresh, stamp);
+                tab.sync_editor_value(window, cx);
+            }
+        }
+
+        if is_dir_rename {
+            self.history.remove_folder(old_p);
+            self.history.record_folder(new_p);
+        } else {
+            self.history.remove_file(old_p);
+            self.history.record_file(new_p);
+        }
+        self.queue_diagrams_for_active_tab(cx);
+    }
+
+    pub fn duplicate_explorer_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.explorer_context_menu = None;
+        match crate::vault_ops::duplicate_file(&path) {
+            Ok(dup) => {
+                self.explorer.refresh();
+                self.explorer.reveal_path(&dup);
+                if crate::state::explorer::is_markdown_path(&dup) {
+                    self.open_file_path(dup.clone(), window, cx);
+                }
+                self.set_status(
+                    format!(
+                        "Duplicated as {}",
+                        dup.file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    ),
+                    cx,
+                );
+            }
+            Err(err) => self.set_status(err, cx),
+        }
+    }
+
+    pub fn delete_explorer_path(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.explorer_context_menu = None;
+        let is_dir = path.is_dir();
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+
+        match crate::vault_ops::move_to_trash(&path) {
+            Ok(()) => {
+                let norm = normalize_path(&path);
+                // Close clean open tabs pointing at the deleted file or inside the deleted folder.
+                let keep_mask: Vec<bool> = self
+                    .tabs
+                    .iter()
+                    .map(|t| {
+                        let Some(tp) = &t.path else {
+                            return true;
+                        };
+                        let affected = paths_equal(tp, &norm)
+                            || (is_dir && tp.starts_with(&norm));
+                        !affected || t.is_dirty()
+                    })
+                    .collect();
+                let next_active =
+                    recompute_active_index_after_filter(&keep_mask, self.active_tab_index);
+                let mut iter = keep_mask.into_iter();
+                self.tabs.retain(|_| iter.next().unwrap_or(true));
+                self.active_tab_index = next_active;
+
+                if is_dir {
+                    self.history.remove_folder(&norm);
+                } else {
+                    self.history.remove_file(&norm);
+                }
+                self.explorer.refresh();
+                self.refresh_vault_and_backlinks(cx);
+                self.persist_history_async(cx);
+                self.persist_session_async(Some(window), cx);
+                self.set_status(format!("Moved {display_name} to Recycle Bin"), cx);
+            }
+            Err(err) => self.set_status(err, cx),
+        }
+    }
+
+    pub fn copy_explorer_path(&mut self, path: &Path, relative: bool, cx: &mut Context<Self>) {
+        self.explorer_context_menu = None;
+        let text = if relative {
+            if let Some(root) = &self.explorer.root
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                rel.to_string_lossy().replace('\\', "/")
+            } else {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.to_string_lossy().to_string())
+            }
+        } else {
+            path.to_string_lossy().to_string()
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        self.set_status(
+            if relative {
+                format!("Copied relative path: {text}")
+            } else {
+                format!("Copied path: {text}")
+            },
+            cx,
+        );
+    }
+
+    pub fn copy_explorer_wikilink(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.explorer_context_menu = None;
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        let link = format!("[[{stem}]]");
+        cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+        self.set_status(format!("Copied wikilink {link}"), cx);
+    }
+
+    pub fn reveal_path_in_file_explorer(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.explorer_context_menu = None;
+        #[cfg(windows)]
+        {
+            let select_arg = format!("/select,{}", path.display());
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(select_arg)
+                .spawn();
+            self.set_status(format!("Revealed {} in File Explorer", path.display()), cx);
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(parent) = path.parent() {
+                open_external_uri(&parent.to_string_lossy());
+            }
+            self.set_status(format!("Revealed {}", path.display()), cx);
         }
     }
 
@@ -3110,6 +3541,41 @@ impl VmdApp {
         self.new_untitled_tab(window, cx);
     }
 
+    fn on_new_vault_note(
+        &mut self,
+        _: &NewVaultNoteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dir) = self.default_vault_dir() {
+            self.start_explorer_prompt(ExplorerPromptKind::NewNote, dir, None, window, cx);
+        } else {
+            self.new_untitled_tab(window, cx);
+        }
+    }
+
+    fn on_rename_active_note(
+        &mut self,
+        _: &RenameActiveNoteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.palette_mode.is_some() || self.settings_open || self.review_draft.is_some() {
+            return;
+        }
+        if let Some(path) = self.active_tab().and_then(|t| t.path.clone())
+            && let Some(parent) = path.parent().map(Path::to_path_buf)
+        {
+            self.start_explorer_prompt(
+                ExplorerPromptKind::Rename,
+                parent,
+                Some(path),
+                window,
+                cx,
+            );
+        }
+    }
+
     fn on_close_tab(&mut self, _: &CloseTabAction, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(idx) = self.active_tab_index {
             self.close_tab(idx, window, cx);
@@ -3276,8 +3742,16 @@ impl VmdApp {
     }
 
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.explorer_context_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.tab_context_menu.take().is_some() {
             cx.notify();
+            return;
+        }
+        if self.explorer_prompt.is_some() {
+            self.cancel_explorer_prompt(window, cx);
             return;
         }
         if self.lightbox.is_some() {
@@ -3755,6 +4229,7 @@ impl Render for VmdApp {
         let show_palette = self.palette_mode.is_some();
         let show_lightbox = self.lightbox.is_some();
         let show_tab_menu = self.tab_context_menu.is_some();
+        let show_explorer_menu = self.explorer_context_menu.is_some();
         let viewport = window.viewport_size();
 
         div()
@@ -3772,6 +4247,8 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_open_folder))
             .on_action(cx.listener(Self::on_save_file))
             .on_action(cx.listener(Self::on_new_file))
+            .on_action(cx.listener(Self::on_new_vault_note))
+            .on_action(cx.listener(Self::on_rename_active_note))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_toggle_theme))
@@ -3824,6 +4301,9 @@ impl Render for VmdApp {
             .when(show_tab_menu, |el| {
                 el.child(render_tab_context_menu(self, &palette, viewport, cx))
             })
+            .when(show_explorer_menu, |el| {
+                el.child(render_explorer_context_menu(self, &palette, viewport, cx))
+            })
     }
 }
 
@@ -3846,6 +4326,9 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-s", SaveFileAction, None),
         KeyBinding::new("ctrl-n", NewFileAction, None),
         KeyBinding::new("cmd-n", NewFileAction, None),
+        KeyBinding::new("ctrl-shift-n", NewVaultNoteAction, None),
+        KeyBinding::new("cmd-shift-n", NewVaultNoteAction, None),
+        KeyBinding::new("f2", RenameActiveNoteAction, None),
         KeyBinding::new("ctrl-w", CloseTabAction, None),
         KeyBinding::new("cmd-w", CloseTabAction, None),
         KeyBinding::new("ctrl-tab", NextTabAction, None),

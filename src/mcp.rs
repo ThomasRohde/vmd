@@ -661,6 +661,29 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
             }))
         }
 
+        "vmd_rename_note" => {
+            let Some(old_raw) = args.get("old_path").and_then(Value::as_str) else {
+                return tool_err("missing required parameter `old_path`");
+            };
+            let Some(new_raw) = args.get("new_path").and_then(Value::as_str) else {
+                return tool_err("missing required parameter `new_path`");
+            };
+            let vault_root = args.get("vault_root").and_then(Value::as_str).map(PathBuf::from);
+            let update_links = args
+                .get("update_links")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            match crate::vault_ops::rename_with_link_update(
+                vault_root.as_deref(),
+                Path::new(old_raw),
+                Path::new(new_raw),
+                update_links,
+            ) {
+                Ok(report) => tool_ok(serde_json::to_value(report).unwrap_or_default()),
+                Err(e) => tool_err(e),
+            }
+        }
+
         other => tool_err(format!("unknown tool `{other}`")),
     }
 }
@@ -955,6 +978,20 @@ fn mcp_tool_definitions() -> Value {
                     "file": { "type": "string", "description": "Optional file filter when `all` is true." }
                 }
             }
+        },
+        {
+            "name": "vmd_rename_note",
+            "description": "Rename or move a Markdown note and automatically rewrite all vault-wide Obsidian [[wikilinks]], ![[embeds]], and relative Markdown links pointing to it (skipping code blocks).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["old_path", "new_path"],
+                "properties": {
+                    "old_path": { "type": "string", "description": "Existing note file path." },
+                    "new_path": { "type": "string", "description": "Destination file path." },
+                    "vault_root": { "type": "string", "description": "Optional vault/workspace root directory to scan for links (defaults to old_path's parent directory)." },
+                    "update_links": { "type": "boolean", "description": "Rewrite incoming wikilinks and Markdown links across the vault (default: true)." }
+                }
+            }
         }
     ])
 }
@@ -982,7 +1019,7 @@ mod tests {
         });
         let list_resp = handle_rpc_value(&list_req).unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
 
         // Guard: vmd_write_section replace without `content` must return isError: true
         let call_req = json!({

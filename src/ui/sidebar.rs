@@ -7,8 +7,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{
-    CopyReviewPrompt, OpenFileAction, OpenFolderAction, OpenSettingsAction, OpenWorkspaceSearch,
-    SidebarTab, ToggleSidebar, ToggleThemeAction, VmdApp,
+    CopyReviewPrompt, ExplorerPromptKind, NewVaultNoteAction, OpenFileAction, OpenFolderAction,
+    OpenSettingsAction, OpenWorkspaceSearch, SidebarTab, ToggleSidebar, ToggleThemeAction, VmdApp,
 };
 use crate::state::paths_equal;
 use crate::ui::{VmdPalette, tip, tip_action};
@@ -270,7 +270,54 @@ pub fn render_sidebar(
                         .gap(px(2.))
                         .when(app.sidebar_tab == SidebarTab::Explorer, |el| {
                             let md_only = app.explorer.markdown_only;
-                            el.child(
+                            let vault_dir = app.default_vault_dir();
+                            let vault_dir_for_note = vault_dir.clone();
+                            let vault_dir_for_folder = vault_dir;
+                            el.when_some(vault_dir_for_note, |el, dir| {
+                                el.child(
+                                    div()
+                                        .id("explorer-new-note")
+                                        .p(px(4.))
+                                        .rounded(px(3.))
+                                        .text_color(palette.fg_muted)
+                                        .cursor_pointer()
+                                        .tooltip(tip_action("New Note in Folder", NewVaultNoteAction))
+                                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.start_explorer_prompt(
+                                                ExplorerPromptKind::NewNote,
+                                                dir.clone(),
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(Icon::new(IconName::Plus).size(px(12.))),
+                                )
+                            })
+                            .when_some(vault_dir_for_folder, |el, dir| {
+                                el.child(
+                                    div()
+                                        .id("explorer-new-folder")
+                                        .p(px(4.))
+                                        .rounded(px(3.))
+                                        .text_color(palette.fg_muted)
+                                        .cursor_pointer()
+                                        .tooltip(tip("New Folder"))
+                                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.start_explorer_prompt(
+                                                ExplorerPromptKind::NewFolder,
+                                                dir.clone(),
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(Icon::new(IconName::Folder).size(px(12.))),
+                                )
+                            })
+                            .child(
                                 div()
                                     .id("explorer-filter-md")
                                     .px(px(5.))
@@ -788,6 +835,8 @@ fn render_explorer_body(
             }),
         ))
         .when(app.section_workspace_open, |el| {
+            let prompt_card = render_explorer_prompt_card(app, palette, cx);
+            let el = el.when_some(prompt_card, |el, card| el.child(card));
             if app.explorer.root.is_none() {
                 el.child(
                     div()
@@ -845,6 +894,8 @@ fn render_explorer_body(
                                 .as_ref()
                                 .is_some_and(|p| paths_equal(p, &row.path));
                             let row_path = row.path.clone();
+                            let row_path_ctx = row.path.clone();
+                            let row_is_dir = row.is_dir;
                             let indent = px(10. + (row.depth as f32 * 14.));
 
                             div()
@@ -889,6 +940,18 @@ fn render_explorer_body(
                                         this.open_file_path(row_path.clone(), window, cx);
                                     }
                                 }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_explorer_context_menu(
+                                            row_path_ctx.clone(),
+                                            row_is_dir,
+                                            ev.position,
+                                            cx,
+                                        );
+                                    }),
+                                )
                                 .child(if row.is_dir {
                                     Icon::new(if row.expanded {
                                         IconName::ChevronDown
@@ -1434,4 +1497,395 @@ pub fn short_path_label(path: &PathBuf) -> (String, String) {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
     (name, parent)
+}
+
+fn render_explorer_prompt_card(
+    app: &VmdApp,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> Option<AnyElement> {
+    let prompt = app.explorer_prompt.as_ref()?;
+    let input = app.explorer_prompt_input.as_ref()?;
+    let dir_name = prompt
+        .target_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| prompt.target_dir.to_string_lossy().to_string());
+    let (heading, confirm_label) = match prompt.kind {
+        ExplorerPromptKind::NewNote => (format!("New note in {dir_name}"), "Create"),
+        ExplorerPromptKind::NewFolder => (format!("New folder in {dir_name}"), "Create"),
+        ExplorerPromptKind::Rename => (
+            "Rename (auto-updates vault links)".to_string(),
+            "Rename",
+        ),
+    };
+
+    Some(
+        div()
+            .mx(px(8.))
+            .my(px(6.))
+            .p(px(8.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(palette.accent)
+            .bg(palette.code_bg)
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.fg_heading)
+                    .truncate()
+                    .child(heading),
+            )
+            .child(Input::new(input))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(palette.fg_muted)
+                            .child("Enter · Esc"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .id("explorer-prompt-cancel")
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(3.))
+                                    .text_size(px(11.))
+                                    .text_color(palette.fg_muted)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_explorer_prompt(window, cx);
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("explorer-prompt-ok")
+                                    .px(px(8.))
+                                    .py(px(2.))
+                                    .rounded(px(3.))
+                                    .bg(palette.accent)
+                                    .text_color(rgb(0xffffff))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.9))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_explorer_prompt(window, cx);
+                                    }))
+                                    .child(confirm_label),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
+/// VS Code / Obsidian-style right-click context menu for Explorer tree files and folders.
+pub fn render_explorer_context_menu(
+    app: &VmdApp,
+    palette: &VmdPalette,
+    viewport: Size<Pixels>,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let Some(menu) = app.explorer_context_menu.as_ref() else {
+        return div().into_any_element();
+    };
+    let path = menu.path.clone();
+    let is_dir = menu.is_dir;
+    let is_md = !is_dir && crate::state::explorer::is_markdown_path(&path);
+    let target_dir_for_create = if is_dir {
+        path.clone()
+    } else {
+        path.parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| path.clone())
+    };
+    let parent_dir_for_rename = path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| path.clone());
+
+    let menu_width = 248.0_f32;
+    let est_height = 330.0_f32;
+    let max_x = (f32::from(viewport.width) - menu_width - 8.0).max(8.0);
+    let max_y = (f32::from(viewport.height) - est_height - 8.0).max(8.0);
+    let left = f32::from(menu.position.x).clamp(8.0, max_x);
+    let top = f32::from(menu.position.y).clamp(8.0, max_y);
+
+    let sep = |palette: &VmdPalette| {
+        div()
+            .my(px(4.))
+            .mx(px(8.))
+            .h(px(1.))
+            .bg(palette.border_subtle)
+    };
+
+    let p_open = path.clone();
+    let p_new_note_dir = target_dir_for_create.clone();
+    let p_new_folder_dir = target_dir_for_create;
+    let p_dup = path.clone();
+    let p_wiki = path.clone();
+    let p_rename = path.clone();
+    let p_copy_abs = path.clone();
+    let p_copy_rel = path.clone();
+    let p_reveal = path.clone();
+    let p_delete = path;
+
+    div()
+        .id("explorer-context-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.close_explorer_context_menu(cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
+                this.close_explorer_context_menu(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("explorer-context-menu-card")
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(menu_width))
+                .py(px(4.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.sidebar_bg)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .when(!is_dir, |el| {
+                    el.child(explorer_menu_item(
+                        "exp-ctx-open",
+                        IconName::FileText,
+                        "Open",
+                        None,
+                        false,
+                        palette,
+                        cx.listener(move |this, _, window, cx| {
+                            this.close_explorer_context_menu(cx);
+                            this.open_file_path(p_open.clone(), window, cx);
+                        }),
+                    ))
+                })
+                .child(explorer_menu_item(
+                    "exp-ctx-new-note",
+                    IconName::Plus,
+                    if is_dir { "New Note Here…" } else { "New Note…" },
+                    Some("Ctrl+Shift+N"),
+                    false,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        this.start_explorer_prompt(
+                            ExplorerPromptKind::NewNote,
+                            p_new_note_dir.clone(),
+                            None,
+                            window,
+                            cx,
+                        );
+                    }),
+                ))
+                .child(explorer_menu_item(
+                    "exp-ctx-new-folder",
+                    IconName::Folder,
+                    if is_dir {
+                        "New Folder Here…"
+                    } else {
+                        "New Folder…"
+                    },
+                    None,
+                    false,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        this.start_explorer_prompt(
+                            ExplorerPromptKind::NewFolder,
+                            p_new_folder_dir.clone(),
+                            None,
+                            window,
+                            cx,
+                        );
+                    }),
+                ))
+                .when(!is_dir, |el| {
+                    el.child(explorer_menu_item(
+                        "exp-ctx-duplicate",
+                        IconName::Copy,
+                        "Duplicate",
+                        None,
+                        false,
+                        palette,
+                        cx.listener(move |this, _, window, cx| {
+                            this.duplicate_explorer_file(p_dup.clone(), window, cx);
+                        }),
+                    ))
+                })
+                .child(sep(palette))
+                .child(explorer_menu_item(
+                    "exp-ctx-rename",
+                    IconName::FileText,
+                    if is_md {
+                        "Rename (updates links)…"
+                    } else {
+                        "Rename…"
+                    },
+                    Some("F2"),
+                    false,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        this.start_explorer_prompt(
+                            ExplorerPromptKind::Rename,
+                            parent_dir_for_rename.clone(),
+                            Some(p_rename.clone()),
+                            window,
+                            cx,
+                        );
+                    }),
+                ))
+                .when(is_md, |el| {
+                    el.child(explorer_menu_item(
+                        "exp-ctx-copy-wikilink",
+                        IconName::Copy,
+                        "Copy [[Wikilink]]",
+                        None,
+                        false,
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            this.copy_explorer_wikilink(&p_wiki, cx);
+                        }),
+                    ))
+                })
+                .child(explorer_menu_item(
+                    "exp-ctx-copy-path",
+                    IconName::Copy,
+                    "Copy Path",
+                    None,
+                    false,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        this.copy_explorer_path(&p_copy_abs, false, cx);
+                    }),
+                ))
+                .child(explorer_menu_item(
+                    "exp-ctx-copy-rel",
+                    IconName::Copy,
+                    "Copy Relative Path",
+                    None,
+                    false,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        this.copy_explorer_path(&p_copy_rel, true, cx);
+                    }),
+                ))
+                .child(explorer_menu_item(
+                    "exp-ctx-reveal",
+                    IconName::ExternalLink,
+                    "Reveal in File Explorer",
+                    None,
+                    false,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        this.reveal_path_in_file_explorer(&p_reveal, cx);
+                    }),
+                ))
+                .child(sep(palette))
+                .child(explorer_menu_item(
+                    "exp-ctx-delete",
+                    IconName::Close,
+                    "Move to Recycle Bin",
+                    None,
+                    true,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        this.delete_explorer_path(p_delete.clone(), window, cx);
+                    }),
+                )),
+        )
+        .into_any_element()
+}
+
+fn explorer_menu_item(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    danger: bool,
+    palette: &VmdPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .mx(px(4.))
+        .px(px(8.))
+        .h(px(26.))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .text_xs()
+        .text_color(if danger { palette.danger } else { palette.fg })
+        .cursor_pointer()
+        .hover(move |s| {
+            if danger {
+                s.bg(palette.danger).text_color(rgb(0xffffff))
+            } else {
+                s.bg(palette.accent).text_color(rgb(0xffffff))
+            }
+        })
+        .on_click(on_click)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_w_0()
+                .child(Icon::new(icon).size(px(12.)))
+                .child(div().truncate().child(label)),
+        )
+        .when_some(shortcut, |el, sc| {
+            el.child(
+                div()
+                    .text_size(px(10.))
+                    .opacity(0.75)
+                    .flex_shrink_0()
+                    .child(sc),
+            )
+        })
 }

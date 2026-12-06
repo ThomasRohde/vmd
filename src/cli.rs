@@ -111,6 +111,7 @@ pub fn handle_cli_args(args: &[String]) -> CliOutcome {
             | "search"
             | "graph"
             | "backlinks"
+            | "rename"
             | "context"
             | "query"
             | "history"
@@ -313,6 +314,7 @@ fn run_subcommand(cmd: &str, args: &[String]) -> i32 {
         "search" => cmd_search(args),
         "graph" => cmd_graph(args),
         "backlinks" => cmd_backlinks(args),
+        "rename" => cmd_rename(args),
         "context" => cmd_context(args),
         "query" => cmd_query(args),
         "history" => cmd_history(args),
@@ -2789,6 +2791,59 @@ fn sanitize_explorer_path_arg(raw: &str) -> String {
     raw.trim_end_matches('"').to_string()
 }
 
+fn cmd_rename(args: &[String]) -> i32 {
+    let json = has_flag(args, "--json");
+    let update_links = !has_flag(args, "--no-update-links");
+    let root = flag_value(args, "--root").map(PathBuf::from);
+    let pos = positional_args(args, &["--root"]);
+    if pos.len() < 2 {
+        eprintln!(
+            "usage: vmd rename <old.md> <new.md> [--root <dir>] [--no-update-links] [--json]"
+        );
+        return 2;
+    }
+    let old_path = PathBuf::from(pos[0]);
+    let new_path = PathBuf::from(pos[1]);
+    match crate::vault_ops::rename_with_link_update(
+        root.as_deref(),
+        &old_path,
+        &new_path,
+        update_links,
+    ) {
+        Ok(report) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else if report.links_updated > 0 {
+                println!(
+                    "Renamed `{}` -> `{}` (updated {} link(s) across {} file(s)).",
+                    report.old_path.display(),
+                    report.new_path.display(),
+                    report.links_updated,
+                    report.updated_files.len()
+                );
+            } else {
+                println!(
+                    "Renamed `{}` -> `{}`.",
+                    report.old_path.display(),
+                    report.new_path.display()
+                );
+            }
+            0
+        }
+        Err(e) => {
+            if json {
+                println!("{}", serde_json::json!({ "error": e }));
+            } else {
+                eprintln!("error: {e}");
+            }
+            1
+        }
+    }
+}
+
 fn cmd_context_menu(args: &[String]) -> i32 {
     let json = has_flag(args, "--json");
     let explicit_exe = flag_value(args, "--exe").map(PathBuf::from);
@@ -3013,6 +3068,11 @@ fn print_help(json: bool) {
                     "name": "context-menu",
                     "usage": "vmd context-menu [status|install|uninstall] [--exe <path>] [--json]",
                     "description": "Register, inspect, or remove the Windows Explorer 'Open in VMD' context menu for folders and files"
+                },
+                {
+                    "name": "rename",
+                    "usage": "vmd rename <old.md> <new.md> [--root <dir>] [--no-update-links] [--json]",
+                    "description": "Rename or move a note and automatically rewrite vault-wide [[wikilinks]], ![[embeds]], and Markdown links"
                 }
             ]
         });
@@ -3060,6 +3120,8 @@ WORKSPACE & SURGICAL AST COMMANDS:
   graph [<dir>] [--mermaid] [--json]       Workspace Markdown & Obsidian link graph, broken links & Mermaid
   backlinks <file.md> [--root <dir>] [--json]
                                            Find incoming Obsidian [[wikilinks]], ![[embeds]] & Markdown links
+  rename <old.md> <new.md> [--root <dir>] [--no-update-links] [--json]
+                                           Rename/move a note and auto-rewrite vault-wide links
   inspect <file|-> [--json]                Frontmatter, token/word stats, headings, diagrams, math & tasks
   outline <file|-> [--max-depth N] [--json] Heading tree with slugs and line numbers
   section <file|-> <query> [--replace|--append|--prepend|--insert-after <txt|->|--delete] [--json]
