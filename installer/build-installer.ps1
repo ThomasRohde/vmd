@@ -24,10 +24,19 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
         }
+
+        Write-Host "Building Windows 11 Explorer shell extension DLL..." -ForegroundColor Cyan
+        cargo build --manifest-path "shell-ext\Cargo.toml" --release
+        if ($LASTEXITCODE -ne 0) {
+            throw "shell-ext cargo build failed with exit code $LASTEXITCODE"
+        }
     }
 
     if (-not (Test-Path "target\release\vmd.exe") -or -not (Test-Path "target\release\vmd-cli.exe")) {
         throw "Release binaries not found in target\release. Run 'cargo build --release --bins' first."
+    }
+    if (-not (Test-Path "shell-ext\target\release\vmd_explorer_command.dll")) {
+        throw "Shell extension DLL not found in shell-ext\target\release. Run 'cargo build --manifest-path shell-ext\Cargo.toml --release' first."
     }
 
     New-Item -ItemType Directory -Force -Path "dist" | Out-Null

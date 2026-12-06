@@ -81,6 +81,10 @@ Section "!VMD Application (required)" SecCore
     SetOutPath "$INSTDIR"
     File "..\target\release\${APP_EXE}"
     File "..\assets\vmd.ico"
+    File "..\assets\vmd_150.png"
+    File "..\assets\vmd_44.png"
+    File "..\shell-ext\target\release\vmd_explorer_command.dll"
+    File "AppxManifest.xml"
     File "..\README.md"
 
     ; Native console CLI launcher on PATH (synchronous stdout/stderr/exit codes for agents & terminals)
@@ -165,6 +169,9 @@ Section 'Add "Open in VMD" Explorer Context Menu' SecContextMenu
     WriteRegStr HKCU "Software\Classes\Drive\shell\OpenWithVMD" "Icon" "$INSTDIR\vmd.ico"
     WriteRegStr HKCU "Software\Classes\Drive\shell\OpenWithVMD\command" "" '"$INSTDIR\${APP_EXE}" "%V"'
 
+    ; Register Windows 11 modern context menu sparse AppX extension (best-effort; requires Developer Mode when unsigned)
+    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Get-AppxPackage -Name ThomasRohde.VMD.ShellExtension -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue; Add-AppxPackage -Register \"$INSTDIR\AppxManifest.xml\" -ExternalLocation \"$INSTDIR\" -ErrorAction Stop } catch { }"'
+
     System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
 
@@ -213,6 +220,10 @@ Section "Uninstall"
     ; Remove files
     Delete "$INSTDIR\${APP_EXE}"
     Delete "$INSTDIR\vmd.ico"
+    Delete "$INSTDIR\vmd_150.png"
+    Delete "$INSTDIR\vmd_44.png"
+    Delete "$INSTDIR\vmd_explorer_command.dll"
+    Delete "$INSTDIR\AppxManifest.xml"
     Delete "$INSTDIR\README.md"
     Delete "$INSTDIR\bin\${APP_EXE}"
     RMDir "$INSTDIR\bin"
@@ -233,6 +244,7 @@ Section "Uninstall"
     DeleteRegKey HKCU "Software\Classes\Directory\shell\OpenWithVMD"
     DeleteRegKey HKCU "Software\Classes\Directory\Background\shell\OpenWithVMD"
     DeleteRegKey HKCU "Software\Classes\Drive\shell\OpenWithVMD"
+    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-AppxPackage -Name ThomasRohde.VMD.ShellExtension -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue"'
 
     ; Remove ProgID, App Paths, Capabilities, Uninstall key
     DeleteRegKey HKCU "Software\Classes\${PROG_ID}"

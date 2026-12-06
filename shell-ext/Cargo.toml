@@ -1,0 +1,17 @@
+[package]
+name = "vmd-shell-ext"
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+description = "Zero-dependency Windows 11 IExplorerCommand COM shell extension for VMD (Open in VMD)"
+
+[lib]
+name = "vmd_explorer_command"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

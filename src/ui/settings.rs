@@ -339,7 +339,7 @@ const ALL_SETTINGS: &[SettingMeta] = &[
         common: true,
         prefix: "Windows Explorer",
         title: "Global \"Open in VMD\" Folder & File Context Menu",
-        description: "Adds \"Open in VMD\" to the Windows Explorer right-click menu for folders, folder backgrounds, drives, and files (per-user HKCU, zero UAC). On Windows 11, appears under \"Show more options\" or directly via Shift+Right-Click.",
+        description: "Adds \"Open in VMD\" to Windows Explorer right-click menus for folders, folder backgrounds, drives, and files — including the native Windows 11 modern context menu (per-user, zero UAC).",
     },
     SettingMeta {
         id: "explorer.markdownOnly",

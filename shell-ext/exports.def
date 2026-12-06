@@ -1,0 +1,4 @@
+LIBRARY vmd_explorer_command
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

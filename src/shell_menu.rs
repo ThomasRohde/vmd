@@ -14,11 +14,13 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 pub const CONTEXT_MENU_LABEL: &str = "Open in VMD";
+pub const WIN11_APPX_NAME: &str = "ThomasRohde.VMD.ShellExtension";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExplorerContextMenuStatus {
     pub supported: bool,
     pub registered: bool,
+    pub win11_modern_menu: bool,
     pub label: Option<String>,
     pub command: Option<String>,
     pub windows_11_note: &'static str,
@@ -52,7 +54,11 @@ mod win {
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
 
-    use super::{CONTEXT_MENU_LABEL, ExplorerContextMenuStatus, resolve_gui_exe_path};
+    use super::{
+        CONTEXT_MENU_LABEL, ExplorerContextMenuStatus, WIN11_APPX_NAME, resolve_gui_exe_path,
+    };
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     type Hkey = isize;
     const HKEY_CURRENT_USER: Hkey = 0x8000_0001u32 as Hkey;
@@ -239,16 +245,71 @@ mod win {
         }
     }
 
+    fn is_win11_appx_registered() -> bool {
+        use std::os::windows::process::CommandExt;
+        let script = format!(
+            "if (Get-AppxPackage -Name '{WIN11_APPX_NAME}' -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"
+        );
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn try_register_win11_appx(install_dir: &Path) -> bool {
+        use std::os::windows::process::CommandExt;
+        let manifest = install_dir.join("AppxManifest.xml");
+        let dll = install_dir.join("vmd_explorer_command.dll");
+        if !manifest.is_file() || !dll.is_file() {
+            return false;
+        }
+        let manifest_s = manifest.to_string_lossy().replace('\'', "''");
+        let dir_s = install_dir.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "Get-AppxPackage -Name '{WIN11_APPX_NAME}' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue; \
+             Add-AppxPackage -Register '{manifest_s}' -ExternalLocation '{dir_s}' -ErrorAction Stop"
+        );
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn try_unregister_win11_appx() {
+        use std::os::windows::process::CommandExt;
+        let script = format!(
+            "Get-AppxPackage -Name '{WIN11_APPX_NAME}' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue"
+        );
+        let _ = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+
+    pub fn is_registered_fast() -> bool {
+        read_reg_sz(FOLDER_KEY, None).is_some()
+            && read_reg_sz(&format!(r"{FOLDER_KEY}\command"), None).is_some()
+    }
+
     pub fn status() -> ExplorerContextMenuStatus {
         let label = read_reg_sz(FOLDER_KEY, None);
         let command = read_reg_sz(&format!(r"{FOLDER_KEY}\command"), None);
         let registered = label.is_some() && command.is_some();
+        let win11_modern_menu = is_win11_appx_registered();
+        let windows_11_note = if win11_modern_menu {
+            "Windows 11 modern context menu extension is registered (appears in Windows 11 right-click / App extensions & Customize menu, plus Shift+Right-Click)."
+        } else {
+            "Classic Explorer menu registered. On Windows 11, enable Developer Mode and run `vmd context-menu install` to also register the native Windows 11 modern menu."
+        };
         ExplorerContextMenuStatus {
             supported: true,
             registered,
+            win11_modern_menu,
             label,
             command,
-            windows_11_note: "On Windows 11, classic Explorer entries appear under \"Show more options\" or immediately via Shift+Right-Click.",
+            windows_11_note,
         }
     }
 
@@ -275,6 +336,10 @@ mod win {
         write_reg_sz(FILE_KEY, Some("Icon"), &icon)?;
         write_reg_sz(&format!(r"{FILE_KEY}\command"), None, &file_cmd)?;
 
+        if let Some(dir) = exe.parent() {
+            let _ = try_register_win11_appx(dir);
+        }
+
         notify_shell();
         Ok(exe)
     }
@@ -283,6 +348,7 @@ mod win {
         for key in [FOLDER_KEY, FOLDER_BG_KEY, DRIVE_KEY, FILE_KEY] {
             delete_reg_tree(key)?;
         }
+        try_unregister_win11_appx();
         notify_shell();
         Ok(())
     }
@@ -294,10 +360,15 @@ mod win {
 
     use super::ExplorerContextMenuStatus;
 
+    pub fn is_registered_fast() -> bool {
+        false
+    }
+
     pub fn status() -> ExplorerContextMenuStatus {
         ExplorerContextMenuStatus {
             supported: false,
             registered: false,
+            win11_modern_menu: false,
             label: None,
             command: None,
             windows_11_note: "Windows Explorer context menu integration is only available on Windows.",
@@ -318,7 +389,7 @@ pub fn explorer_context_menu_status() -> ExplorerContextMenuStatus {
 }
 
 pub fn is_explorer_context_menu_registered() -> bool {
-    win::status().registered
+    win::is_registered_fast()
 }
 
 pub fn register_explorer_context_menu(explicit_exe: Option<&Path>) -> Result<PathBuf, String> {

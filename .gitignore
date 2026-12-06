@@ -1,6 +1,8 @@
 /target
+/shell-ext/target
 /dist
 Cargo.lock
+shell-ext/Cargo.lock
 *.swp
 .DS_Store
 Thumbs.db
