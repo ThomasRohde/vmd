@@ -1784,6 +1784,10 @@ pub fn validate_document(
         }
     }
 
+    let norm_file_path = file_path.map(normalize_path);
+    let effective_file_path = norm_file_path.as_deref();
+    let okf_root = effective_file_path.and_then(crate::dialects::okf::find_okf_bundle_root);
+
     if check_links {
         let mut links = Vec::new();
         let mut _d = Vec::new();
@@ -1801,7 +1805,6 @@ pub fn validate_document(
             &mut _td,
             &mut _tt,
         );
-        let okf_root = file_path.and_then(crate::dialects::okf::find_okf_bundle_root);
         for link in links {
             let url = link.url.trim();
             if url.is_empty() {
@@ -1837,7 +1840,7 @@ pub fn validate_document(
             }
             if let Some(resolved) = crate::dialects::okf::resolve_markdown_link_path(
                 url,
-                file_path,
+                effective_file_path,
                 okf_root.as_deref(),
             ) {
                 let target_path = resolved.path;
@@ -1888,10 +1891,10 @@ pub fn validate_document(
     }
 
     // Auto-run OKF frontmatter checks when validating a document inside an OKF bundle
-    if let Some(bundle_root) = file_path.and_then(crate::dialects::okf::find_okf_bundle_root) {
+    if let Some(bundle_root) = okf_root {
         for okf_issue in crate::dialects::okf::validate_single_okf_document(
             file_label,
-            file_path,
+            effective_file_path,
             &bundle_root,
             &doc,
         ) {
@@ -3452,6 +3455,98 @@ mod tests {
         assert_eq!(
             sanitize_explorer_path_arg(r"C:\Users\thoma\Projects\vmd"),
             r"C:\Users\thoma\Projects\vmd"
+        );
+    }
+
+    #[test]
+    fn validates_individual_relative_okf_files_consistently_with_dir_and_graph() {
+        let dir = std::env::temp_dir().join(format!(
+            "vmd_okf_validate_rel_files_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("concepts")).unwrap();
+        std::fs::create_dir_all(dir.join("systems")).unwrap();
+
+        std::fs::write(
+            dir.join("index.md"),
+            "# Test OKF Bundle\n\n- [Denon](/systems/denon-desktop.md)\n- [Alpha](/concepts/alpha.md#summary)\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("log.md"), "# Log\n\n## 2026-12-06\n\nInit.\n").unwrap();
+        std::fs::write(
+            dir.join("concepts").join("alpha.md"),
+            "---\ntype: Principle\ntitle: Alpha\n---\n\n# Summary\n\nSee [Denon](/systems/denon-desktop.md).\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("systems").join("codex-desktop-local-tooling.md"),
+            "---\ntype: System\ntitle: Codex Desktop and Local Tooling\n---\n\n# Summary\n\nTooling.\n",
+        )
+        .unwrap();
+        let denon_src = "---\ntype: System\ntitle: DENON Desktop\n---\n\n# Summary\n\n- [Codex Desktop and Local Tooling](/systems/codex-desktop-local-tooling.md)\n- [Sibling relative](codex-desktop-local-tooling.md)\n- [Parent relative](../concepts/alpha.md#summary)\n";
+        std::fs::write(dir.join("systems").join("denon-desktop.md"), denon_src).unwrap();
+
+        // 1. Directory graph has zero broken edges
+        let graph = crate::workspace::build_markdown_graph(&dir);
+        assert_eq!(graph.broken_edges, 0);
+
+        // 2. Directory validation passes with zero errors
+        let dir_report = validate_path_report(&dir, false).unwrap();
+        assert_eq!(dir_report["errors"], 0);
+
+        // 3. Individual files passed as *relative* paths from the bundle root (like
+        // `vmd validate index.md systems/denon-desktop.md --json`) must resolve identically!
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        let backend = MermaidBackend;
+        let idx_src = std::fs::read_to_string("index.md").unwrap();
+        let (idx_issues, _) = validate_document(
+            "index.md",
+            Some(Path::new("index.md")),
+            &idx_src,
+            false,
+            true,
+            &backend,
+        );
+        let (denon_issues, _) = validate_document(
+            "systems/denon-desktop.md",
+            Some(Path::new("systems/denon-desktop.md")),
+            denon_src,
+            false,
+            true,
+            &backend,
+        );
+
+        // 4. Genuine broken root-relative and ordinary relative links must still fail
+        let broken_src = "---\ntype: System\ntitle: Broken\n---\n\n# Summary\n\n- [Missing root](/systems/does-not-exist.md)\n- [Missing rel](../concepts/nope.md)\n";
+        let (broken_issues, _) = validate_document(
+            "systems/denon-desktop.md",
+            Some(Path::new("systems/denon-desktop.md")),
+            broken_src,
+            false,
+            true,
+            &backend,
+        );
+
+        let _ = std::env::set_current_dir(&prev_cwd);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            idx_issues.iter().all(|i| i.severity != "error"),
+            "unexpected errors validating relative index.md: {idx_issues:?}"
+        );
+        assert!(
+            denon_issues.iter().all(|i| i.severity != "error"),
+            "unexpected errors validating relative systems/denon-desktop.md: {denon_issues:?}"
+        );
+        let broken_count = broken_issues
+            .iter()
+            .filter(|i| i.code == "broken-link")
+            .count();
+        assert_eq!(
+            broken_count, 2,
+            "expected both broken root-relative and ordinary relative links to be reported: {broken_issues:?}"
         );
     }
 }

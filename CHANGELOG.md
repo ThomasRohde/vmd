@@ -22,6 +22,14 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.0.2] - 2026-12-06
+
+### Fixed in 1.0.2
+
+- **OKF Root-Relative Link Validation for Individual Relative Files (`src/dialects/okf.rs`, `src/cli.rs`)**: Normalized relative file paths against the current working directory before walking ancestor directories in `find_okf_bundle_root`, `resolve_markdown_link_path`, and `validate_document`. Commands such as `vmd validate index.md systems/concept.md --json` now resolve bundle-root-relative links (`/systems/other.md`) identically to `vmd validate .` and `vmd graph .`, added `.git` repository root fallback for leading-`/` links outside OKF bundles, and added a regression test covering root-relative, nested relative, and intentionally broken links.
+
+---
+
 ## [1.0.1] - 2026-12-06
 
 ### Fixed in 1.0.1

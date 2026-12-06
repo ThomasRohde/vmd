@@ -756,6 +756,46 @@ pub fn lexical_normalize_path(path: &Path) -> PathBuf {
     out
 }
 
+/// Converts relative or unnormalized paths into a clean absolute path (using `canonicalize`
+/// when the path exists on disk, or joining onto `current_dir()` lexically otherwise).
+fn absolutize_path(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        return std::env::current_dir()
+            .map(|cwd| normalize_path(&cwd))
+            .unwrap_or_else(|_| PathBuf::from("."));
+    }
+    if path.exists() {
+        return normalize_path(path);
+    }
+    if path.is_absolute() {
+        lexical_normalize_path(path)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        lexical_normalize_path(&cwd.join(path))
+    } else {
+        lexical_normalize_path(path)
+    }
+}
+
+/// Walks upward from `start` to locate an enclosing Git repository root (`.git`),
+/// used as a fallback root for leading-`/` links outside OKF bundles.
+fn find_git_repo_root(start: &Path) -> Option<PathBuf> {
+    let abs = absolutize_path(start);
+    let mut current = if abs.is_dir() {
+        abs
+    } else {
+        abs.parent()?.to_path_buf()
+    };
+    for _ in 0..12 {
+        if current.join(".git").exists() {
+            return Some(normalize_path(&current));
+        }
+        if !current.pop() {
+            break;
+        }
+    }
+    None
+}
+
 /// Unified Markdown link resolver shared across click navigation, knowledge graph,
 /// backlinks, validation, and link-safe rename.
 ///
@@ -795,15 +835,24 @@ pub fn resolve_markdown_link_path(
     }
 
     let decoded = path_part.replace("%20", " ");
+    let abs_referrer = referring_file.map(absolutize_path);
+    let abs_workspace = workspace_or_bundle_root.map(absolutize_path);
 
     // Handle leading-`/` bundle/workspace-root-relative links BEFORE `Path::join` / `is_absolute`
     // because on Windows `base.join("/concepts/foo.md")` discards `base` and resolves to `C:\concepts\foo.md`!
     if is_root_relative_md_link(&decoded) {
         let stripped = decoded.trim_start_matches('/');
-        let effective_root = referring_file
+        let effective_root = abs_referrer
+            .as_deref()
             .and_then(find_okf_bundle_root)
-            .or_else(|| workspace_or_bundle_root.map(normalize_path))
-            .or_else(|| referring_file.and_then(Path::parent).map(normalize_path));
+            .or_else(|| abs_workspace.clone())
+            .or_else(|| abs_referrer.as_deref().and_then(find_git_repo_root))
+            .or_else(|| {
+                abs_referrer
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+            });
 
         if let Some(root) = effective_root {
             let candidate = lexical_normalize_path(&root.join(stripped));
@@ -827,10 +876,11 @@ pub fn resolve_markdown_link_path(
     }
 
     // Standard relative path against referring file's parent directory (fallback: workspace root)
-    let base_dir = referring_file
+    let base_dir = abs_referrer
+        .as_deref()
         .and_then(Path::parent)
         .map(Path::to_path_buf)
-        .or_else(|| workspace_or_bundle_root.map(Path::to_path_buf));
+        .or_else(|| abs_workspace.clone());
 
     let candidate = if let Some(base) = base_dir {
         lexical_normalize_path(&base.join(&decoded))
@@ -842,9 +892,10 @@ pub fn resolve_markdown_link_path(
     // (e.g. `systems/denon-desktop` or `systems/denon-desktop.md` written without leading `/`).
     let mut resolved = maybe_append_md_extension(candidate);
     if !resolved.exists()
-        && let Some(root) = referring_file
+        && let Some(root) = abs_referrer
+            .as_deref()
             .and_then(find_okf_bundle_root)
-            .or_else(|| workspace_or_bundle_root.map(Path::to_path_buf))
+            .or(abs_workspace)
     {
         let root_cand = maybe_append_md_extension(lexical_normalize_path(&root.join(&decoded)));
         if root_cand.exists() {
@@ -960,11 +1011,16 @@ fn file_has_okf_type_frontmatter(path: &Path) -> bool {
 }
 
 /// Walks upward from a file or directory to locate the enclosing OKF bundle root.
+///
+/// Normalizes relative inputs (such as `index.md` or `systems/denon-desktop.md`) against
+/// the current working directory first so parent traversal never terminates early on an
+/// empty `Path::new("")`.
 pub fn find_okf_bundle_root(start: &Path) -> Option<PathBuf> {
-    let mut current = if start.is_dir() {
-        start.to_path_buf()
+    let abs = absolutize_path(start);
+    let mut current = if abs.is_dir() {
+        abs
     } else {
-        start.parent()?.to_path_buf()
+        abs.parent()?.to_path_buf()
     };
 
     for _ in 0..8 {
