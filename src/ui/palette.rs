@@ -15,6 +15,7 @@ use crate::workspace::{byte_offset_to_line, relative_display};
 pub enum PaletteMode {
     QuickOpen,
     Commands,
+    Templates,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +47,11 @@ pub enum PaletteActionKind {
     NavForward,
     ToggleBookmark,
     PasteClipboardImage,
+    OpenDailyNote,
+    OpenTemplatePicker,
+    InsertTemplateFile(PathBuf),
+    CreateStarterTemplate,
+    AddFrontmatterProperty,
     OpenShowcase,
     CheckForUpdates,
     OpenReleaseNotes,
@@ -70,6 +76,9 @@ pub fn build_palette_items(app: &VmdApp, cx: &App) -> Vec<PaletteItem> {
     let trimmed = raw_query.trim();
 
     let base_mode = app.palette_mode.unwrap_or(PaletteMode::QuickOpen);
+    if base_mode == PaletteMode::Templates {
+        return build_template_items(app, trimmed);
+    }
     if let Some(heading_q) = trimmed.strip_prefix('@') {
         return build_heading_items(app, heading_q.trim());
     }
@@ -79,6 +88,46 @@ pub fn build_palette_items(app: &VmdApp, cx: &App) -> Vec<PaletteItem> {
     }
 
     build_file_items(app, trimmed)
+}
+
+fn build_template_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
+    let Some(root) = app.default_vault_dir() else {
+        return Vec::new();
+    };
+    let templates = crate::vault_ops::list_vault_templates(&root, &app.settings.templates_folder);
+    let mut items: Vec<PaletteItem> = Vec::new();
+    for path in templates {
+        let name = path
+            .file_stem()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        if fuzzy_matches(&name, query).is_none() {
+            continue;
+        }
+        items.push(PaletteItem {
+            icon: IconName::FileText,
+            title: name,
+            detail: Some(format!(
+                "Insert from {}/ (expands {{{{date}}}}, {{{{time}}}}, {{{{title}}}}, {{{{weekday}}}})",
+                app.settings.templates_folder
+            )),
+            shortcut: None,
+            action: PaletteActionKind::InsertTemplateFile(path),
+        });
+    }
+    if items.is_empty() {
+        items.push(PaletteItem {
+            icon: IconName::Plus,
+            title: format!(
+                "Create starter {}/Daily.md template",
+                app.settings.templates_folder
+            ),
+            detail: Some("Creates a Daily Note template with {{date}} and {{weekday}} variables".to_string()),
+            shortcut: None,
+            action: PaletteActionKind::CreateStarterTemplate,
+        });
+    }
+    items
 }
 
 fn fuzzy_matches(haystack: &str, query: &str) -> Option<i32> {
@@ -422,6 +471,33 @@ fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
             detail: Some("Save clipboard screenshot to assets/ and insert Markdown image link".to_string()),
             shortcut: Some("Ctrl+Shift+V"),
             action: PaletteActionKind::PasteClipboardImage,
+        },
+        PaletteItem {
+            icon: IconName::BookOpen,
+            title: "Daily Notes: Open Today's Daily Note".to_string(),
+            detail: Some(format!(
+                "Open or create {}/YYYY-MM-DD.md (uses {}/Daily.md if present)",
+                app.settings.daily_notes_folder, app.settings.templates_folder
+            )),
+            shortcut: Some("Ctrl+Shift+D"),
+            action: PaletteActionKind::OpenDailyNote,
+        },
+        PaletteItem {
+            icon: IconName::FileText,
+            title: "Templates: Insert Template…".to_string(),
+            detail: Some(format!(
+                "Insert a Markdown template from {}/ with {{{{date}}}}/{{{{title}}}} expansion",
+                app.settings.templates_folder
+            )),
+            shortcut: Some("Ctrl+Shift+I"),
+            action: PaletteActionKind::OpenTemplatePicker,
+        },
+        PaletteItem {
+            icon: IconName::Plus,
+            title: "Properties: Add YAML Frontmatter Property…".to_string(),
+            detail: Some("Insert or update a key: value property at the top of the active note".to_string()),
+            shortcut: None,
+            action: PaletteActionKind::AddFrontmatterProperty,
         },
         PaletteItem {
             icon: IconName::Close,

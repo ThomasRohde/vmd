@@ -18,7 +18,8 @@ use crate::diagrams::{
     DiagramCache, DiagramCacheKey, render_diagram_blocking, render_diagram_svg_blocking,
 };
 use crate::dialects::obsidian::{
-    BacklinkEntry, VaultIndex, VaultTagRow, collect_backlinks, collect_vault_tags,
+    BacklinkEntry, UnlinkedMention, VaultIndex, VaultTagRow, collect_backlinks,
+    collect_unlinked_mentions, collect_vault_tags,
 };
 use crate::editor_tools::{
     CompletionSnapshot, VmdCompletionProvider, format_link_selection, format_pasted_image_markdown,
@@ -83,6 +84,8 @@ actions!(
         FormatCodeAction,
         ToggleTaskLineAction,
         PasteImageAction,
+        OpenDailyNoteAction,
+        InsertTemplateAction,
         ToggleThemeAction,
         OpenSettingsAction,
         OpenCommandPalette,
@@ -241,13 +244,19 @@ pub struct VmdApp {
     explorer_prompt_sub: Option<Subscription>,
     pub explorer_context_menu: Option<ExplorerContextMenuState>,
 
-    // Obsidian Vault Index, Backlinks, Hierarchical Tags & Unresolved Wikilink Confirmation
+    // Obsidian Vault Index, Backlinks, Unlinked Mentions, Hierarchical Tags & Note Creation
     pub vault_index: Option<VaultIndex>,
     pub active_backlinks: Vec<BacklinkEntry>,
+    pub active_unlinked_mentions: Vec<UnlinkedMention>,
     pub vault_tags: Vec<VaultTagRow>,
     pub expanded_tags: HashSet<String>,
     pub completion_snapshot: Arc<RwLock<CompletionSnapshot>>,
     pub pending_create_note: Option<(String, PathBuf)>,
+
+    // Interactive YAML Properties Composer
+    pub frontmatter_add_open: bool,
+    pub frontmatter_add_input: Option<Entity<InputState>>,
+    frontmatter_add_sub: Option<Subscription>,
 
     // VS Code-style Auto-Updater State
     pub update_state: UpdateState,
@@ -363,10 +372,14 @@ impl VmdApp {
             explorer_context_menu: None,
             vault_index: None,
             active_backlinks: Vec::new(),
+            active_unlinked_mentions: Vec::new(),
             vault_tags: Vec::new(),
             expanded_tags: HashSet::new(),
             completion_snapshot: Arc::new(RwLock::new(CompletionSnapshot::default())),
             pending_create_note: None,
+            frontmatter_add_open: false,
+            frontmatter_add_input: None,
+            frontmatter_add_sub: None,
             update_state: UpdateState::Idle,
             _update_scheduler_task: None,
             explorer_context_menu_enabled: false,
@@ -2546,15 +2559,19 @@ impl VmdApp {
 
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let (vault_index, backlinks, tags) = bg
+            let (vault_index, backlinks, unlinked, tags) = bg
                 .spawn(async move {
                     let index = VaultIndex::build(&root);
                     let links = active_path
                         .as_deref()
                         .map(|target| collect_backlinks(&root, target))
                         .unwrap_or_default();
+                    let mentions = active_path
+                        .as_deref()
+                        .map(|target| collect_unlinked_mentions(&root, target))
+                        .unwrap_or_default();
                     let tags = collect_vault_tags(&root);
-                    (index, links, tags)
+                    (index, links, mentions, tags)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -2564,11 +2581,229 @@ impl VmdApp {
                 }
                 this.vault_index = Some(vault_index);
                 this.active_backlinks = backlinks;
+                this.active_unlinked_mentions = unlinked;
                 this.vault_tags = tags;
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    // ========================================================================
+    // Daily Notes, Templates, Unlinked Mentions & YAML Properties (Milestone 4)
+    // ========================================================================
+
+    pub fn open_daily_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.default_vault_dir() else {
+            self.set_status("Open a workspace folder first to use Daily Notes", cx);
+            return;
+        };
+        match crate::vault_ops::open_or_create_daily_note(
+            &root,
+            &self.settings.daily_notes_folder,
+            &self.settings.templates_folder,
+        ) {
+            Ok((path, created)) => {
+                self.explorer.refresh();
+                self.explorer.reveal_path(&path);
+                self.open_file_path(path.clone(), window, cx);
+                if created {
+                    self.set_view_mode(ViewMode::Split, window, cx);
+                }
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.set_status(
+                    if created {
+                        format!("Created Daily Note {name}")
+                    } else {
+                        format!("Opened Daily Note {name}")
+                    },
+                    cx,
+                );
+            }
+            Err(err) => self.set_status(err, cx),
+        }
+    }
+
+    pub fn insert_template_from_file(
+        &mut self,
+        template_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(raw) = std::fs::read_to_string(&template_path) else {
+            self.set_status(format!("Failed to read template {}", template_path.display()), cx);
+            return;
+        };
+        let title = self
+            .active_tab()
+            .map(|t| t.title.trim_end_matches(".md").to_string())
+            .unwrap_or_else(|| "Untitled".to_string());
+        let dt = crate::vault_ops::current_local_datetime();
+        let expanded = crate::vault_ops::expand_template_vars(&raw, &title, &dt);
+
+        if self.active_tab().is_none() {
+            self.new_untitled_tab(window, cx);
+        }
+        if let Some(tab) = self.active_tab()
+            && matches!(tab.mode, ViewMode::View)
+        {
+            self.set_view_mode(ViewMode::Split, window, cx);
+        }
+        if let Some(editor) = self.active_tab().and_then(|t| t.editor.clone()) {
+            editor.update(cx, |state, cx| {
+                state.replace(expanded, window, cx);
+            });
+            let tpl_name = template_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            self.set_status(format!("Inserted template `{tpl_name}`"), cx);
+        }
+    }
+
+    pub fn create_and_open_starter_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.default_vault_dir() else {
+            self.set_status("Open a workspace folder first", cx);
+            return;
+        };
+        match crate::vault_ops::create_starter_template(&root, &self.settings.templates_folder) {
+            Ok(path) => {
+                self.explorer.refresh();
+                self.open_file_path(path, window, cx);
+                self.set_view_mode(ViewMode::Split, window, cx);
+                self.set_status("Created starter Daily.md template", cx);
+            }
+            Err(err) => self.set_status(err, cx),
+        }
+    }
+
+    pub fn convert_unlinked_mention(
+        &mut self,
+        mention: UnlinkedMention,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source_path = PathBuf::from(&mention.source_file);
+        match crate::dialects::obsidian::link_unlinked_mention(&mention) {
+            Ok(link_str) => {
+                // Reload the modified source note if it is currently open in a clean tab.
+                for tab in &mut self.tabs {
+                    if !tab.is_dirty()
+                        && tab
+                            .path
+                            .as_deref()
+                            .is_some_and(|p| paths_equal(p, &source_path))
+                        && let Ok(fresh) = std::fs::read_to_string(&source_path)
+                    {
+                        let stamp = DiskStamp::for_path(&source_path);
+                        tab.apply_external_disk_content(fresh, stamp);
+                        tab.sync_editor_value(window, cx);
+                    }
+                }
+                self.refresh_vault_and_backlinks(cx);
+                self.set_status(
+                    format!("Linked mention in {} -> {link_str}", mention.source_rel),
+                    cx,
+                );
+            }
+            Err(err) => self.set_status(err, cx),
+        }
+    }
+
+    pub fn start_add_frontmatter_property(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab().is_none() {
+            return;
+        }
+        if let Some(tab) = self.active_tab_mut() {
+            tab.frontmatter_expanded = true;
+        }
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("key = value (e.g. tags = [rust, notes] or status = draft)")
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_frontmatter_property(window, cx);
+            }
+        });
+        input.update(cx, |st, cx| st.focus(window, cx));
+        self.frontmatter_add_open = true;
+        self.frontmatter_add_input = Some(input);
+        self.frontmatter_add_sub = Some(sub);
+        cx.notify();
+    }
+
+    pub fn cancel_frontmatter_property(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.frontmatter_add_open = false;
+        self.frontmatter_add_input = None;
+        self.frontmatter_add_sub = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn submit_frontmatter_property(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .frontmatter_add_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        self.frontmatter_add_open = false;
+        self.frontmatter_add_input = None;
+        self.frontmatter_add_sub = None;
+        window.focus(&self.focus_handle, cx);
+
+        if raw.is_empty() {
+            cx.notify();
+            return;
+        }
+        let parsed = raw
+            .split_once('=')
+            .or_else(|| raw.split_once(':'))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()));
+        let Some((key, val)) = parsed.filter(|(k, _)| !k.is_empty()) else {
+            self.set_status("Use format `key = value` or `key: value`", cx);
+            return;
+        };
+
+        let Some(tab_idx) = self.active_tab_index else {
+            return;
+        };
+        let content = self.tabs[tab_idx].content.clone();
+        let (updated, _) =
+            crate::workspace::mutate_frontmatter(&content, &[(key.clone(), val)], &[]);
+        let opts = self.settings.dialect_options();
+        self.tabs[tab_idx].update_content_and_reparse_with_options(updated, opts);
+        self.tabs[tab_idx].sync_editor_value(window, cx);
+        if self.auto_save && self.tabs[tab_idx].path.is_some() {
+            self.schedule_autosave(cx);
+        }
+        self.refresh_vault_and_backlinks(cx);
+        self.set_status(format!("Updated property `{key}`"), cx);
+    }
+
+    pub fn delete_frontmatter_property(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.active_tab_index else {
+            return;
+        };
+        let content = self.tabs[tab_idx].content.clone();
+        let (updated, _) =
+            crate::workspace::mutate_frontmatter(&content, &[], &[key.to_string()]);
+        let opts = self.settings.dialect_options();
+        self.tabs[tab_idx].update_content_and_reparse_with_options(updated, opts);
+        self.tabs[tab_idx].sync_editor_value(window, cx);
+        if self.auto_save && self.tabs[tab_idx].path.is_some() {
+            self.schedule_autosave(cx);
+        }
+        self.refresh_vault_and_backlinks(cx);
+        self.set_status(format!("Removed property `{key}`"), cx);
     }
 
     // ========================================================================
@@ -2830,6 +3065,9 @@ impl VmdApp {
             PaletteMode::QuickOpen => {
                 "Search Markdown files by name (type @ for headings, > for commands)…"
             }
+            PaletteMode::Templates => {
+                "Select a Markdown template to insert ({{date}}, {{time}}, {{title}}, {{weekday}})…"
+            }
         };
 
         let init_val = initial_prefix.to_string();
@@ -2942,6 +3180,19 @@ impl VmdApp {
                 if !self.try_paste_clipboard_image(window, cx) {
                     self.set_status("No image found on clipboard", cx);
                 }
+            }
+            PaletteActionKind::OpenDailyNote => self.open_daily_note(window, cx),
+            PaletteActionKind::OpenTemplatePicker => {
+                self.open_palette(PaletteMode::Templates, "", window, cx);
+            }
+            PaletteActionKind::InsertTemplateFile(path) => {
+                self.insert_template_from_file(path, window, cx);
+            }
+            PaletteActionKind::CreateStarterTemplate => {
+                self.create_and_open_starter_template(window, cx);
+            }
+            PaletteActionKind::AddFrontmatterProperty => {
+                self.start_add_frontmatter_property(window, cx);
             }
             PaletteActionKind::OpenShowcase => self.open_builtin_showcase(window, cx),
             PaletteActionKind::CheckForUpdates => self.handle_update_action(window, cx),
@@ -3956,6 +4207,24 @@ impl VmdApp {
         }
     }
 
+    fn on_open_daily_note(
+        &mut self,
+        _: &OpenDailyNoteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_daily_note(window, cx);
+    }
+
+    fn on_insert_template(
+        &mut self,
+        _: &InsertTemplateAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_palette(PaletteMode::Templates, "", window, cx);
+    }
+
     fn on_toggle_theme(
         &mut self,
         _: &ToggleThemeAction,
@@ -4117,6 +4386,10 @@ impl VmdApp {
         }
         if self.explorer_prompt.is_some() {
             self.cancel_explorer_prompt(window, cx);
+            return;
+        }
+        if self.frontmatter_add_open {
+            self.cancel_frontmatter_property(window, cx);
             return;
         }
         if self.lightbox.is_some() {
@@ -4649,6 +4922,8 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_format_code))
             .on_action(cx.listener(Self::on_toggle_task_line))
             .on_action(cx.listener(Self::on_paste_image))
+            .on_action(cx.listener(Self::on_open_daily_note))
+            .on_action(cx.listener(Self::on_insert_template))
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_command_palette))
@@ -4747,6 +5022,10 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-x", ToggleTaskLineAction, Some("VmdEditor")),
         KeyBinding::new("ctrl-shift-v", PasteImageAction, None),
         KeyBinding::new("cmd-shift-v", PasteImageAction, None),
+        KeyBinding::new("ctrl-shift-d", OpenDailyNoteAction, None),
+        KeyBinding::new("cmd-shift-d", OpenDailyNoteAction, None),
+        KeyBinding::new("ctrl-shift-i", InsertTemplateAction, None),
+        KeyBinding::new("cmd-shift-i", InsertTemplateAction, None),
         KeyBinding::new("ctrl-shift-t", ToggleThemeAction, None),
         KeyBinding::new("ctrl-,", OpenSettingsAction, None),
         KeyBinding::new("cmd-,", OpenSettingsAction, None),

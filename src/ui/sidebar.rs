@@ -1368,6 +1368,8 @@ fn render_outline_body(
         .unwrap_or_default();
     let backlinks = app.active_backlinks.clone();
     let backlinks_count = backlinks.len();
+    let unlinked = app.active_unlinked_mentions.clone();
+    let unlinked_count = unlinked.len();
     let vault_tags = app.vault_tags.clone();
     let vault_tags_count = vault_tags.len();
     let expanded_tags = app.expanded_tags.clone();
@@ -1549,6 +1551,114 @@ fn render_outline_body(
                                     .text_color(palette.fg_muted)
                                     .truncate()
                                     .child(entry.snippet),
+                            )
+                        })
+                })),
+        )
+        // Unlinked Mentions section with 1-click Link conversion
+        .child(
+            div()
+                .w_full()
+                .mt(px(8.))
+                .pt(px(8.))
+                .border_t_1()
+                .border_color(palette.border_subtle)
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .px(px(12.))
+                        .pb(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette.fg_muted)
+                        .child(format!("UNLINKED MENTIONS ({unlinked_count})")),
+                )
+                .when(unlinked.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .px(px(14.))
+                            .py(px(4.))
+                            .text_xs()
+                            .text_color(palette.fg_muted)
+                            .child("No unlinked mentions in vault."),
+                    )
+                })
+                .children(unlinked.into_iter().enumerate().map(|(ui, mention)| {
+                    let open_path = PathBuf::from(&mention.source_file);
+                    let line = mention.line;
+                    let mention_for_link = mention.clone();
+
+                    div()
+                        .id(("unlinked-row", ui))
+                        .mx(px(8.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .bg(palette.code_bg)
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(palette.accent))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_file_path(open_path.clone(), window, cx);
+                            this.scroll_to_source_line(line, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.fg_heading)
+                                        .truncate()
+                                        .child(format!("{} :L{}", mention.source_rel, line)),
+                                )
+                                .child(
+                                    div()
+                                        .id(("unlinked-convert", ui))
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .bg(palette.accent_soft)
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.accent)
+                                        .cursor_pointer()
+                                        .tooltip(tip(format!(
+                                            "Convert \"{}\" to [[{}]]",
+                                            mention.matched_text, mention.target_stem
+                                        )))
+                                        .hover(|s| s.bg(palette.accent).text_color(rgb(0xffffff)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.convert_unlinked_mention(
+                                                mention_for_link.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Link"),
+                                ),
+                        )
+                        .when(!mention.snippet.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(palette.fg_muted)
+                                    .truncate()
+                                    .child(mention.snippet),
                             )
                         })
                 })),

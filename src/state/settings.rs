@@ -119,6 +119,8 @@ pub struct VmdSettings {
     pub dialect_obsidian_wikilinks: bool,
     pub dialect_obsidian_callouts: bool,
     pub dialect_external_plugins: bool,
+    pub daily_notes_folder: String,
+    pub templates_folder: String,
 
     // Window & System
     pub esc_minimizes_to_tray: bool,
@@ -165,6 +167,8 @@ impl Default for VmdSettings {
             dialect_obsidian_wikilinks: true,
             dialect_obsidian_callouts: true,
             dialect_external_plugins: false,
+            daily_notes_folder: "Daily".to_string(),
+            templates_folder: "Templates".to_string(),
 
             esc_minimizes_to_tray: true,
             explorer_markdown_only: true,

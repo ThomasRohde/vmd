@@ -63,9 +63,16 @@ pub fn render_markdown_viewer(
 
     let mut content_children: Vec<AnyElement> = Vec::with_capacity(tab.parsed.blocks.len() + 2);
 
-    if let Some(fm) = &tab.parsed.frontmatter {
+    if tab.parsed.frontmatter.is_some() || app.frontmatter_add_open {
         content_children.push(
-            render_frontmatter(fm, tab.frontmatter_expanded, palette, cx).into_any_element(),
+            render_frontmatter(
+                app,
+                tab.parsed.frontmatter.as_ref(),
+                tab.frontmatter_expanded,
+                palette,
+                cx,
+            )
+            .into_any_element(),
         );
     }
 
@@ -706,11 +713,16 @@ fn render_review_composer(
 }
 
 fn render_frontmatter(
-    fm: &Frontmatter,
+    app: &VmdApp,
+    fm: Option<&Frontmatter>,
     expanded: bool,
     palette: &VmdPalette,
     cx: &mut Context<VmdApp>,
 ) -> impl IntoElement {
+    let entries: Vec<(String, String)> = fm.map(|f| f.entries.clone()).unwrap_or_default();
+    let count = entries.len();
+    let show_body = expanded || app.frontmatter_add_open;
+
     div()
         .w_full()
         .rounded(px(6.))
@@ -749,46 +761,146 @@ fn render_frontmatter(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.fg_muted)
                         .child(
-                            Icon::new(if expanded {
+                            Icon::new(if show_body {
                                 IconName::ChevronDown
                             } else {
                                 IconName::ChevronRight
                             })
                             .size(px(13.)),
                         )
-                        .child("Frontmatter"),
+                        .child("Properties"),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(palette.fg_muted)
-                        .child(format!("{} properties", fm.entries.len())),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.fg_muted)
+                                .child(format!("{count} properties")),
+                        )
+                        .child(
+                            div()
+                                .id("frontmatter-add-btn")
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .text_size(px(11.))
+                                .text_color(palette.accent)
+                                .cursor_pointer()
+                                .tooltip(tip("Add or update a YAML frontmatter property"))
+                                .hover(|s| s.bg(palette.hover_bg))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.start_add_frontmatter_property(window, cx);
+                                }))
+                                .child("+ Property"),
+                        ),
                 ),
         )
-        .when(expanded, |el| {
+        .when(show_body, |el| {
             el.child(
                 div()
                     .px(px(12.))
                     .py(px(8.))
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
-                    .children(fm.entries.iter().map(|(k, v)| {
+                    .gap(px(5.))
+                    .children(entries.into_iter().enumerate().map(|(pi, (k, v))| {
+                        let key_for_rm = k.clone();
                         div()
                             .flex()
-                            .items_baseline()
+                            .items_center()
+                            .justify_between()
                             .gap(px(10.))
                             .text_xs()
                             .child(
                                 div()
-                                    .w(px(120.))
-                                    .flex_shrink_0()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.fg_muted)
-                                    .child(k.clone()),
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(10.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .w(px(120.))
+                                            .flex_shrink_0()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.fg_muted)
+                                            .truncate()
+                                            .child(k),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_color(palette.fg)
+                                            .child(v),
+                                    ),
                             )
-                            .child(div().flex_1().text_color(palette.fg).child(v.clone()))
-                    })),
+                            .child(
+                                div()
+                                    .id(("fm-del-prop", pi))
+                                    .p(px(2.))
+                                    .rounded(px(3.))
+                                    .text_color(palette.fg_muted)
+                                    .cursor_pointer()
+                                    .tooltip(tip("Remove property"))
+                                    .hover(|s| s.bg(palette.hover_bg).text_color(palette.danger))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.delete_frontmatter_property(&key_for_rm, window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).size(px(10.))),
+                            )
+                    }))
+                    .when(app.frontmatter_add_open, |el| {
+                        el.child(
+                            div()
+                                .mt(px(4.))
+                                .pt(px(6.))
+                                .border_t_1()
+                                .border_color(palette.border_subtle)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .when_some(app.frontmatter_add_input.as_ref(), |el, inp| {
+                                    el.child(div().flex_1().child(Input::new(inp)))
+                                })
+                                .child(
+                                    div()
+                                        .id("fm-add-save")
+                                        .px(px(8.))
+                                        .py(px(4.))
+                                        .rounded(px(4.))
+                                        .bg(palette.accent)
+                                        .text_color(rgb(0xffffff))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_frontmatter_property(window, cx);
+                                        }))
+                                        .child("Set"),
+                                )
+                                .child(
+                                    div()
+                                        .id("fm-add-cancel")
+                                        .px(px(6.))
+                                        .py(px(4.))
+                                        .rounded(px(4.))
+                                        .text_xs()
+                                        .text_color(palette.fg_muted)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.cancel_frontmatter_property(window, cx);
+                                        }))
+                                        .child("Cancel"),
+                                ),
+                        )
+                    }),
             )
         })
 }

@@ -667,6 +667,236 @@ fn compute_relative_path(from_dir: &Path, to_file: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
+// ============================================================================
+// Daily Notes & Templates (Milestone 4)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalDateTime {
+    pub year: u16,
+    pub month: u16,
+    pub day: u16,
+    pub hour: u16,
+    pub minute: u16,
+    pub weekday: &'static str,
+}
+
+impl LocalDateTime {
+    pub fn iso_date(&self) -> String {
+        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+
+    pub fn hh_mm(&self) -> String {
+        format!("{:02}:{:02}", self.hour, self.minute)
+    }
+}
+
+pub fn current_local_datetime() -> LocalDateTime {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTimeWin {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+        }
+        let mut st = SystemTimeWin {
+            year: 2026,
+            month: 1,
+            day_of_week: 0,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        unsafe { GetLocalTime(&mut st) };
+        let weekday = match st.day_of_week {
+            0 => "Sunday",
+            1 => "Monday",
+            2 => "Tuesday",
+            3 => "Wednesday",
+            4 => "Thursday",
+            5 => "Friday",
+            6 => "Saturday",
+            _ => "Day",
+        };
+        LocalDateTime {
+            year: st.year,
+            month: st.month,
+            day: st.day,
+            hour: st.hour,
+            minute: st.minute,
+            weekday,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let days = (secs / 86_400) as i64;
+        let rem = secs % 86_400;
+        let hour = (rem / 3600) as u16;
+        let minute = ((rem % 3600) / 60) as u16;
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = (doy - (153 * mp + 2) / 5 + 1) as u16;
+        let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u16;
+        let year = (y + if month <= 2 { 1 } else { 0 }) as u16;
+        let weekday = match (days + 4).rem_euclid(7) {
+            0 => "Sunday",
+            1 => "Monday",
+            2 => "Tuesday",
+            3 => "Wednesday",
+            4 => "Thursday",
+            5 => "Friday",
+            _ => "Saturday",
+        };
+        LocalDateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            weekday,
+        }
+    }
+}
+
+/// Expands `{{date}}`, `{{time}}`, `{{datetime}}`, `{{title}}`, and `{{weekday}}` variables.
+pub fn expand_template_vars(template: &str, title: &str, dt: &LocalDateTime) -> String {
+    let date = dt.iso_date();
+    let time = dt.hh_mm();
+    let datetime = format!("{date} {time}");
+    template
+        .replace("{{date}}", &date)
+        .replace("{{time}}", &time)
+        .replace("{{datetime}}", &datetime)
+        .replace("{{title}}", title)
+        .replace("{{weekday}}", dt.weekday)
+}
+
+/// Opens today's Daily Note `<vault>/<daily_folder>/YYYY-MM-DD.md`, creating it from
+/// `<vault>/<templates_folder>/Daily.md` (or a clean default starter) if it does not exist yet.
+/// Returns `(path, created_new)`.
+pub fn open_or_create_daily_note(
+    vault_root: &Path,
+    daily_folder: &str,
+    templates_folder: &str,
+) -> Result<(PathBuf, bool), String> {
+    let dt = current_local_datetime();
+    let date_str = dt.iso_date();
+    let folder_trimmed = daily_folder.trim().trim_matches(|c| c == '/' || c == '\\');
+    let dir = if folder_trimmed.is_empty() {
+        vault_root.to_path_buf()
+    } else {
+        vault_root.join(folder_trimmed)
+    };
+    let target = dir.join(format!("{date_str}.md"));
+    if target.is_file() {
+        return Ok((normalize_path(&target), false));
+    }
+
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create daily notes folder: {e}"))?;
+
+    let tpl_content = find_daily_template(vault_root, templates_folder)
+        .and_then(|p| std::fs::read_to_string(p).ok());
+
+    let content = match tpl_content {
+        Some(raw) => expand_template_vars(&raw, &date_str, &dt),
+        None => format!(
+            "---\ndate: {date_str}\ntags: [daily]\n---\n\n# {date_str} ({})\n\n## Today\n\n- [ ] \n\n## Notes\n\n",
+            dt.weekday
+        ),
+    };
+
+    std::fs::write(&target, content)
+        .map_err(|e| format!("Failed to create daily note: {e}"))?;
+    Ok((normalize_path(&target), true))
+}
+
+fn find_daily_template(vault_root: &Path, templates_folder: &str) -> Option<PathBuf> {
+    let tpl_dir = resolve_templates_dir(vault_root, templates_folder);
+    for candidate in ["Daily.md", "daily.md", "Daily Note.md"] {
+        let p = tpl_dir.join(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn resolve_templates_dir(vault_root: &Path, templates_folder: &str) -> PathBuf {
+    let trimmed = templates_folder
+        .trim()
+        .trim_matches(|c| c == '/' || c == '\\');
+    if trimmed.is_empty() {
+        vault_root.join("Templates")
+    } else {
+        vault_root.join(trimmed)
+    }
+}
+
+/// Lists all Markdown templates in `<vault>/<templates_folder>/`.
+pub fn list_vault_templates(vault_root: &Path, templates_folder: &str) -> Vec<PathBuf> {
+    let dir = resolve_templates_dir(vault_root, templates_folder);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_markdown_path(p))
+        .map(|p| normalize_path(&p))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Creates a starter `Daily.md` template inside `<vault>/<templates_folder>/`.
+pub fn create_starter_template(
+    vault_root: &Path,
+    templates_folder: &str,
+) -> Result<PathBuf, String> {
+    let dir = resolve_templates_dir(vault_root, templates_folder);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create templates folder: {e}"))?;
+    let path = dir.join("Daily.md");
+    if !path.exists() {
+        let starter = concat!(
+            "---\n",
+            "date: {{date}}\n",
+            "tags: [daily]\n",
+            "---\n\n",
+            "# {{date}} ({{weekday}})\n\n",
+            "## Focus\n\n",
+            "- [ ] \n\n",
+            "## Notes\n\n",
+        );
+        std::fs::write(&path, starter)
+            .map_err(|e| format!("Failed to write starter template: {e}"))?;
+    }
+    Ok(normalize_path(&path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -755,5 +985,43 @@ mod tests {
         assert!(validate_relative_name("../escape.md").is_err());
         assert!(validate_relative_name("bad:name.md").is_err());
         assert!(validate_relative_name("sub/good-note").is_ok());
+    }
+
+    #[test]
+    fn expands_template_variables_and_creates_daily_note() {
+        let dt = LocalDateTime {
+            year: 2026,
+            month: 12,
+            day: 6,
+            hour: 9,
+            minute: 15,
+            weekday: "Sunday",
+        };
+        let expanded = expand_template_vars(
+            "# {{title}} — {{date}} {{time}} ({{weekday}})",
+            "Design Review",
+            &dt,
+        );
+        assert_eq!(expanded, "# Design Review — 2026-12-06 09:15 (Sunday)");
+
+        let dir = std::env::temp_dir().join("vmd_daily_note_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let tpl = create_starter_template(&dir, "Templates").unwrap();
+        assert!(tpl.is_file());
+        assert_eq!(list_vault_templates(&dir, "Templates").len(), 1);
+
+        let (daily, created) = open_or_create_daily_note(&dir, "Daily", "Templates").unwrap();
+        assert!(created);
+        assert!(daily.is_file());
+        let body = std::fs::read_to_string(&daily).unwrap();
+        assert!(body.contains("## Focus"));
+
+        let (daily2, created2) = open_or_create_daily_note(&dir, "Daily", "Templates").unwrap();
+        assert!(!created2);
+        assert_eq!(daily, daily2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

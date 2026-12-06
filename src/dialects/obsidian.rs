@@ -871,6 +871,296 @@ pub fn collect_vault_tags(root: &Path) -> Vec<VaultTagRow> {
         .collect()
 }
 
+/// An unlinked plain-text mention of a note's title or alias in another vault Markdown file.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnlinkedMention {
+    pub source_file: String,
+    pub source_rel: String,
+    pub line: usize,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub matched_text: String,
+    pub target_stem: String,
+    pub snippet: String,
+}
+
+/// Scans the vault for whole-word case-insensitive mentions of `target_file`'s title or
+/// frontmatter `aliases:` that are NOT already inside wikilinks, Markdown links, or code.
+pub fn collect_unlinked_mentions(root: &Path, target_file: &Path) -> Vec<UnlinkedMention> {
+    let root_norm = normalize_path(root);
+    let target_norm = normalize_path(target_file);
+    let Some(target_stem) = target_norm
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(ToString::to_string)
+    else {
+        return Vec::new();
+    };
+
+    let mut terms: Vec<String> = Vec::new();
+    if target_stem.chars().count() >= 3
+        && !target_stem.eq_ignore_ascii_case("readme")
+        && !target_stem.eq_ignore_ascii_case("index")
+        && !target_stem.to_ascii_lowercase().starts_with("untitled")
+    {
+        terms.push(target_stem.clone());
+    }
+
+    // Also include any YAML frontmatter `aliases:` / `alias:` values from the target note.
+    if let Ok(target_src) = std::fs::read_to_string(&target_norm) {
+        let doc = crate::markdown::parse_markdown(&target_src);
+        if let Some(fm) = &doc.frontmatter {
+            for (k, v) in &fm.entries {
+                if k.eq_ignore_ascii_case("aliases") || k.eq_ignore_ascii_case("alias") {
+                    for alias in parse_frontmatter_list_values(v) {
+                        if alias.chars().count() >= 3
+                            && !terms.iter().any(|t| t.eq_ignore_ascii_case(&alias))
+                        {
+                            terms.push(alias);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    // Prefer longer terms first so multi-word aliases match before shorter substrings.
+    terms.sort_by(|a, b| b.len().cmp(&a.len()));
+    let lower_terms: Vec<String> = terms.iter().map(|t| t.to_ascii_lowercase()).collect();
+
+    let md_files = crate::workspace::collect_workspace_markdown_files(&root_norm);
+    let mut results = Vec::new();
+
+    for file in md_files {
+        let file_norm = normalize_path(&file);
+        if crate::state::paths_equal(&file_norm, &target_norm) {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&file_norm) else {
+            continue;
+        };
+        let source_rel = file_norm
+            .strip_prefix(&root_norm)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| {
+                file_norm
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| file_norm.to_string_lossy().to_string())
+            });
+
+        let body_start = skip_yaml_frontmatter_bytes(&content);
+        let mut in_fence = false;
+        let mut fence_ch = b'`';
+        let mut fence_len = 0usize;
+        let mut line_offset = body_start;
+        let mut line_num = content[..body_start].bytes().filter(|&b| b == b'\n').count() + 1;
+
+        for line in content[body_start..].split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            let b = trimmed.as_bytes();
+            if b.len() >= 3 && (b[0] == b'`' || b[0] == b'~') {
+                let cnt = b.iter().take_while(|&&c| c == b[0]).count();
+                if cnt >= 3 {
+                    if !in_fence {
+                        in_fence = true;
+                        fence_ch = b[0];
+                        fence_len = cnt;
+                    } else if b[0] == fence_ch && cnt >= fence_len && trimmed[cnt..].trim().is_empty()
+                    {
+                        in_fence = false;
+                    }
+                    line_offset += line.len();
+                    line_num += 1;
+                    continue;
+                }
+            }
+            if in_fence {
+                line_offset += line.len();
+                line_num += 1;
+                continue;
+            }
+
+            // Find plain-text spans on this line (outside inline code, [[wikilinks]], and [md](links))
+            for span in plain_text_spans_on_line(line) {
+                let slice = &line[span.clone()];
+                let slice_lower = slice.to_ascii_lowercase();
+                if slice_lower.len() != slice.len() {
+                    continue;
+                }
+                for term_low in &lower_terms {
+                    let mut search_from = 0usize;
+                    while let Some(pos) = slice_lower[search_from..].find(term_low.as_str()) {
+                        let abs_in_slice = search_from + pos;
+                        let end_in_slice = abs_in_slice + term_low.len();
+                        let prev_ok = abs_in_slice == 0
+                            || !slice[..abs_in_slice]
+                                .chars()
+                                .next_back()
+                                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                        let next_ok = end_in_slice == slice.len()
+                            || !slice[end_in_slice..]
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                        if prev_ok && next_ok {
+                            let byte_start = line_offset + span.start + abs_in_slice;
+                            let byte_end = line_offset + span.start + end_in_slice;
+                            let matched_text = content[byte_start..byte_end].to_string();
+                            let snippet = line.trim().chars().take(120).collect::<String>();
+                            results.push(UnlinkedMention {
+                                source_file: file_norm.to_string_lossy().to_string(),
+                                source_rel: source_rel.clone(),
+                                line: line_num,
+                                byte_start,
+                                byte_end,
+                                matched_text,
+                                target_stem: target_stem.clone(),
+                                snippet,
+                            });
+                            if results.len() >= 50 {
+                                return results;
+                            }
+                            break; // At most one mention per span/term to keep list crisp
+                        }
+                        search_from = end_in_slice;
+                    }
+                }
+            }
+
+            line_offset += line.len();
+            line_num += 1;
+        }
+    }
+
+    results
+}
+
+/// Converts a single `UnlinkedMention` into an Obsidian `[[wikilink]]` on disk.
+pub fn link_unlinked_mention(mention: &UnlinkedMention) -> Result<String, String> {
+    let path = Path::new(&mention.source_file);
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    if mention.byte_end > content.len()
+        || mention.byte_start > mention.byte_end
+        || &content[mention.byte_start..mention.byte_end] != mention.matched_text
+    {
+        return Err("Mention text changed on disk — click Refresh and try again".to_string());
+    }
+    let replacement = if mention.matched_text.eq_ignore_ascii_case(&mention.target_stem) {
+        format!("[[{}]]", mention.target_stem)
+    } else {
+        format!("[[{}|{}]]", mention.target_stem, mention.matched_text)
+    };
+    let mut updated = String::with_capacity(content.len() + replacement.len());
+    updated.push_str(&content[..mention.byte_start]);
+    updated.push_str(&replacement);
+    updated.push_str(&content[mention.byte_end..]);
+    std::fs::write(path, &updated)
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    Ok(replacement)
+}
+
+fn parse_frontmatter_list_values(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    trimmed
+        .split(|c| c == ',' || c == '\n')
+        .map(|s| {
+            s.trim()
+                .trim_start_matches('-')
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn skip_yaml_frontmatter_bytes(src: &str) -> usize {
+    if !src.starts_with("---\n") && !src.starts_with("---\r\n") {
+        return 0;
+    }
+    let mut offset = 0usize;
+    for (idx, line) in src.split_inclusive('\n').enumerate() {
+        offset += line.len();
+        if idx > 0 && line.trim() == "---" {
+            return offset;
+        }
+    }
+    0
+}
+
+fn plain_text_spans_on_line(line: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    let mut span_start = 0usize;
+
+    while i < len {
+        // Inline code span
+        if bytes[i] == b'`' {
+            if i > span_start {
+                spans.push(span_start..i);
+            }
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            i += ticks;
+            while i < len {
+                if bytes[i] == b'`' {
+                    let close = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                    i += close;
+                    if close == ticks {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            span_start = i;
+            continue;
+        }
+        // Obsidian `[[...]]` or `![[...]]`
+        let is_embed =
+            i + 2 < len && bytes[i] == b'!' && bytes[i + 1] == b'[' && bytes[i + 2] == b'[';
+        let is_wiki = !is_embed && i + 1 < len && bytes[i] == b'[' && bytes[i + 1] == b'[';
+        if is_embed || is_wiki {
+            let after = i + if is_embed { 3 } else { 2 };
+            if let Some(rel_close) = line[after..].find("]]") {
+                if i > span_start {
+                    spans.push(span_start..i);
+                }
+                i = after + rel_close + 2;
+                span_start = i;
+                continue;
+            }
+        }
+        // Standard Markdown link `[text](url)`
+        if bytes[i] == b'[' {
+            if let Some(rel_mid) = line[i + 1..].find("](") {
+                let after_mid = i + 1 + rel_mid + 2;
+                if let Some(rel_end) = line[after_mid..].find(')') {
+                    if i > span_start {
+                        spans.push(span_start..i);
+                    }
+                    i = after_mid + rel_end + 1;
+                    span_start = i;
+                    continue;
+                }
+            }
+        }
+        i += line[i..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    if span_start < len {
+        spans.push(span_start..len);
+    }
+    spans
+}
+
 fn parse_frontmatter_tag_values(raw: &str) -> Vec<String> {
     let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
     trimmed
@@ -1008,6 +1298,48 @@ mod tests {
 
         let rust = find("rust").expect("rust tag");
         assert_eq!(rust.file_count, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_and_links_unlinked_mentions_skipping_links_and_code() {
+        let dir = std::env::temp_dir().join("vmd_obsidian_unlinked_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("Architecture.md");
+        std::fs::write(
+            &target,
+            "---\naliases: [Core Engine]\n---\n\n# Architecture\n",
+        )
+        .unwrap();
+
+        let note = dir.join("Journal.md");
+        std::fs::write(
+            &note,
+            concat!(
+                "# Journal\n\n",
+                "Already linked [[Architecture]] and `Architecture` in code.\n",
+                "We refactored the Architecture module and Core Engine today.\n",
+            ),
+        )
+        .unwrap();
+
+        let mentions = collect_unlinked_mentions(&dir, &target);
+        assert_eq!(mentions.len(), 2);
+        assert_eq!(mentions[0].line, 4);
+
+        let arch_mention = mentions
+            .iter()
+            .find(|m| m.matched_text == "Architecture")
+            .expect("Architecture mention");
+        let rep = link_unlinked_mention(arch_mention).unwrap();
+        assert_eq!(rep, "[[Architecture]]");
+
+        let updated = std::fs::read_to_string(&note).unwrap();
+        assert!(updated.contains("We refactored the [[Architecture]] module"));
+        assert!(updated.contains("`Architecture` in code"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
