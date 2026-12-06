@@ -22,6 +22,51 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [0.4.0] - 2026-12-06
+
+Major **Native-Rust PKM & Obsidian Alternative** release bringing full Vault file CRUD with link-safe refactoring, Back/Forward navigation, persistent Bookmarks, Hierarchical Vault Tag Explorer, native LSP-backed `[[wikilink]]`/`#tag` editor autocomplete, clipboard PNG image paste, Daily Notes & Templates, Unlinked Mentions with 1-click linking, interactive YAML Properties, an interactive **GPU-accelerated Vault Graph View**, a **native Windows 11 modern Explorer context menu (`Open in VMD`)**, Tab right-click context menu, and hardened MCP/CLI reliability.
+
+### Added in 0.4.0
+
+- **Vault File CRUD & Link-Safe Refactoring (`src/vault_ops.rs`)**:
+  - Explorer sidebar `+ Note` (`Ctrl+Shift+N`) & `+ Folder` inline prompt, `F2` rename, and full **Explorer right-click context menu** (**Open**, **New Note/Folder Here**, **Duplicate**, **Rename**, **Copy `[[Wikilink]]`**, **Copy Path / Relative Path**, **Reveal in File Explorer**, and recoverable **Move to Recycle Bin** via Win32 `SHFileOperationW` + `FOF_ALLOWUNDO`).
+  - **Automatic Vault-Wide Link Updating**: Renaming or moving a Markdown note automatically rewrites all Obsidian `[[wikilinks]]`, `[[note#heading|alias]]`, `![[embeds]]`, and relative Markdown `[text](path.md#anchor)` links across the vault while skipping fenced and inline code, keeping open tabs synced live.
+  - CLI **`vmd rename <old.md> <new.md> [--root <dir>] [--no-update-links] [--json]`** and MCP tool **`vmd_rename_note`** (14 MCP tools total).
+- **Back/Forward Navigation, Bookmarks & Hierarchical Vault Tag Explorer (`src/state/nav.rs`, `src/state/bookmarks.rs`, `src/dialects/obsidian.rs`)**:
+  - 100-entry Back/Forward document & heading navigation stack (`Alt+Left` / `Alt+Right`, tab bar `<` `>` controls, Command Palette) with automatic path remapping on rename/delete.
+  - Persistent **Bookmarks** (`<config_dir>/vmd/bookmarks.json`) with `Ctrl+D`, breadcrumb star toggle, Tab & Explorer context menu actions, and collapsible **BOOKMARKS** section in Explorer.
+  - **Hierarchical Vault Tag Explorer**: Background-indexed nested `#project/vmd/ui` tree combining inline `#tags` and YAML frontmatter `tags:` with aggregated note counts and inline expandable note lists in the Outline & Vault panel.
+- **Writing Ergonomics, Native Caret Autocomplete & Clipboard Image Paste (`src/editor_tools.rs`, `src/clipboard_img.rs`)**:
+  - Native `gpui-kit` `CompletionProvider` (`VmdCompletionProvider`) for `[[wikilinks]]`, `[[Note#headings]]`, and `#tags` directly at the editor caret (also via `Ctrl+Space`).
+  - Editor-scoped Markdown formatting hotkeys (`VmdEditor` context): `Ctrl+B` (**bold**), `Ctrl+I` (*italic*), `Ctrl+K` (link), `Ctrl+Shift+K` (inline code), `Ctrl+Shift+X` (toggle task checkbox on cursor line).
+  - Zero-dependency Windows **Clipboard Image Paste** (`Ctrl+V` on image clipboard or `Ctrl+Shift+V`): reads PNG & `CF_DIB` screenshots (`Win+Shift+S`, browser Copy Image), saves into `<note_dir>/assets/pasted-YYYYMMDD-HHMMSS.png`, and inserts portable `![](assets/...)` or Obsidian `![[...]]` (configurable via `editor.pasteImageObsidianEmbed`).
+- **Daily Notes, Templates, Unlinked Mentions & Interactive YAML Properties**:
+  - **Daily Notes (`Ctrl+Shift+D`)**: Opens or creates `<vault>/Daily/YYYY-MM-DD.md` using Windows local date/time (`GetLocalTime`), expanding `<vault>/Templates/Daily.md` if present.
+  - **Templates Picker (`Ctrl+Shift+I`)**: New `PaletteMode::Templates` picker expanding `{{date}}`, `{{time}}`, `{{datetime}}`, `{{title}}`, and `{{weekday}}` at the editor caret (with 1-click starter template creation).
+  - **Unlinked Mentions**: Background discovery of whole-word mentions of the active note's title and YAML `aliases:` outside code/links, with 1-click **`Link`** conversion to `[[Note]]` / `[[Note|Alias]]` in the Outline & Vault panel.
+  - **Interactive Properties Card**: Add/update (`+ Property`) or remove (`×`) YAML frontmatter properties directly from View mode using multi-line-safe frontmatter mutation.
+- **Interactive GPU Vault Graph View (`src/ui/graph.rs`)**:
+  - Pure-Rust deterministic Fruchterman-Reingold force-directed layout rendered natively on GPU via GPUI `canvas` + `PathBuilder::stroke` with crisp DirectWrite labels.
+  - Drag to pan, scroll wheel / `+` `-` / `Reset` to zoom, hover 1-hop neighborhood highlighting, **Global / Local 1-Hop / Local 2-Hop** scope modes, **Hide Orphans**, live note filter, and 1-click node opening (`Ctrl+Shift+G` or Activity Bar Network icon).
+- **Tab Context Menu, Bulk History Clear & Native Windows 11 Explorer Integration (`shell-ext/`, `src/shell_menu.rs`)**:
+  - **Tab Right-Click Context Menu**: Close, Close Others, Close to the Right, Close Saved, Close All, Copy Path / Relative Path, Copy `@Context`, Reveal in File / Sidebar Explorer, Bookmark, Save, Reload, plus middle-click close.
+  - **Native Windows 11 `"Open in VMD"` Explorer Extension**: Zero-dependency 100 KB pure-Rust `vmd_explorer_command.dll` (`IExplorerCommand` COM DLL) + Sparse `AppxManifest.xml` so **"Open in VMD"** appears natively in Windows 11's modern right-click menu (`App extensions` / `Customize menu`) alongside classic `HKCU` entries — toggleable in Settings or via `vmd context-menu [status|install|uninstall]`.
+  - **One-Click Bulk History Clear**: Independent **Clear** / **Clear all** buttons on Recent Files and Recent Folders in both the Explorer sidebar and Welcome screen, plus `vmd history --clear-files` / `--clear-folders`.
+
+### Fixed in 0.4.0
+
+- **Auto-Updater Silent Upgrade (`src/updater.rs`, `installer/vmd.nsi`)**: Fixed Windows `CreateProcessW` flag conflict (`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` + detached helper script + `update.log`) and removed `/T` tree-kill during install so clicking **Restart to Update** reliably completes the silent upgrade and relaunches VMD.
+- **Agentic QA Hardening (7 Black-Box Fixes)**:
+  - Cleared `HANDLE_FLAG_INHERIT` on stdio handles in `vmd mcp` so spawning the GUI via `vmd_present` never holds MCP pipes open past EOF.
+  - Preserved multi-line YAML frontmatter lists/maps during `mutate_frontmatter`.
+  - Required explicit `content` on `vmd_write_section` `replace`/`append`/`prepend`/`insert_after`.
+  - Fixed exact line numbers, matching snippets, and nested vault basename fallback in `vmd_backlinks` & `vmd_graph`.
+  - Added cross-file `file.md#anchor` and malformed inline `$...$` LaTeX validation (zero false positives on `$5 and $10` currency).
+  - Propagated `ReviewStore::try_save()` persistence errors in CLI and MCP.
+  - Synced plain-text `vmd --help` and rejected invalid `vmd mcp-config --client` with exit code `2`.
+
+---
+
 ## [0.3.0] - 2026-12-05
 
 Dialect Plugin Architecture release adding **100% pure-Rust LaTeX Math**, **Graphviz DOT** (all 8 layout engines), **Obsidian Flavored Markdown** (`[[wikilinks]]`, `![[embeds]]`, `#tags`, extended & foldable callouts, and **Backlinks**), plus **opt-in declarative external CLI dialect plugins** — all with zero external runtimes required for first-party dialects.

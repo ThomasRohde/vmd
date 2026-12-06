@@ -23,8 +23,10 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Type-check workspace binaries
-        run: cargo check --bins
+      - name: Type-check workspace binaries & Windows 11 shell extension
+        run: |
+          cargo check --bins
+          cargo check --manifest-path shell-ext/Cargo.toml
 
       - name: Run unit tests (Markdown, Mermaid, Session, Settings, CLI)
         run: cargo test --bin vmd

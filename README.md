@@ -25,12 +25,12 @@
   - **Mermaid** (`merman` with bundled fonts, 6 Dark/Light presets, 2×/3× HiDPI).
   - **LaTeX Math** (`latex-rust` with TeX box layout + embedded **STIX Two Math** for `$$...$$`, ```` ```math ````, and hybrid inline `$...$`).
   - **Graphviz DOT** (`graphviz-pure` across all 8 engines: `dot`, `neato`, `fdp`, `sfdp`, `twopi`, `circo`, `osage`, `patchwork`, auto-themed for Dark+/Light+).
-  - **Obsidian Flavored Markdown**: `[[wikilinks]]`, `[[Target|Alias]]`, `[[Target#Heading]]`, `![[embeds]]`, clickable `#tag` pills, extended & foldable `> [!callout]-/+`, confirmation-gated note creation, and live **Backlinks** in the sidebar & CLI/MCP.
+  - **Obsidian Flavored Markdown & Native Vault PKM**: `[[wikilinks]]`, `[[Target|Alias]]`, `[[Target#Heading]]`, `![[embeds]]`, clickable `#tag` pills, extended & foldable `> [!callout]-/+`, Explorer file CRUD with **link-safe rename**, **Back/Forward navigation** (`Alt+Left`/`Alt+Right`), **Bookmarks** (`Ctrl+D`), **Hierarchical Vault Tag Explorer**, **Unlinked Mentions** (1-click `Link`), **Daily Notes** (`Ctrl+Shift+D`) & **Templates** (`Ctrl+Shift+I`), interactive **YAML Properties**, native **`[[`/`#` editor autocomplete**, **clipboard PNG image paste** (`Ctrl+V`), and an **Interactive GPU Vault Graph View** (`Ctrl+Shift+G`).
   - **Opt-in External CLI Dialect Plugins**: Declarative JSON manifests in `%APPDATA%\vmd\plugins\*.json` for D2, PlantUML, Typst, etc.
   - Every visual block supports **Full-Window Zoom Lightbox**, **1-click Copy SVG**, **Export PNG/SVG**, **Source** toggle, and **`+ Review`** anchoring.
-- **Embedded Model Context Protocol Server (`vmd mcp`)**: Built directly into the single binary — exposes 13 structural Markdown, pure-Rust multi-dialect validation, workspace search/graph/backlinks, task board, and live sidecar presentation tools over JSON-RPC 2.0 stdio.
-- **VS Code Power UX & Auto-Updates**:
-  - **Command Palette (`Ctrl+Shift+P`)**, **Quick Open (`Ctrl+P` / `@heading`)**, **Floating Find (`Ctrl+F`)**, **Workspace Search (`Ctrl+Shift+F`)**, **Tasks & Review Queue**, **Clickable Links**, **Inline Local GPU Images**, and **33 live Settings (`Ctrl+,`)**.
+- **Embedded Model Context Protocol Server (`vmd mcp`)**: Built directly into the single binary — exposes 14 structural Markdown, pure-Rust multi-dialect validation, workspace search/graph/backlinks, link-safe note renaming (`vmd_rename_note`), task board, and live sidecar presentation tools over JSON-RPC 2.0 stdio.
+- **VS Code & Windows 11 Power UX + Auto-Updates**:
+  - **Command Palette (`Ctrl+Shift+P`)**, **Quick Open (`Ctrl+P` / `@heading`)**, **Floating Find (`Ctrl+F`)**, **Workspace Search (`Ctrl+Shift+F`)**, **Tasks & Review Queue**, **Tab & Explorer Right-Click Context Menus**, **Native Windows 11 `"Open in VMD"` Explorer Shell Extension**, **Inline Local GPU Images**, and **35 live Settings (`Ctrl+,`)**.
   - **VS Code-Style Auto-Updater**: Background checks against GitHub Releases, pure-Rust FIPS 180-4 **SHA-256 verification**, Settings gear badge, and 1-click **`↻ Restart to Update`** with full session restore.
 
 ---
