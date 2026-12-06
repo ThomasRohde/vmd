@@ -750,6 +750,152 @@ fn byte_offset_to_line(src: &str, offset: usize) -> usize {
     src[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
 }
 
+/// Flattened hierarchical tag node for the Vault Tag Explorer (`#project/vmd` -> `project` -> `vmd`).
+#[derive(Debug, Clone, Serialize)]
+pub struct VaultTagRow {
+    pub full_tag: String,
+    pub segment: String,
+    pub depth: usize,
+    /// Total distinct files matching this tag or any nested sub-tag beneath it.
+    pub file_count: usize,
+    /// Distinct files containing this tag (or sub-tag), sorted by relative path.
+    pub files: Vec<(String, PathBuf)>,
+}
+
+/// Scans all Markdown files under `root` and builds a sorted hierarchical tag tree combining
+/// inline `#tags` and YAML frontmatter `tags:` values.
+pub fn collect_vault_tags(root: &Path) -> Vec<VaultTagRow> {
+    let root_norm = normalize_path(root);
+    let md_files = crate::workspace::collect_workspace_markdown_files(&root_norm);
+    // Map canonical lowercase tag path -> (display casing, set of matching files)
+    let mut tag_files: HashMap<String, (String, Vec<PathBuf>)> = HashMap::new();
+
+    for file in md_files {
+        let Ok(content) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let doc = crate::markdown::parse_markdown(&content);
+        let (_refs, inline_tags) = collect_obsidian_metadata(&doc, &content);
+        let mut file_tags: HashSet<String> = HashSet::new();
+        let mut display_for_lower: HashMap<String, String> = HashMap::new();
+
+        for t in &inline_tags {
+            let cleaned = t.trim().trim_start_matches('#');
+            if !cleaned.is_empty() {
+                let low = cleaned.to_ascii_lowercase();
+                display_for_lower
+                    .entry(low.clone())
+                    .or_insert_with(|| cleaned.to_string());
+                file_tags.insert(low);
+            }
+        }
+
+        if let Some(fm) = &doc.frontmatter {
+            for (k, v) in &fm.entries {
+                if k.eq_ignore_ascii_case("tags") || k.eq_ignore_ascii_case("tag") {
+                    for raw_tag in parse_frontmatter_tag_values(v) {
+                        let low = raw_tag.to_ascii_lowercase();
+                        display_for_lower.entry(low.clone()).or_insert(raw_tag);
+                        file_tags.insert(low);
+                    }
+                }
+            }
+        }
+
+        let norm_file = normalize_path(&file);
+        // Propagate each tag to all ancestor segments (`project/vmd/ui` -> `project`, `project/vmd`, `project/vmd/ui`).
+        let mut expanded_for_file: HashSet<String> = HashSet::new();
+        for low_tag in file_tags {
+            let display = display_for_lower
+                .get(&low_tag)
+                .cloned()
+                .unwrap_or_else(|| low_tag.clone());
+            let disp_parts: Vec<&str> = display.split('/').filter(|s| !s.is_empty()).collect();
+            let low_parts: Vec<&str> = low_tag.split('/').filter(|s| !s.is_empty()).collect();
+            let mut acc_low = String::new();
+            let mut acc_disp = String::new();
+            for (i, lp) in low_parts.iter().enumerate() {
+                if !acc_low.is_empty() {
+                    acc_low.push('/');
+                    acc_disp.push('/');
+                }
+                acc_low.push_str(lp);
+                acc_disp.push_str(disp_parts.get(i).copied().unwrap_or(lp));
+                if expanded_for_file.insert(acc_low.clone()) {
+                    let entry = tag_files
+                        .entry(acc_low.clone())
+                        .or_insert_with(|| (acc_disp.clone(), Vec::new()));
+                    entry.1.push(norm_file.clone());
+                }
+            }
+        }
+    }
+
+    let mut keys: Vec<String> = tag_files.keys().cloned().collect();
+    keys.sort();
+
+    keys.into_iter()
+        .filter_map(|k| {
+            let (display, mut files) = tag_files.remove(&k)?;
+            files.sort();
+            files.dedup();
+            let depth = display.matches('/').count();
+            let segment = display
+                .rsplit('/')
+                .next()
+                .unwrap_or(&display)
+                .to_string();
+            let file_pairs: Vec<(String, PathBuf)> = files
+                .into_iter()
+                .map(|p| {
+                    let rel = p
+                        .strip_prefix(&root_norm)
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| {
+                            p.file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| p.to_string_lossy().to_string())
+                        });
+                    (rel, p)
+                })
+                .collect();
+            let file_count = file_pairs.len();
+            Some(VaultTagRow {
+                full_tag: display,
+                segment,
+                depth,
+                file_count,
+                files: file_pairs,
+            })
+        })
+        .collect()
+}
+
+fn parse_frontmatter_tag_values(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    trimmed
+        .split(|c| c == ',' || c == '\n')
+        .flat_map(|chunk| {
+            let c = chunk.trim().trim_start_matches('-').trim();
+            if c.contains(' ') && !c.starts_with('"') && !c.starts_with('\'') {
+                c.split_whitespace()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+            } else {
+                vec![c.to_string()]
+            }
+        })
+        .map(|s| {
+            s.trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim_start_matches('#')
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty() && s.chars().any(char::is_alphabetic))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,6 +969,45 @@ mod tests {
         assert_eq!(nested_backlinks.len(), 1);
         assert_eq!(nested_backlinks[0].line, 4);
         assert!(nested_backlinks[0].snippet.contains("![[notes/Architecture]]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collects_hierarchical_vault_tags_from_body_and_frontmatter() {
+        let dir = std::env::temp_dir().join("vmd_obsidian_tags_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join("a.md"),
+            "---\ntags: [project/vmd, rust]\n---\n\n# Note A\n\nBody tag #project/vmd/ui.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.md"),
+            "# Note B\n\nWorking on #project/cli and #rust.\n",
+        )
+        .unwrap();
+
+        let rows = collect_vault_tags(&dir);
+        let find = |t: &str| rows.iter().find(|r| r.full_tag.eq_ignore_ascii_case(t));
+
+        let proj = find("project").expect("parent project tag");
+        assert_eq!(proj.depth, 0);
+        assert_eq!(proj.file_count, 2);
+
+        let vmd = find("project/vmd").expect("project/vmd tag");
+        assert_eq!(vmd.depth, 1);
+        assert_eq!(vmd.segment, "vmd");
+        assert_eq!(vmd.file_count, 1);
+
+        let ui = find("project/vmd/ui").expect("project/vmd/ui tag");
+        assert_eq!(ui.depth, 2);
+        assert_eq!(ui.file_count, 1);
+
+        let rust = find("rust").expect("rust tag");
+        assert_eq!(rust.file_count, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

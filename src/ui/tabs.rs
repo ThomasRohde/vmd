@@ -4,7 +4,8 @@ use gpui_kit::*;
 
 use crate::app::{
     CloseTabAction, CopyAgentContext, CopyReviewPrompt, GoToHeadingAction, ModeEdit, ModeSplit,
-    ModeView, NewFileAction, NextExternalChange, SaveFileAction, SidebarTab, VmdApp,
+    ModeView, NavBackAction, NavForwardAction, NewFileAction, NextExternalChange, SaveFileAction,
+    SidebarTab, ToggleBookmarkAction, VmdApp,
 };
 use crate::state::ViewMode;
 use crate::ui::palette::PaletteMode;
@@ -20,6 +21,8 @@ pub fn render_tab_bar(
     let active_mode = app.active_tab().map(|t| t.mode);
     let active_dirty = app.active_tab().is_some_and(|t| t.is_dirty());
     let active_has_path = app.active_tab().is_some_and(|t| t.path.is_some());
+    let can_back = app.nav_history.can_go_back();
+    let can_forward = app.nav_history.can_go_forward();
 
     let tabs_data: Vec<(usize, u64, String, String, bool, usize, bool)> = app
         .tabs
@@ -59,6 +62,58 @@ pub fn render_tab_bar(
                 .flex_1()
                 .h_full()
                 .overflow_hidden()
+                // Back / Forward document navigation controls (`Alt+Left` / `Alt+Right`)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(1.))
+                        .px(px(6.))
+                        .h_full()
+                        .border_r_1()
+                        .border_color(palette.border_subtle)
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id("tabbar-nav-back")
+                                .size(px(22.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(palette.fg_muted)
+                                .when(can_back, |el| {
+                                    el.cursor_pointer()
+                                        .tooltip(tip_action("Go Back", NavBackAction))
+                                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.navigate_back(window, cx);
+                                        }))
+                                })
+                                .when(!can_back, |el| el.opacity(0.35).cursor_default())
+                                .child(Icon::new(IconName::ChevronLeft).size(px(13.))),
+                        )
+                        .child(
+                            div()
+                                .id("tabbar-nav-forward")
+                                .size(px(22.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(palette.fg_muted)
+                                .when(can_forward, |el| {
+                                    el.cursor_pointer()
+                                        .tooltip(tip_action("Go Forward", NavForwardAction))
+                                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.navigate_forward(window, cx);
+                                        }))
+                                })
+                                .when(!can_forward, |el| el.opacity(0.35).cursor_default())
+                                .child(Icon::new(IconName::ChevronRight).size(px(13.))),
+                        ),
+                )
                 .children(tabs_data.into_iter().map(
                     |(idx, tab_id, title, full_path, dirty, ext_changes, conflict)| {
                         let is_active = active_idx == Some(idx);
@@ -270,6 +325,10 @@ pub fn render_breadcrumb_bar(
 
     let folder_name = app.explorer.root_name();
     let title = tab.title.clone();
+    let active_path_for_bm = tab.path.clone();
+    let is_bookmarked = active_path_for_bm
+        .as_deref()
+        .is_some_and(|p| app.bookmarks.is_bookmarked(p));
     let current_heading = app.current_viewport_heading(tab);
     let tokens = approx_tokens(&tab.content);
     let changed_count = tab.changed_block_indices.len();
@@ -328,6 +387,33 @@ pub fn render_breadcrumb_bar(
                         .truncate()
                         .child(title),
                 )
+                .when_some(active_path_for_bm, |el, bm_path| {
+                    el.child(
+                        div()
+                            .id("breadcrumb-toggle-bookmark")
+                            .p(px(2.))
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .text_color(if is_bookmarked {
+                                palette.dirty_dot
+                            } else {
+                                palette.fg_muted
+                            })
+                            .tooltip(tip_action(
+                                if is_bookmarked {
+                                    "Bookmarked — click to remove"
+                                } else {
+                                    "Bookmark this note"
+                                },
+                                ToggleBookmarkAction,
+                            ))
+                            .hover(|s| s.bg(palette.hover_bg).text_color(palette.dirty_dot))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_bookmark_path(&bm_path, cx);
+                            }))
+                            .child(Icon::new(IconName::Star).size(px(12.))),
+                    )
+                })
                 .when_some(current_heading, |el, heading| {
                     el.child(
                         Icon::new(IconName::ChevronRight)
@@ -661,7 +747,11 @@ pub fn render_tab_context_menu(
 
     let tab_count = app.tabs.len();
     let is_active = app.active_tab_index == Some(idx);
-    let has_path = tab.path.is_some();
+    let tab_path = tab.path.clone();
+    let has_path = tab_path.is_some();
+    let is_bookmarked = tab_path
+        .as_deref()
+        .is_some_and(|p| app.bookmarks.is_bookmarked(p));
     let has_others = tab_count > 1;
     let has_right = idx + 1 < tab_count;
     let has_saved_tabs = app.tabs.iter().any(|t| !t.is_dirty());
@@ -840,6 +930,23 @@ pub fn render_tab_context_menu(
                 ))
                 .child(sep(palette))
                 // Group 3: Document actions
+                .child(tab_menu_item(
+                    "tab-ctx-bookmark",
+                    IconName::Star,
+                    if is_bookmarked {
+                        "Remove Bookmark"
+                    } else {
+                        "Bookmark Note"
+                    },
+                    is_active.then_some("Ctrl+D"),
+                    has_path,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(p) = tab_path.clone() {
+                            this.toggle_bookmark_path(&p, cx);
+                        }
+                    }),
+                ))
                 .child(tab_menu_item(
                     "tab-ctx-save",
                     IconName::Check,

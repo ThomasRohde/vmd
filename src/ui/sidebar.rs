@@ -814,6 +814,7 @@ fn render_explorer_body(
     let tree_rows = app.explorer.visible_rows();
     let recent_folders = app.history.recent_folders.clone();
     let recent_files = app.history.recent_files.clone();
+    let bookmarks = app.bookmarks.paths.clone();
     let current_root = app.explorer.root.clone();
 
     div()
@@ -993,6 +994,71 @@ fn render_explorer_body(
                                 .child(div().flex_1().truncate().child(row.name))
                         })),
                 )
+            }
+        })
+        .child(section_header_with_clear(
+            "explorer-sec-bookmarks",
+            "explorer-clear-bookmarks",
+            format!("BOOKMARKS ({})", bookmarks.len()),
+            app.section_bookmarks_open,
+            !bookmarks.is_empty(),
+            "Clear all bookmarked notes",
+            palette,
+            cx.listener(|this, _, _, cx| {
+                this.section_bookmarks_open = !this.section_bookmarks_open;
+                cx.notify();
+            }),
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.clear_bookmarks(cx);
+            }),
+        ))
+        .when(app.section_bookmarks_open, |el| {
+            if bookmarks.is_empty() {
+                el.child(
+                    div()
+                        .px(px(14.))
+                        .py(px(6.))
+                        .text_xs()
+                        .text_color(palette.fg_muted)
+                        .child("Star notes (Ctrl+D) to pin them here."),
+                )
+            } else {
+                el.child(div().flex().flex_col().w_full().children(
+                    bookmarks.into_iter().enumerate().map(|(i, bm_path)| {
+                        let is_active = active_file_path
+                            .as_ref()
+                            .is_some_and(|p| paths_equal(p, &bm_path));
+                        let name = bm_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| bm_path.to_string_lossy().to_string());
+                        let subtitle = bm_path
+                            .parent()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let open_path = bm_path.clone();
+                        let remove_path = bm_path;
+
+                        recent_item_row(
+                            ("bookmark-row", i),
+                            ("rm-bookmark", i),
+                            IconName::Star,
+                            palette.dirty_dot,
+                            name,
+                            subtitle,
+                            is_active,
+                            palette,
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_file_path(open_path.clone(), window, cx);
+                            }),
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.remove_bookmark(&remove_path, cx);
+                            }),
+                        )
+                    }),
+                ))
             }
         })
         .child(section_header_with_clear(
@@ -1302,6 +1368,9 @@ fn render_outline_body(
         .unwrap_or_default();
     let backlinks = app.active_backlinks.clone();
     let backlinks_count = backlinks.len();
+    let vault_tags = app.vault_tags.clone();
+    let vault_tags_count = vault_tags.len();
+    let expanded_tags = app.expanded_tags.clone();
 
     div()
         .flex()
@@ -1484,6 +1553,138 @@ fn render_outline_body(
                         })
                 })),
         )
+        // Hierarchical Vault Tag Explorer (`#project/vmd` nested tree)
+        .child(
+            div()
+                .w_full()
+                .mt(px(8.))
+                .pt(px(8.))
+                .border_t_1()
+                .border_color(palette.border_subtle)
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .px(px(12.))
+                        .pb(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette.fg_muted)
+                        .child(format!("VAULT TAGS ({vault_tags_count})")),
+                )
+                .when(vault_tags.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .px(px(14.))
+                            .py(px(4.))
+                            .text_xs()
+                            .text_color(palette.fg_muted)
+                            .child("No #tags or frontmatter tags found in vault."),
+                    )
+                })
+                .children(vault_tags.into_iter().enumerate().map(|(ti, row)| {
+                    let indent = px(10. + (row.depth as f32 * 12.));
+                    let tag_key = row.full_tag.to_ascii_lowercase();
+                    let is_expanded = expanded_tags.contains(&tag_key);
+                    let tag_for_toggle = row.full_tag.clone();
+                    let tag_for_search = row.full_tag.clone();
+                    let files = row.files;
+
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .child(
+                            div()
+                                .id(("vault-tag-row", ti))
+                                .h(px(24.))
+                                .w_full()
+                                .pl(indent)
+                                .pr(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_xs()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.hover_bg))
+                                .tooltip(tip(format!(
+                                    "#{} ({} note(s)) — click to expand notes",
+                                    row.full_tag, row.file_count
+                                )))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_tag_expanded(&tag_for_toggle, cx);
+                                }))
+                                .child(
+                                    Icon::new(if is_expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size(px(11.))
+                                    .text_color(palette.fg_muted),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_color(palette.accent)
+                                        .child(format!("#{}", row.segment)),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(8.))
+                                        .bg(palette.inline_code_bg)
+                                        .text_size(px(10.))
+                                        .text_color(palette.fg_muted)
+                                        .child(format!("{}", row.file_count)),
+                                )
+                                .child(
+                                    div()
+                                        .id(("vault-tag-search", ti))
+                                        .p(px(2.))
+                                        .rounded(px(3.))
+                                        .text_color(palette.fg_muted)
+                                        .tooltip(tip("Search vault for this tag"))
+                                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.search_for_tag(&tag_for_search, window, cx);
+                                        }))
+                                        .child(Icon::new(IconName::Search).size(px(10.))),
+                                ),
+                        )
+                        .when(is_expanded, |el| {
+                            let file_indent = px(26. + (row.depth as f32 * 12.));
+                            el.children(files.into_iter().enumerate().map(|(fi, (rel, abs))| {
+                                div()
+                                    .id(("vault-tag-file", ti * 1000 + fi))
+                                    .h(px(22.))
+                                    .w_full()
+                                    .pl(file_indent)
+                                    .pr(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_size(px(11.))
+                                    .text_color(palette.fg_muted)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                    .tooltip(tip(rel.clone()))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_file_path(abs.clone(), window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::FileText).size(px(11.)))
+                                    .child(div().flex_1().truncate().child(rel))
+                            }))
+                        })
+                })),
+        )
         .into_any_element()
 }
 
@@ -1637,6 +1838,8 @@ pub fn render_explorer_context_menu(
     };
 
     let p_open = path.clone();
+    let is_bookmarked = !is_dir && app.bookmarks.is_bookmarked(&path);
+    let p_bookmark = path.clone();
     let p_new_note_dir = target_dir_for_create.clone();
     let p_new_folder_dir = target_dir_for_create;
     let p_dup = path.clone();
@@ -1743,6 +1946,23 @@ pub fn render_explorer_context_menu(
                         );
                     }),
                 ))
+                .when(!is_dir, |el| {
+                    el.child(explorer_menu_item(
+                        "exp-ctx-bookmark",
+                        IconName::Star,
+                        if is_bookmarked {
+                            "Remove Bookmark"
+                        } else {
+                            "Bookmark Note"
+                        },
+                        None,
+                        false,
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_bookmark_path(&p_bookmark, cx);
+                        }),
+                    ))
+                })
                 .when(!is_dir, |el| {
                     el.child(explorer_menu_item(
                         "exp-ctx-duplicate",

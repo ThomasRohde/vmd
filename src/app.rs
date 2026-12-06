@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
@@ -14,15 +15,18 @@ use crate::diagrams::mermaid::MermaidBackend;
 use crate::diagrams::{
     DiagramCache, DiagramCacheKey, render_diagram_blocking, render_diagram_svg_blocking,
 };
-use crate::dialects::obsidian::{BacklinkEntry, VaultIndex, collect_backlinks};
+use crate::dialects::obsidian::{
+    BacklinkEntry, VaultIndex, VaultTagRow, collect_backlinks, collect_vault_tags,
+};
 use crate::ipc::{
     IncomingIpcCommand, IpcRequest, IpcResponse, LiveSidecarStatus, LiveTabInfo,
 };
 use crate::markdown::{Block, BlockKind, DiagramDialect, Inline, toggle_task_checkbox};
 use crate::state::document::DiskStamp;
 use crate::state::{
-    DocumentTab, ExplorerTree, HistoryCache, ReviewStore, SavedSidebarTab, SavedWindowBounds,
-    SessionState, SessionTab, UpdateMode, ViewMode, VmdSettings, normalize_path, paths_equal,
+    BookmarkStore, DocumentTab, ExplorerTree, HistoryCache, NavigationHistory, ReviewStore,
+    SavedSidebarTab, SavedWindowBounds, SessionState, SessionTab, UpdateMode, ViewMode,
+    VmdSettings, normalize_path, paths_equal,
 };
 use crate::updater::{
     GITHUB_RELEASES_PAGE, ReleaseUpdateInfo, UpdateState, check_for_updates_blocking,
@@ -64,6 +68,9 @@ actions!(
         RenameActiveNoteAction,
         CloseTabAction,
         NextTabAction,
+        NavBackAction,
+        NavForwardAction,
+        ToggleBookmarkAction,
         ToggleThemeAction,
         OpenSettingsAction,
         OpenCommandPalette,
@@ -163,11 +170,15 @@ pub struct VmdApp {
     pub sidebar_tab: SidebarTab,
     pub sidebar_scroll: ScrollHandle,
     pub section_workspace_open: bool,
+    pub section_bookmarks_open: bool,
     pub section_recent_folders_open: bool,
     pub section_recent_files_open: bool,
 
     pub explorer: ExplorerTree,
     pub history: HistoryCache,
+    pub bookmarks: BookmarkStore,
+    pub nav_history: NavigationHistory,
+    navigating_history: bool,
     pub diagram_cache: DiagramCache,
     pub reviews: ReviewStore,
     reviews_disk_mtime: Option<SystemTime>,
@@ -218,9 +229,11 @@ pub struct VmdApp {
     explorer_prompt_sub: Option<Subscription>,
     pub explorer_context_menu: Option<ExplorerContextMenuState>,
 
-    // Obsidian Vault Index, Backlinks & Unresolved Wikilink Confirmation
+    // Obsidian Vault Index, Backlinks, Hierarchical Tags & Unresolved Wikilink Confirmation
     pub vault_index: Option<VaultIndex>,
     pub active_backlinks: Vec<BacklinkEntry>,
+    pub vault_tags: Vec<VaultTagRow>,
+    pub expanded_tags: HashSet<String>,
     pub pending_create_note: Option<(String, PathBuf)>,
 
     // VS Code-style Auto-Updater State
@@ -255,6 +268,7 @@ impl VmdApp {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         let history = HistoryCache::load();
+        let bookmarks = BookmarkStore::load();
         let reviews = ReviewStore::load();
         let reviews_disk_mtime = ReviewStore::storage_path()
             .and_then(|p| std::fs::metadata(p).ok())
@@ -292,10 +306,14 @@ impl VmdApp {
             sidebar_tab: saved_sidebar_tab,
             sidebar_scroll: ScrollHandle::new(),
             section_workspace_open: true,
+            section_bookmarks_open: true,
             section_recent_folders_open: true,
             section_recent_files_open: true,
             explorer,
             history,
+            bookmarks,
+            nav_history: NavigationHistory::default(),
+            navigating_history: false,
             diagram_cache: DiagramCache::default(),
             reviews,
             reviews_disk_mtime,
@@ -332,6 +350,8 @@ impl VmdApp {
             explorer_context_menu: None,
             vault_index: None,
             active_backlinks: Vec::new(),
+            vault_tags: Vec::new(),
+            expanded_tags: HashSet::new(),
             pending_create_note: None,
             update_state: UpdateState::Idle,
             _update_scheduler_task: None,
@@ -1075,6 +1095,9 @@ impl VmdApp {
         let norm = normalize_path(&path);
         let default_mode = self.settings.default_open_mode;
         self.open_file_fast(norm.clone(), default_mode, cx);
+        if !self.navigating_history {
+            self.nav_history.push(norm.clone(), None);
+        }
         self.settings_open = false;
         self.palette_mode = None;
         self.review_draft = None;
@@ -1153,6 +1176,11 @@ impl VmdApp {
             self.review_draft = None;
             self.active_tab_index = Some(idx);
             self.last_synced_editor_scroll_y = None;
+            if !self.navigating_history
+                && let Some(p) = self.tabs.get(idx).and_then(|t| t.path.clone())
+            {
+                self.nav_history.push(p, None);
+            }
             let needs_editor = self
                 .tabs
                 .get(idx)
@@ -1450,6 +1478,9 @@ impl VmdApp {
             self.history.remove_file(old_p);
             self.history.record_file(new_p);
         }
+        self.bookmarks.remap_path(old_p, new_p, is_dir_rename);
+        self.nav_history.remap_path(old_p, new_p, is_dir_rename);
+        self.persist_bookmarks_async(cx);
         self.queue_diagrams_for_active_tab(cx);
     }
 
@@ -1521,6 +1552,9 @@ impl VmdApp {
                 } else {
                     self.history.remove_file(&norm);
                 }
+                self.bookmarks.remove(&norm);
+                self.nav_history.remove_path(&norm, is_dir);
+                self.persist_bookmarks_async(cx);
                 self.explorer.refresh();
                 self.refresh_vault_and_backlinks(cx);
                 self.persist_history_async(cx);
@@ -2384,10 +2418,19 @@ impl VmdApp {
         if let Some(resolved) = self.resolve_wikilink_in_vault(trimmed) {
             self.pending_create_note = None;
             if crate::state::explorer::is_markdown_path(&resolved) {
-                self.open_file_path(resolved, window, cx);
                 if let Some(heading) = anchor {
+                    if !self.navigating_history {
+                        self.nav_history
+                            .push(resolved.clone(), Some(heading.to_string()));
+                    }
+                    let prev = self.navigating_history;
+                    self.navigating_history = true;
+                    self.open_file_path(resolved, window, cx);
+                    self.navigating_history = prev;
                     self.scroll_to_heading_query(heading, cx);
                     self.schedule_deferred_jump(Some(heading.to_string()), None, cx);
+                } else {
+                    self.open_file_path(resolved, window, cx);
                 }
             } else {
                 open_external_uri(&resolved.to_string_lossy());
@@ -2485,23 +2528,121 @@ impl VmdApp {
 
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let (vault_index, backlinks) = bg
+            let (vault_index, backlinks, tags) = bg
                 .spawn(async move {
                     let index = VaultIndex::build(&root);
                     let links = active_path
                         .as_deref()
                         .map(|target| collect_backlinks(&root, target))
                         .unwrap_or_default();
-                    (index, links)
+                    let tags = collect_vault_tags(&root);
+                    (index, links, tags)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.vault_index = Some(vault_index);
                 this.active_backlinks = backlinks;
+                this.vault_tags = tags;
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    // ========================================================================
+    // Back / Forward Navigation, Bookmarks & Tag Tree Expansion
+    // ========================================================================
+
+    pub fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.nav_history.go_back() else {
+            return;
+        };
+        self.apply_nav_entry(target, window, cx);
+    }
+
+    pub fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.nav_history.go_forward() else {
+            return;
+        };
+        self.apply_nav_entry(target, window, cx);
+    }
+
+    fn apply_nav_entry(
+        &mut self,
+        entry: crate::state::NavEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !entry.path.is_file() {
+            self.set_status(format!("File no longer exists: {}", entry.path.display()), cx);
+            return;
+        }
+        self.navigating_history = true;
+        self.open_file_path(entry.path, window, cx);
+        self.navigating_history = false;
+        if let Some(heading) = entry.heading {
+            self.scroll_to_heading_query(&heading, cx);
+            self.schedule_deferred_jump(Some(heading), None, cx);
+        }
+    }
+
+    pub fn toggle_bookmark_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        self.explorer_context_menu = None;
+        let added = self.bookmarks.toggle(path);
+        self.persist_bookmarks_async(cx);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        self.set_status(
+            if added {
+                format!("Bookmarked {name}")
+            } else {
+                format!("Removed bookmark: {name}")
+            },
+            cx,
+        );
+    }
+
+    pub fn toggle_active_bookmark(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.active_tab().and_then(|t| t.path.clone()) {
+            self.toggle_bookmark_path(&path, cx);
+        } else {
+            self.set_status("Save this tab before bookmarking", cx);
+        }
+    }
+
+    pub fn remove_bookmark(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.bookmarks.remove(path) {
+            self.persist_bookmarks_async(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn clear_bookmarks(&mut self, cx: &mut Context<Self>) {
+        let cleared = self.bookmarks.clear();
+        if cleared > 0 {
+            self.persist_bookmarks_async(cx);
+            self.set_status(format!("Cleared {cleared} bookmark(s)"), cx);
+        }
+    }
+
+    pub fn toggle_tag_expanded(&mut self, full_tag: &str, cx: &mut Context<Self>) {
+        let key = full_tag.to_ascii_lowercase();
+        if !self.expanded_tags.remove(&key) {
+            self.expanded_tags.insert(key);
+        }
+        cx.notify();
+    }
+
+    fn persist_bookmarks_async(&self, cx: &mut Context<Self>) {
+        let snapshot = self.bookmarks.clone();
+        cx.background_executor()
+            .spawn(async move {
+                snapshot.save();
+            })
+            .detach();
     }
 
     pub fn reparse_all_tabs_with_current_dialects(&mut self, cx: &mut Context<Self>) {
@@ -2656,6 +2797,9 @@ impl VmdApp {
             PaletteActionKind::ReloadTab => self.reload_active_tab(window, cx),
             PaletteActionKind::ClearRecentFiles => self.clear_recent_files(cx),
             PaletteActionKind::ClearRecentFolders => self.clear_recent_folders(cx),
+            PaletteActionKind::NavBack => self.navigate_back(window, cx),
+            PaletteActionKind::NavForward => self.navigate_forward(window, cx),
+            PaletteActionKind::ToggleBookmark => self.toggle_active_bookmark(cx),
             PaletteActionKind::OpenShowcase => self.open_builtin_showcase(window, cx),
             PaletteActionKind::CheckForUpdates => self.handle_update_action(window, cx),
             PaletteActionKind::OpenReleaseNotes => self.open_release_notes(cx),
@@ -3591,6 +3735,28 @@ impl VmdApp {
         }
     }
 
+    fn on_nav_back(&mut self, _: &NavBackAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate_back(window, cx);
+    }
+
+    fn on_nav_forward(
+        &mut self,
+        _: &NavForwardAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_forward(window, cx);
+    }
+
+    fn on_toggle_bookmark(
+        &mut self,
+        _: &ToggleBookmarkAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_active_bookmark(cx);
+    }
+
     fn on_toggle_theme(
         &mut self,
         _: &ToggleThemeAction,
@@ -4251,6 +4417,9 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_rename_active_note))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))
+            .on_action(cx.listener(Self::on_nav_back))
+            .on_action(cx.listener(Self::on_nav_forward))
+            .on_action(cx.listener(Self::on_toggle_bookmark))
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_command_palette))
@@ -4332,6 +4501,10 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-w", CloseTabAction, None),
         KeyBinding::new("cmd-w", CloseTabAction, None),
         KeyBinding::new("ctrl-tab", NextTabAction, None),
+        KeyBinding::new("alt-left", NavBackAction, None),
+        KeyBinding::new("alt-right", NavForwardAction, None),
+        KeyBinding::new("ctrl-d", ToggleBookmarkAction, None),
+        KeyBinding::new("cmd-d", ToggleBookmarkAction, None),
         KeyBinding::new("ctrl-shift-t", ToggleThemeAction, None),
         KeyBinding::new("ctrl-,", OpenSettingsAction, None),
         KeyBinding::new("cmd-,", OpenSettingsAction, None),
