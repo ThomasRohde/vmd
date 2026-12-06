@@ -51,6 +51,7 @@ dirs = "6"
 image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"
 anyhow = "1"
+lsp-types = "0.97"
 
 [profile.release]
 opt-level = 3

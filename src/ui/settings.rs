@@ -234,6 +234,14 @@ const ALL_SETTINGS: &[SettingMeta] = &[
         title: "Synchronize Split Scroll",
         description: "Keep the live Markdown preview scrolled proportionally with the editor in Split mode.",
     },
+    SettingMeta {
+        id: "editor.pasteImageObsidianEmbed",
+        category: SettingsCategory::Editor,
+        common: false,
+        prefix: "Editor",
+        title: "Paste Clipboard Images as Obsidian ![[Embed]]",
+        description: "When pasting screenshots into the editor (Ctrl+V / Ctrl+Shift+V), insert `![[pasted-....png]]` instead of portable Markdown `![](assets/pasted-....png)`.",
+    },
     // Markdown & Diagrams
     SettingMeta {
         id: "mermaid.themePreset",
@@ -1185,6 +1193,24 @@ fn render_setting_row(
             .into_any_element(),
             |s| s.sync_split_scroll = VmdSettings::default().sync_split_scroll,
         ),
+        "editor.pasteImageObsidianEmbed" => (
+            s.editor_paste_obsidian_embed != d.editor_paste_obsidian_embed,
+            bool_toggle(
+                meta.id,
+                s.editor_paste_obsidian_embed,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| {
+                        s.editor_paste_obsidian_embed = !s.editor_paste_obsidian_embed;
+                    });
+                }),
+            )
+            .into_any_element(),
+            |s| {
+                s.editor_paste_obsidian_embed =
+                    VmdSettings::default().editor_paste_obsidian_embed
+            },
+        ),
         "mermaid.themePreset" => {
             let opts: Vec<(MermaidPreset, &'static str)> = MermaidPreset::ALL
                 .iter()
@@ -1673,6 +1699,7 @@ fn count_modified(s: &VmdSettings, d: &VmdSettings) -> usize {
         s.editor_line_numbers != d.editor_line_numbers,
         s.editor_show_whitespaces != d.editor_show_whitespaces,
         s.sync_split_scroll != d.sync_split_scroll,
+        s.editor_paste_obsidian_embed != d.editor_paste_obsidian_embed,
         s.mermaid_preset != d.mermaid_preset,
         s.mermaid_scale_tenths != d.mermaid_scale_tenths,
         s.frontmatter_expanded != d.frontmatter_expanded,

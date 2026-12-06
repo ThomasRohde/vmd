@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::input::{Editor, Escape as InputEscape, InputEvent, InputState};
@@ -17,6 +19,10 @@ use crate::diagrams::{
 };
 use crate::dialects::obsidian::{
     BacklinkEntry, VaultIndex, VaultTagRow, collect_backlinks, collect_vault_tags,
+};
+use crate::editor_tools::{
+    CompletionSnapshot, VmdCompletionProvider, format_link_selection, format_pasted_image_markdown,
+    format_wrapped_selection, toggle_checkbox_on_cursor_line,
 };
 use crate::ipc::{
     IncomingIpcCommand, IpcRequest, IpcResponse, LiveSidecarStatus, LiveTabInfo,
@@ -71,6 +77,12 @@ actions!(
         NavBackAction,
         NavForwardAction,
         ToggleBookmarkAction,
+        FormatBoldAction,
+        FormatItalicAction,
+        FormatLinkAction,
+        FormatCodeAction,
+        ToggleTaskLineAction,
+        PasteImageAction,
         ToggleThemeAction,
         OpenSettingsAction,
         OpenCommandPalette,
@@ -234,6 +246,7 @@ pub struct VmdApp {
     pub active_backlinks: Vec<BacklinkEntry>,
     pub vault_tags: Vec<VaultTagRow>,
     pub expanded_tags: HashSet<String>,
+    pub completion_snapshot: Arc<RwLock<CompletionSnapshot>>,
     pub pending_create_note: Option<(String, PathBuf)>,
 
     // VS Code-style Auto-Updater State
@@ -352,6 +365,7 @@ impl VmdApp {
             active_backlinks: Vec::new(),
             vault_tags: Vec::new(),
             expanded_tags: HashSet::new(),
+            completion_snapshot: Arc::new(RwLock::new(CompletionSnapshot::default())),
             pending_create_note: None,
             update_state: UpdateState::Idle,
             _update_scheduler_task: None,
@@ -1841,8 +1855,12 @@ impl VmdApp {
         let tab_id = tab.id;
         let had_sub = tab.editor_subscription.is_some();
         let editor = tab.ensure_editor(&settings_snapshot, window, cx);
-
         if !had_sub {
+            let snap = self.completion_snapshot.clone();
+            editor.update(cx, |state, _| {
+                state.lsp_mut().completion_provider =
+                    Some(Rc::new(VmdCompletionProvider { snapshot: snap }));
+            });
             let sub = cx.subscribe_in(&editor, window, move |this, editor, event, _window, cx| {
                 if matches!(event, InputEvent::Change) {
                     let Some(pos) = this.tabs.iter().position(|t| t.id == tab_id) else {
@@ -2540,6 +2558,10 @@ impl VmdApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let snap = CompletionSnapshot::from_vault(Some(&vault_index), &tags);
+                if let Ok(mut guard) = this.completion_snapshot.write() {
+                    *guard = snap;
+                }
                 this.vault_index = Some(vault_index);
                 this.active_backlinks = backlinks;
                 this.vault_tags = tags;
@@ -2643,6 +2665,122 @@ impl VmdApp {
                 snapshot.save();
             })
             .detach();
+    }
+
+    // ========================================================================
+    // Editor Formatting Hotkeys & Clipboard Image Paste (Milestone 3)
+    // ========================================================================
+
+    pub fn apply_editor_wrap(
+        &mut self,
+        prefix: &str,
+        suffix: &str,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.active_tab().and_then(|t| t.editor.clone()) else {
+            return;
+        };
+        editor.update(cx, |state, cx| {
+            let range = state.selected_range();
+            let full = state.value().to_string();
+            let start = range.start.min(full.len());
+            let end = range.end.min(full.len()).max(start);
+            let selected = &full[start..end];
+            let replacement = format_wrapped_selection(selected, prefix, suffix, placeholder);
+            state.replace(replacement, window, cx);
+        });
+    }
+
+    pub fn apply_editor_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_tab().and_then(|t| t.editor.clone()) else {
+            return;
+        };
+        editor.update(cx, |state, cx| {
+            let range = state.selected_range();
+            let full = state.value().to_string();
+            let start = range.start.min(full.len());
+            let end = range.end.min(full.len()).max(start);
+            let replacement = format_link_selection(&full[start..end]);
+            state.replace(replacement, window, cx);
+        });
+    }
+
+    pub fn toggle_editor_task_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_idx) = self.active_tab_index else {
+            return;
+        };
+        let Some(editor) = self.tabs.get(tab_idx).and_then(|t| t.editor.clone()) else {
+            return;
+        };
+        let (updated, _new_cursor) = {
+            let st = editor.read(cx);
+            toggle_checkbox_on_cursor_line(st.value().as_ref(), st.cursor())
+        };
+        let opts = self.settings.dialect_options();
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            tab.update_content_and_reparse_with_options(updated, opts);
+            tab.sync_editor_value(window, cx);
+        }
+        if self.auto_save && self.tabs.get(tab_idx).is_some_and(|t| t.path.is_some()) {
+            self.schedule_autosave(cx);
+        }
+        cx.notify();
+    }
+
+    /// Reads a PNG/DIB screenshot from the Windows clipboard, saves it into `<note_dir>/assets/`,
+    /// and inserts the Markdown image embed at the active editor caret. Returns `true` if handled.
+    pub fn try_paste_clipboard_image(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let png_bytes = match crate::clipboard_img::read_clipboard_image_png() {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return false,
+            Err(err) => {
+                self.set_status(format!("Image paste failed: {err}"), cx);
+                return false;
+            }
+        };
+
+        let Some(base_dir) = self
+            .active_tab()
+            .and_then(|t| t.path.as_ref())
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| self.explorer.root.clone())
+        else {
+            self.set_status("Save this note or open a folder before pasting images", cx);
+            return true;
+        };
+
+        let saved_path = match crate::clipboard_img::save_pasted_png(&base_dir, &png_bytes) {
+            Ok(p) => p,
+            Err(err) => {
+                self.set_status(err, cx);
+                return true;
+            }
+        };
+
+        let md_snippet = format_pasted_image_markdown(
+            &saved_path,
+            &base_dir,
+            self.settings.editor_paste_obsidian_embed,
+        );
+
+        if let Some(tab) = self.active_tab()
+            && matches!(tab.mode, ViewMode::View)
+        {
+            self.set_view_mode(ViewMode::Split, window, cx);
+        }
+
+        if let Some(editor) = self.active_tab().and_then(|t| t.editor.clone()) {
+            editor.update(cx, |state, cx| {
+                state.replace(md_snippet.clone(), window, cx);
+            });
+        }
+        self.explorer.refresh();
+        self.refresh_vault_and_backlinks(cx);
+        self.set_status(format!("Pasted image -> {md_snippet}"), cx);
+        true
     }
 
     pub fn reparse_all_tabs_with_current_dialects(&mut self, cx: &mut Context<Self>) {
@@ -2800,6 +2938,11 @@ impl VmdApp {
             PaletteActionKind::NavBack => self.navigate_back(window, cx),
             PaletteActionKind::NavForward => self.navigate_forward(window, cx),
             PaletteActionKind::ToggleBookmark => self.toggle_active_bookmark(cx),
+            PaletteActionKind::PasteClipboardImage => {
+                if !self.try_paste_clipboard_image(window, cx) {
+                    self.set_status("No image found on clipboard", cx);
+                }
+            }
             PaletteActionKind::OpenShowcase => self.open_builtin_showcase(window, cx),
             PaletteActionKind::CheckForUpdates => self.handle_update_action(window, cx),
             PaletteActionKind::OpenReleaseNotes => self.open_release_notes(cx),
@@ -3757,6 +3900,62 @@ impl VmdApp {
         self.toggle_active_bookmark(cx);
     }
 
+    fn on_format_bold(
+        &mut self,
+        _: &FormatBoldAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_editor_wrap("**", "**", "bold", window, cx);
+    }
+
+    fn on_format_italic(
+        &mut self,
+        _: &FormatItalicAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_editor_wrap("*", "*", "italic", window, cx);
+    }
+
+    fn on_format_link(
+        &mut self,
+        _: &FormatLinkAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_editor_link(window, cx);
+    }
+
+    fn on_format_code(
+        &mut self,
+        _: &FormatCodeAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_editor_wrap("`", "`", "code", window, cx);
+    }
+
+    fn on_toggle_task_line(
+        &mut self,
+        _: &ToggleTaskLineAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_editor_task_line(window, cx);
+    }
+
+    fn on_paste_image(
+        &mut self,
+        _: &PasteImageAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.try_paste_clipboard_image(window, cx) {
+            self.set_status("No image found on clipboard", cx);
+        }
+    }
+
     fn on_toggle_theme(
         &mut self,
         _: &ToggleThemeAction,
@@ -4073,7 +4272,9 @@ impl Render for VmdApp {
                 }
                 ViewMode::Edit => {
                     if let Some(editor) = &tab.editor {
+                        let app_weak = cx.entity().downgrade();
                         div()
+                            .key_context("VmdEditor")
                             .size_full()
                             .bg(palette.editor_bg)
                             .child(
@@ -4081,7 +4282,17 @@ impl Render for VmdApp {
                                     .bordered(false)
                                     .appearance(false)
                                     .h_full()
-                                    .w_full(),
+                                    .w_full()
+                                    .on_paste(move |clip, window, cx| {
+                                        if clip.text().is_some_and(|t| !t.is_empty()) {
+                                            return false;
+                                        }
+                                        app_weak
+                                            .update(cx, |this, cx| {
+                                                this.try_paste_clipboard_image(window, cx)
+                                            })
+                                            .unwrap_or(false)
+                                    }),
                             )
                             .into_any_element()
                     } else {
@@ -4090,7 +4301,9 @@ impl Render for VmdApp {
                 }
                 ViewMode::Split => {
                     let editor_el: AnyElement = if let Some(editor) = &tab.editor {
+                        let app_weak = cx.entity().downgrade();
                         div()
+                            .key_context("VmdEditor")
                             .size_full()
                             .bg(palette.editor_bg)
                             .child(
@@ -4098,7 +4311,17 @@ impl Render for VmdApp {
                                     .bordered(false)
                                     .appearance(false)
                                     .h_full()
-                                    .w_full(),
+                                    .w_full()
+                                    .on_paste(move |clip, window, cx| {
+                                        if clip.text().is_some_and(|t| !t.is_empty()) {
+                                            return false;
+                                        }
+                                        app_weak
+                                            .update(cx, |this, cx| {
+                                                this.try_paste_clipboard_image(window, cx)
+                                            })
+                                            .unwrap_or(false)
+                                    }),
                             )
                             .into_any_element()
                     } else {
@@ -4420,6 +4643,12 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_nav_back))
             .on_action(cx.listener(Self::on_nav_forward))
             .on_action(cx.listener(Self::on_toggle_bookmark))
+            .on_action(cx.listener(Self::on_format_bold))
+            .on_action(cx.listener(Self::on_format_italic))
+            .on_action(cx.listener(Self::on_format_link))
+            .on_action(cx.listener(Self::on_format_code))
+            .on_action(cx.listener(Self::on_toggle_task_line))
+            .on_action(cx.listener(Self::on_paste_image))
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_command_palette))
@@ -4505,6 +4734,19 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("alt-right", NavForwardAction, None),
         KeyBinding::new("ctrl-d", ToggleBookmarkAction, None),
         KeyBinding::new("cmd-d", ToggleBookmarkAction, None),
+        // Markdown formatting hotkeys (active when Markdown editor has focus)
+        KeyBinding::new("ctrl-b", FormatBoldAction, Some("VmdEditor")),
+        KeyBinding::new("cmd-b", FormatBoldAction, Some("VmdEditor")),
+        KeyBinding::new("ctrl-i", FormatItalicAction, Some("VmdEditor")),
+        KeyBinding::new("cmd-i", FormatItalicAction, Some("VmdEditor")),
+        KeyBinding::new("ctrl-k", FormatLinkAction, Some("VmdEditor")),
+        KeyBinding::new("cmd-k", FormatLinkAction, Some("VmdEditor")),
+        KeyBinding::new("ctrl-shift-k", FormatCodeAction, Some("VmdEditor")),
+        KeyBinding::new("cmd-shift-k", FormatCodeAction, Some("VmdEditor")),
+        KeyBinding::new("ctrl-shift-x", ToggleTaskLineAction, Some("VmdEditor")),
+        KeyBinding::new("cmd-shift-x", ToggleTaskLineAction, Some("VmdEditor")),
+        KeyBinding::new("ctrl-shift-v", PasteImageAction, None),
+        KeyBinding::new("cmd-shift-v", PasteImageAction, None),
         KeyBinding::new("ctrl-shift-t", ToggleThemeAction, None),
         KeyBinding::new("ctrl-,", OpenSettingsAction, None),
         KeyBinding::new("cmd-,", OpenSettingsAction, None),

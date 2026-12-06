@@ -45,6 +45,7 @@ pub enum PaletteActionKind {
     NavBack,
     NavForward,
     ToggleBookmark,
+    PasteClipboardImage,
     OpenShowcase,
     CheckForUpdates,
     OpenReleaseNotes,
@@ -414,6 +415,13 @@ fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
             detail: Some("Pin or unpin the active note in the Explorer Bookmarks section".to_string()),
             shortcut: Some("Ctrl+D"),
             action: PaletteActionKind::ToggleBookmark,
+        },
+        PaletteItem {
+            icon: IconName::FileText,
+            title: "Editor: Paste Image from Clipboard".to_string(),
+            detail: Some("Save clipboard screenshot to assets/ and insert Markdown image link".to_string()),
+            shortcut: Some("Ctrl+Shift+V"),
+            action: PaletteActionKind::PasteClipboardImage,
         },
         PaletteItem {
             icon: IconName::Close,

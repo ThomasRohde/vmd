@@ -105,6 +105,7 @@ pub struct VmdSettings {
     pub editor_line_numbers: bool,
     pub editor_show_whitespaces: bool,
     pub sync_split_scroll: bool,
+    pub editor_paste_obsidian_embed: bool,
 
     // Markdown & Diagrams
     pub mermaid_preset: MermaidPreset,
@@ -152,6 +153,7 @@ impl Default for VmdSettings {
             editor_line_numbers: true,
             editor_show_whitespaces: false,
             sync_split_scroll: true,
+            editor_paste_obsidian_embed: false,
 
             mermaid_preset: MermaidPreset::Studio,
             mermaid_scale_tenths: 20, // 2.0x HiDPI
