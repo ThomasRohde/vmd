@@ -39,6 +39,9 @@ use crate::updater::{
     GITHUB_RELEASES_PAGE, ReleaseUpdateInfo, UpdateState, check_for_updates_blocking,
     download_and_verify_update_blocking, spawn_silent_update_and_relaunch,
 };
+use crate::ui::graph::{
+    GraphScope, VaultGraphLayout, build_vault_graph_layout, render_graph_surface,
+};
 use crate::ui::palette::{PaletteActionKind, PaletteMode, build_palette_items, render_palette_modal};
 use crate::ui::settings::render_settings_surface;
 use crate::ui::sidebar::{
@@ -86,6 +89,7 @@ actions!(
         PasteImageAction,
         OpenDailyNoteAction,
         InsertTemplateAction,
+        OpenGraphViewAction,
         ToggleThemeAction,
         OpenSettingsAction,
         OpenCommandPalette,
@@ -258,6 +262,18 @@ pub struct VmdApp {
     pub frontmatter_add_input: Option<Entity<InputState>>,
     frontmatter_add_sub: Option<Subscription>,
 
+    // Interactive GPU Vault Graph View (Milestone 5)
+    pub graph_open: bool,
+    pub vault_graph: Option<VaultGraphLayout>,
+    pub graph_scope: GraphScope,
+    pub graph_hide_orphans: bool,
+    pub graph_zoom: f32,
+    pub graph_pan: (f32, f32),
+    pub graph_drag_start: Option<(Point<Pixels>, (f32, f32))>,
+    pub graph_hovered_node: Option<usize>,
+    pub graph_filter_input: Option<Entity<InputState>>,
+    graph_filter_sub: Option<Subscription>,
+
     // VS Code-style Auto-Updater State
     pub update_state: UpdateState,
     _update_scheduler_task: Option<Task<()>>,
@@ -380,6 +396,16 @@ impl VmdApp {
             frontmatter_add_open: false,
             frontmatter_add_input: None,
             frontmatter_add_sub: None,
+            graph_open: false,
+            vault_graph: None,
+            graph_scope: GraphScope::Global,
+            graph_hide_orphans: false,
+            graph_zoom: 1.0,
+            graph_pan: (0.0, 0.0),
+            graph_drag_start: None,
+            graph_hovered_node: None,
+            graph_filter_input: None,
+            graph_filter_sub: None,
             update_state: UpdateState::Idle,
             _update_scheduler_task: None,
             explorer_context_menu_enabled: false,
@@ -1126,6 +1152,7 @@ impl VmdApp {
             self.nav_history.push(norm.clone(), None);
         }
         self.settings_open = false;
+        self.graph_open = false;
         self.palette_mode = None;
         self.review_draft = None;
         if matches!(default_mode, ViewMode::Edit | ViewMode::Split) {
@@ -1200,6 +1227,7 @@ impl VmdApp {
         self.tab_context_menu = None;
         if idx < self.tabs.len() {
             self.settings_open = false;
+            self.graph_open = false;
             self.review_draft = None;
             self.active_tab_index = Some(idx);
             self.last_synced_editor_scroll_y = None;
@@ -2807,6 +2835,49 @@ impl VmdApp {
     }
 
     // ========================================================================
+    // Interactive GPU Vault Graph View (Milestone 5)
+    // ========================================================================
+
+    pub fn toggle_graph_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.graph_open = !self.graph_open;
+        if self.graph_open {
+            self.settings_open = false;
+            if self.graph_filter_input.is_none() {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter notes…"));
+                let sub = cx.subscribe_in(&input, window, |_this, _, event, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                });
+                self.graph_filter_input = Some(input);
+                self.graph_filter_sub = Some(sub);
+            }
+            self.refresh_vault_graph(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_vault_graph(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.default_vault_dir() else {
+            self.vault_graph = Some(VaultGraphLayout::default());
+            cx.notify();
+            return;
+        };
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let layout = bg
+                .spawn(async move { build_vault_graph_layout(&root) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.vault_graph = Some(layout);
+                this.graph_hovered_node = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ========================================================================
     // Back / Forward Navigation, Bookmarks & Tag Tree Expansion
     // ========================================================================
 
@@ -3193,6 +3264,9 @@ impl VmdApp {
             }
             PaletteActionKind::AddFrontmatterProperty => {
                 self.start_add_frontmatter_property(window, cx);
+            }
+            PaletteActionKind::ToggleGraphView => {
+                self.toggle_graph_view(window, cx);
             }
             PaletteActionKind::OpenShowcase => self.open_builtin_showcase(window, cx),
             PaletteActionKind::CheckForUpdates => self.handle_update_action(window, cx),
@@ -4225,6 +4299,15 @@ impl VmdApp {
         self.open_palette(PaletteMode::Templates, "", window, cx);
     }
 
+    fn on_open_graph_view(
+        &mut self,
+        _: &OpenGraphViewAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_graph_view(window, cx);
+    }
+
     fn on_toggle_theme(
         &mut self,
         _: &ToggleThemeAction,
@@ -4415,6 +4498,12 @@ impl VmdApp {
             cx.notify();
             return;
         }
+        if self.graph_open {
+            self.graph_open = false;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
         if self.settings.esc_minimizes_to_tray {
             self.minimize_to_tray(window, cx);
         }
@@ -4524,13 +4613,18 @@ impl Render for VmdApp {
         self.sync_split_scroll(cx);
         let palette = VmdPalette::for_mode(self.dark_mode);
 
+        let viewport = window.viewport_size();
         let show_conflict = !self.settings_open
+            && !self.graph_open
             && self.active_tab().is_some_and(|t| t.disk_conflict);
-        let show_create_note = !self.settings_open && self.pending_create_note.is_some();
+        let show_create_note =
+            !self.settings_open && !self.graph_open && self.pending_create_note.is_some();
         let show_breadcrumbs = !self.settings_open
+            && !self.graph_open
             && self.settings.show_breadcrumbs
             && self.active_tab().is_some();
         let show_find = !self.settings_open
+            && !self.graph_open
             && self.find_open
             && self
                 .active_tab()
@@ -4538,6 +4632,8 @@ impl Render for VmdApp {
 
         let main_surface: AnyElement = if self.settings_open {
             render_settings_surface(self, &palette, cx).into_any_element()
+        } else if self.graph_open {
+            render_graph_surface(self, &palette, viewport, cx).into_any_element()
         } else if let Some(tab) = self.active_tab() {
             match tab.mode {
                 ViewMode::View => {
@@ -4892,7 +4988,6 @@ impl Render for VmdApp {
         let show_lightbox = self.lightbox.is_some();
         let show_tab_menu = self.tab_context_menu.is_some();
         let show_explorer_menu = self.explorer_context_menu.is_some();
-        let viewport = window.viewport_size();
 
         div()
             .id("vmd-root")
@@ -4924,6 +5019,7 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_paste_image))
             .on_action(cx.listener(Self::on_open_daily_note))
             .on_action(cx.listener(Self::on_insert_template))
+            .on_action(cx.listener(Self::on_open_graph_view))
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_command_palette))
@@ -5026,6 +5122,8 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-d", OpenDailyNoteAction, None),
         KeyBinding::new("ctrl-shift-i", InsertTemplateAction, None),
         KeyBinding::new("cmd-shift-i", InsertTemplateAction, None),
+        KeyBinding::new("ctrl-shift-g", OpenGraphViewAction, None),
+        KeyBinding::new("cmd-shift-g", OpenGraphViewAction, None),
         KeyBinding::new("ctrl-shift-t", ToggleThemeAction, None),
         KeyBinding::new("ctrl-,", OpenSettingsAction, None),
         KeyBinding::new("cmd-,", OpenSettingsAction, None),

@@ -52,6 +52,7 @@ pub enum PaletteActionKind {
     InsertTemplateFile(PathBuf),
     CreateStarterTemplate,
     AddFrontmatterProperty,
+    ToggleGraphView,
     OpenShowcase,
     CheckForUpdates,
     OpenReleaseNotes,
@@ -498,6 +499,13 @@ fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
             detail: Some("Insert or update a key: value property at the top of the active note".to_string()),
             shortcut: None,
             action: PaletteActionKind::AddFrontmatterProperty,
+        },
+        PaletteItem {
+            icon: IconName::Network,
+            title: "Graph: Open Interactive Vault Graph View".to_string(),
+            detail: Some("GPU-rendered force-directed knowledge graph with pan, zoom & local hop filters".to_string()),
+            shortcut: Some("Ctrl+Shift+G"),
+            action: PaletteActionKind::ToggleGraphView,
         },
         PaletteItem {
             icon: IconName::Close,

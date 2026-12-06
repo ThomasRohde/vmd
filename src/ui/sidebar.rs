@@ -8,7 +8,8 @@ use gpui_kit::*;
 
 use crate::app::{
     CopyReviewPrompt, ExplorerPromptKind, NewVaultNoteAction, OpenFileAction, OpenFolderAction,
-    OpenSettingsAction, OpenWorkspaceSearch, SidebarTab, ToggleSidebar, ToggleThemeAction, VmdApp,
+    OpenGraphViewAction, OpenSettingsAction, OpenWorkspaceSearch, SidebarTab, ToggleSidebar,
+    ToggleThemeAction, VmdApp,
 };
 use crate::state::paths_equal;
 use crate::ui::{VmdPalette, tip, tip_action};
@@ -93,6 +94,17 @@ pub fn render_activity_bar(
                     }),
                     cx.listener(|this, _, window, cx| {
                         this.toggle_sidebar_tab(SidebarTab::TasksAndReview, window, cx);
+                    }),
+                ))
+                .child(activity_button(
+                    "activity-vault-graph",
+                    IconName::Network,
+                    app.graph_open,
+                    None,
+                    palette,
+                    tip_action("Interactive Vault Graph View", OpenGraphViewAction),
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_graph_view(window, cx);
                     }),
                 ))
                 .child(div().h(px(8.)))
