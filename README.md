@@ -77,7 +77,7 @@ cargo test --bin vmd
 # Build optimized release binaries (vmd.exe + vmd-cli.exe)
 cargo build --release --bins
 
-# Package Windows installer (outputs dist/VMD-Setup-<version>-x64.exe and cleans target/)
+# Package Windows installer (outputs dist/VMD-Setup-<version>-x64.exe + SHA256SUMS.txt; pass -CleanTarget to wipe target/)
 .\installer\build-installer.ps1
 ```
 

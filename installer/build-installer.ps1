@@ -1,7 +1,7 @@
 param(
     [string]$Version,
     [switch]$SkipCargoBuild,
-    [switch]$KeepBuildArtifacts
+    [switch]$CleanTarget
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,6 +21,9 @@ try {
     if (-not $SkipCargoBuild) {
         Write-Host "Building VMD v$Version release binaries..." -ForegroundColor Cyan
         cargo build --release --bins
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build failed with exit code $LASTEXITCODE"
+        }
     }
 
     if (-not (Test-Path "target\release\vmd.exe") -or -not (Test-Path "target\release\vmd-cli.exe")) {
@@ -41,10 +44,26 @@ try {
     }
 
     $out = Get-Item "dist\VMD-Setup-$Version-x64.exe"
-    Write-Host "Built installer: $($out.FullName) ($([math]::Round($out.Length / 1MB, 2)) MB)" -ForegroundColor Green
 
-    if (-not $KeepBuildArtifacts -and (Test-Path "target")) {
-        Write-Host "Cleaning temporary Cargo build artifacts (target/)..." -ForegroundColor Cyan
+    # Remove superseded installers in dist/ while keeping the freshly built version
+    Get-ChildItem "dist" -Filter "VMD-Setup-*.exe" |
+        Where-Object { $_.Name -ne $out.Name } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+
+    # Write UTF-8 (no BOM) SHA256SUMS.txt matching VMD's built-in auto-updater format
+    $hash = (Get-FileHash -Path $out.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sumsPath = Join-Path $RepoRoot "dist\SHA256SUMS.txt"
+    [System.IO.File]::WriteAllText(
+        $sumsPath,
+        "$hash  $($out.Name)`n",
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+
+    Write-Host "Built installer: $($out.FullName) ($([math]::Round($out.Length / 1MB, 2)) MB)" -ForegroundColor Green
+    Write-Host "SHA-256:         $hash" -ForegroundColor Green
+
+    if ($CleanTarget -and (Test-Path "target")) {
+        Write-Host "Cleaning Cargo build artifacts (target/)..." -ForegroundColor Cyan
         Remove-Item -Recurse -Force "target"
         Write-Host "Cleaned target/ successfully." -ForegroundColor Green
     }

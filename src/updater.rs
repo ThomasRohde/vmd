@@ -250,8 +250,9 @@ pub fn parse_expected_sha256(sums_text: &str, file_name: &str) -> Option<String>
     None
 }
 
-/// Spawns a detached helper that waits for the current VMD PID to exit, runs the NSIS
-/// installer silently (`/S`), cleans up the temporary installer, and relaunches VMD.
+/// Spawns a detached helper script that waits for the current VMD PID to exit, runs the NSIS
+/// installer silently (`/S`), logs diagnostics to `%TEMP%\vmd-updates\update.log`, cleans up
+/// temporary files, and relaunches VMD.
 pub fn spawn_silent_update_and_relaunch(installer_path: &Path, relaunch: bool) -> Result<(), String> {
     if !installer_path.is_file() {
         return Err(format!(
@@ -262,24 +263,25 @@ pub fn spawn_silent_update_and_relaunch(installer_path: &Path, relaunch: bool) -
 
     let pid = std::process::id();
     let target_vmd_exe = resolve_installed_vmd_exe();
-    let inst_escaped = installer_path.to_string_lossy().replace('\'', "''");
-    let exe_escaped = target_vmd_exe.to_string_lossy().replace('\'', "''");
+    let script_dir = installer_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::temp_dir().join("vmd-updates"));
+    std::fs::create_dir_all(&script_dir)
+        .map_err(|e| format!("failed to prepare update helper directory: {e}"))?;
 
-    let relaunch_stmt = if relaunch {
-        format!(
-            "if (Test-Path -LiteralPath '{exe_escaped}') {{ Start-Process -FilePath '{exe_escaped}' }}"
-        )
-    } else {
-        String::new()
-    };
-
-    let ps_script = format!(
-        "Wait-Process -Id {pid} -Timeout 8 -ErrorAction SilentlyContinue; \
-         Start-Sleep -Milliseconds 250; \
-         $p = Start-Process -FilePath '{inst_escaped}' -ArgumentList '/S' -Wait -PassThru; \
-         Remove-Item -LiteralPath '{inst_escaped}' -Force -ErrorAction SilentlyContinue; \
-         {relaunch_stmt}"
+    let script_path = script_dir.join("apply-update.ps1");
+    let log_path = script_dir.join("update.log");
+    let ps_script = build_update_helper_script(
+        pid,
+        installer_path,
+        &target_vmd_exe,
+        &log_path,
+        &script_path,
+        relaunch,
     );
+    std::fs::write(&script_path, ps_script)
+        .map_err(|e| format!("failed to write update helper script: {e}"))?;
 
     let mut cmd = Command::new("powershell.exe");
     cmd.args([
@@ -289,21 +291,72 @@ pub fn spawn_silent_update_and_relaunch(installer_path: &Path, relaunch: bool) -
         "Bypass",
         "-WindowStyle",
         "Hidden",
-        "-Command",
-        &ps_script,
-    ]);
+        "-File",
+    ])
+    .arg(&script_path)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // Note: Win32 forbids combining CREATE_NO_WINDOW with DETACHED_PROCESS.
+        // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP cleanly detaches from the parent
+        // without creating a visible console window.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
 
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("failed to launch silent updater: {e}"))
+}
+
+fn build_update_helper_script(
+    parent_pid: u32,
+    installer_path: &Path,
+    target_vmd_exe: &Path,
+    log_path: &Path,
+    script_path: &Path,
+    relaunch: bool,
+) -> String {
+    let inst_escaped = installer_path.to_string_lossy().replace('\'', "''");
+    let exe_escaped = target_vmd_exe.to_string_lossy().replace('\'', "''");
+    let log_escaped = log_path.to_string_lossy().replace('\'', "''");
+    let script_escaped = script_path.to_string_lossy().replace('\'', "''");
+
+    let relaunch_block = if relaunch {
+        format!(
+            "if (Test-Path -LiteralPath '{exe_escaped}') {{\n\
+             \x20   Log 'Relaunching updated VMD'\n\
+             \x20   Start-Process -FilePath '{exe_escaped}'\n\
+             }}\n"
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        "$ErrorActionPreference = 'Continue'\n\
+         $log = '{log_escaped}'\n\
+         function Log($msg) {{ Add-Content -LiteralPath $log -Value \"$(Get-Date -Format o) $msg\" -ErrorAction SilentlyContinue }}\n\
+         Log 'Updater helper started (waiting for PID {parent_pid})'\n\
+         for ($i = 0; $i -lt 40; $i++) {{\n\
+         \x20   if (-not (Get-Process -Id {parent_pid} -ErrorAction SilentlyContinue)) {{ break }}\n\
+         \x20   Start-Sleep -Milliseconds 250\n\
+         }}\n\
+         Start-Sleep -Milliseconds 350\n\
+         Log 'Running silent installer: {inst_escaped}'\n\
+         $p = Start-Process -FilePath '{inst_escaped}' -ArgumentList '/S' -Wait -PassThru\n\
+         Log \"Installer exited with code $($p.ExitCode)\"\n\
+         if ($p.ExitCode -eq 0) {{\n\
+         \x20   Remove-Item -LiteralPath '{inst_escaped}' -Force -ErrorAction SilentlyContinue\n\
+         }}\n\
+         {relaunch_block}\
+         Remove-Item -LiteralPath '{script_escaped}' -Force -ErrorAction SilentlyContinue\n"
+    )
 }
 
 fn resolve_installed_vmd_exe() -> PathBuf {
@@ -643,5 +696,21 @@ mod tests {
             parse_expected_sha256(sums, "VMD-Setup-0.2.0-x64.exe").as_deref(),
             Some("9826d5bd56bb91e256d30f70e62263620d44752def0215fcb14dc481ec0924a5")
         );
+    }
+
+    #[test]
+    fn builds_safe_detached_update_helper_script() {
+        let script = build_update_helper_script(
+            4242,
+            Path::new(r"C:\Temp\vmd-updates\VMD-Setup-0.3.1-x64.exe"),
+            Path::new(r"C:\Users\O'Brien\AppData\Local\Programs\VMD\vmd.exe"),
+            Path::new(r"C:\Temp\vmd-updates\update.log"),
+            Path::new(r"C:\Temp\vmd-updates\apply-update.ps1"),
+            true,
+        );
+        assert!(script.contains("Get-Process -Id 4242"));
+        assert!(script.contains("O''Brien"));
+        assert!(script.contains("-ArgumentList '/S' -Wait -PassThru"));
+        assert!(script.contains("Start-Process -FilePath 'C:\\Users\\O''Brien"));
     }
 }

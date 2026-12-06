@@ -69,11 +69,12 @@ Section "!VMD Application (required)" SecCore
     SectionIn RO
 
     ; Gracefully close any running VMD instance (including minimized-to-tray) before overwriting
+    ; Avoid /T (tree kill) so an auto-updater helper spawned by VMD is never terminated.
     DetailPrint "Closing running VMD instances..."
-    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${APP_EXE} /T'
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${APP_EXE}'
     Pop $0
     Sleep 500
-    nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE} /T'
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE}'
     Pop $0
     Sleep 300
 
