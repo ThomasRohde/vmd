@@ -4948,54 +4948,62 @@ impl Render for VmdApp {
                             ),
                     )
                     // VS Code-style clickable Command Center pill
+                    // Wrapper stops MouseDown propagation so Windows HTCAPTION drag does not swallow clicks.
                     .child(
                         div()
-                            .id("titlebar-command-center")
-                            .h(px(22.))
-                            .w(px(340.))
-                            .px(px(10.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.code_bg)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .cursor_pointer()
-                            .tooltip(tip_action(
-                                "Quick Open files, @headings, or >Command Palette",
-                                OpenQuickOpen,
-                            ))
-                            .hover(|s| s.border_color(palette.accent))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_palette(PaletteMode::QuickOpen, "", window, cx);
-                            }))
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
                             .child(
                                 div()
+                                    .id("titlebar-command-center")
+                                    .h(px(22.))
+                                    .w(px(340.))
+                                    .px(px(10.))
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .bg(palette.code_bg)
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .min_w_0()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .cursor_pointer()
+                                    .tooltip(tip_action(
+                                        "Quick Open files, @headings, or >Command Palette",
+                                        OpenQuickOpen,
+                                    ))
+                                    .hover(|s| s.border_color(palette.accent))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_palette(PaletteMode::QuickOpen, "", window, cx);
+                                    }))
                                     .child(
-                                        Icon::new(IconName::Search)
-                                            .size(px(12.))
-                                            .text_color(palette.fg_muted),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .min_w_0()
+                                            .child(
+                                                Icon::new(IconName::Search)
+                                                    .size(px(12.))
+                                                    .text_color(palette.fg_muted),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.fg_muted)
+                                                    .truncate()
+                                                    .child(command_center_label),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(10.))
                                             .text_color(palette.fg_muted)
-                                            .truncate()
-                                            .child(command_center_label),
+                                            .flex_shrink_0()
+                                            .child("Ctrl+P"),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(palette.fg_muted)
-                                    .flex_shrink_0()
-                                    .child("Ctrl+P"),
                             ),
                     )
                     .child(
@@ -5003,6 +5011,10 @@ impl Render for VmdApp {
                             .flex()
                             .items_center()
                             .gap(px(4.))
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
                             // Follow Agent toggle pill
                             .child(
                                 div()

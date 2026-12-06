@@ -1,6 +1,6 @@
 [package]
 name = "vmd-shell-ext"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "MIT"
 description = "Zero-dependency Windows 11 IExplorerCommand COM shell extension for VMD (Open in VMD)"

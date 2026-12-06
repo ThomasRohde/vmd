@@ -22,6 +22,18 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.0.1] - 2026-12-06
+
+### Fixed in 1.0.1
+
+- **Windows TitleBar Interactive Controls (`src/app.rs`)**: Stopped `MouseDown` propagation on interactive controls inside `TitleBar` (Command Center, Follow Agent, Pin Always-on-Top, Toggle Primary Sidebar, and Minimize to System Tray) so Windows `WindowControlArea::Drag` (`WM_NCLBUTTONDOWN(HTCAPTION)`) no longer swallows button clicks while empty titlebar space stays natively draggable.
+
+### Added in 1.0.1
+
+- **Complete VMD Application OKF v0.2 Knowledge Bundle (`docs/okf/`)**: Added an extensive 38-file, 30-concept OKF v0.2 bundle documenting every subsystem, dialect, CLI/MCP interface, build/release process, and JSON/YAML schema in VMD — strictly validated with zero broken links and zero warnings (`vmd okf validate docs/okf --strict`).
+
+---
+
 ## [1.0.0] - 2026-12-06
 
 First stable **1.0.0** release of **VMD** — introducing **first-class Open Knowledge Format (OKF v0.1 + v0.2)** support, a **typed & connected interactive GPU Vault Graph View**, a complete **Astro Documentation Manual** published on GitHub Pages (`https://thomasrohde.github.io/vmd/`), and full CLI + 16-tool MCP parity.
