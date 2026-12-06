@@ -26,6 +26,11 @@ pub struct GraphLayoutNode {
     pub rel_path: String,
     pub abs_path: PathBuf,
     pub title: String,
+    pub concept_type: Option<String>,
+    pub description: Option<String>,
+    pub okf_role: Option<String>,
+    pub status: Option<String>,
+    pub is_stale: bool,
     pub words: usize,
     pub inbound: usize,
     pub outbound: usize,
@@ -37,6 +42,13 @@ pub struct GraphLayoutNode {
 impl GraphLayoutNode {
     pub fn degree(&self) -> usize {
         self.inbound + self.outbound
+    }
+
+    pub fn is_catalog_hub(&self) -> bool {
+        matches!(
+            self.okf_role.as_deref(),
+            Some("root-index" | "area-index" | "log")
+        )
     }
 }
 
@@ -52,6 +64,8 @@ pub struct VaultGraphLayout {
     pub nodes: Vec<GraphLayoutNode>,
     pub edges: Vec<GraphLayoutEdge>,
     pub orphan_count: usize,
+    pub is_okf_bundle: bool,
+    pub type_counts: Vec<(String, usize)>,
 }
 
 /// Builds the vault graph and computes a deterministic Fruchterman-Reingold force-directed layout.
@@ -66,15 +80,26 @@ pub fn layout_from_report(root: &Path, report: &WorkspaceGraphReport) -> VaultGr
         return VaultGraphLayout::default();
     }
 
-    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n * 2);
     let mut nodes: Vec<GraphLayoutNode> = Vec::with_capacity(n);
+    let mut type_map: HashMap<String, usize> = HashMap::new();
+    let mut okf_concept_nodes = 0usize;
 
     // Deterministic golden-angle phyllotaxis initial placement so clusters converge smoothly.
     let golden_angle = 2.399_963_2_f32;
     let init_scale = (n as f32).sqrt().max(1.0) * 58.0;
 
     for (idx, node) in report.nodes.iter().enumerate() {
-        id_to_idx.insert(node.id.as_str(), idx);
+        // Index by both `node.file` (canonical edge endpoint from `build_markdown_graph`)
+        // and `node.id` (slugified fallback for synthetic reports).
+        id_to_idx.insert(node.file.as_str(), idx);
+        id_to_idx.entry(node.id.as_str()).or_insert(idx);
+
+        if let Some(t) = &node.concept_type {
+            okf_concept_nodes += 1;
+            *type_map.entry(t.clone()).or_insert(0) += 1;
+        }
+
         let r = if n == 1 {
             0.0
         } else {
@@ -94,6 +119,11 @@ pub fn layout_from_report(root: &Path, report: &WorkspaceGraphReport) -> VaultGr
             } else {
                 node.title.clone()
             },
+            concept_type: node.concept_type.clone(),
+            description: node.description.clone(),
+            okf_role: node.okf_role.clone(),
+            status: node.status.clone(),
+            is_stale: node.is_stale,
             words: node.words,
             inbound: node.inbound_links,
             outbound: node.outbound_links,
@@ -194,19 +224,26 @@ pub fn layout_from_report(root: &Path, report: &WorkspaceGraphReport) -> VaultGr
         }
     }
 
+    let mut type_counts: Vec<(String, usize)> = type_map.into_iter().collect();
+    type_counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
     VaultGraphLayout {
         nodes,
         edges,
         orphan_count: report.orphan_files.len(),
+        is_okf_bundle: okf_concept_nodes > 0 && crate::dialects::okf::is_okf_bundle_dir(root),
+        type_counts,
     }
 }
 
-/// Computes the set of visible node indices under scope, orphan filter, and search query.
+/// Computes the set of visible node indices under scope, orphan/index/type filters, and search query.
 pub fn compute_visible_nodes(
     layout: &VaultGraphLayout,
     scope: GraphScope,
     active_file: Option<&Path>,
     hide_orphans: bool,
+    hide_indexes: bool,
+    type_filter: Option<&str>,
     query: &str,
 ) -> HashSet<usize> {
     let mut visible: HashSet<usize> = match scope {
@@ -228,6 +265,19 @@ pub fn compute_visible_nodes(
         }
     };
 
+    if hide_indexes {
+        visible.retain(|&idx| !layout.nodes[idx].is_catalog_hub());
+    }
+
+    if let Some(tf) = type_filter {
+        visible.retain(|&idx| {
+            layout.nodes[idx]
+                .concept_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(tf))
+        });
+    }
+
     if hide_orphans {
         visible.retain(|&idx| layout.nodes[idx].degree() > 0);
     }
@@ -236,7 +286,14 @@ pub fn compute_visible_nodes(
     if !q.is_empty() {
         visible.retain(|&idx| {
             let n = &layout.nodes[idx];
-            n.title.to_ascii_lowercase().contains(&q) || n.rel_path.to_ascii_lowercase().contains(&q)
+            n.title.to_ascii_lowercase().contains(&q)
+                || n.rel_path.to_ascii_lowercase().contains(&q)
+                || n.concept_type
+                    .as_deref()
+                    .is_some_and(|t| t.to_ascii_lowercase().contains(&q))
+                || n.description
+                    .as_deref()
+                    .is_some_and(|d| d.to_ascii_lowercase().contains(&q))
         });
     }
 
@@ -284,14 +341,31 @@ pub fn render_graph_surface(
     let active_path = app.active_tab().and_then(|t| t.path.clone());
     let scope = app.graph_scope;
     let hide_orphans = app.graph_hide_orphans;
+    let hide_indexes = app.graph_hide_indexes;
+    let type_filter = app.graph_type_filter.clone();
     let zoom = app.graph_zoom;
     let (pan_x, pan_y) = app.graph_pan;
     let hovered = app.graph_hovered_node;
 
     let layout = app.vault_graph.clone();
+    let is_okf_graph = layout.as_ref().is_some_and(|l| l.is_okf_bundle);
+    let type_counts: Vec<(String, usize)> = layout
+        .as_ref()
+        .map(|l| l.type_counts.clone())
+        .unwrap_or_default();
     let visible_set = layout
         .as_ref()
-        .map(|l| compute_visible_nodes(l, scope, active_path.as_deref(), hide_orphans, &query))
+        .map(|l| {
+            compute_visible_nodes(
+                l,
+                scope,
+                active_path.as_deref(),
+                hide_orphans,
+                hide_indexes,
+                type_filter.as_deref(),
+                &query,
+            )
+        })
         .unwrap_or_default();
 
     let total_nodes = layout.as_ref().map_or(0, |l| l.nodes.len());
@@ -406,19 +480,58 @@ pub fn render_graph_surface(
             let box_w = 136.0_f32;
             let node_idx = node.index;
             let open_path = node.abs_path.clone();
-            let tooltip_text = format!(
-                "{}\n{} · {} words · {} in / {} out",
-                node.title, node.rel_path, node.words, node.inbound, node.outbound
-            );
+            let mut tooltip_lines = vec![match &node.concept_type {
+                Some(ct) => format!("{} [{}]", node.title, ct),
+                None => node.title.clone(),
+            }];
+            if let Some(desc) = &node.description {
+                let short: String = desc.chars().take(120).collect();
+                tooltip_lines.push(short);
+            }
+            let mut flags = Vec::new();
+            if node.is_stale {
+                flags.push("STALE");
+            }
+            if node.status.as_deref() == Some("deprecated") {
+                flags.push("DEPRECATED");
+            }
+            let flag_suffix = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", flags.join(" · "))
+            };
+            tooltip_lines.push(format!(
+                "{} · {} words · {} in / {} out{flag_suffix}",
+                node.rel_path, node.words, node.inbound, node.outbound
+            ));
+            let tooltip_text = tooltip_lines.join("\n");
 
-            let dot_bg = if is_active || is_hovered {
+            let dot_bg: Hsla = if is_active || is_hovered {
                 palette.accent
             } else if is_neighbor {
                 palette.success
+            } else if let Some(ct) = &node.concept_type {
+                rgb(crate::dialects::okf::okf_type_color_hex(ct)).into()
+            } else if node.is_catalog_hub() {
+                if palette.dark {
+                    rgb(0x94A3B8).into()
+                } else {
+                    rgb(0x64748B).into()
+                }
             } else if node.degree() == 0 {
                 palette.fg_muted
             } else {
                 palette.link
+            };
+
+            let node_border_color: Hsla = if is_active || is_hovered {
+                rgb(0xffffff).into()
+            } else if node.status.as_deref() == Some("deprecated") {
+                palette.danger
+            } else if node.is_stale {
+                rgb(0xF59E0B).into()
+            } else {
+                palette.editor_bg
             };
 
             let label_color = if is_active || is_hovered {
@@ -468,11 +581,7 @@ pub fn render_graph_surface(
                             .rounded_full()
                             .bg(dot_bg)
                             .border_2()
-                            .border_color(if is_active || is_hovered {
-                                rgb(0xffffff).into()
-                            } else {
-                                palette.editor_bg
-                            })
+                            .border_color(node_border_color)
                             .when(is_active || is_hovered, |el| el.shadow_md()),
                     )
                     .when(show_label, |el| {
@@ -620,7 +729,49 @@ pub fn render_graph_surface(
                                 } else {
                                     "Hide Orphans"
                                 }),
-                        ),
+                        )
+                        .when(is_okf_graph, |el| {
+                            el.child(
+                                div()
+                                    .id("graph-hide-indexes")
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(if hide_indexes {
+                                        palette.accent
+                                    } else {
+                                        palette.border
+                                    })
+                                    .bg(if hide_indexes {
+                                        palette.accent_soft
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(if hide_indexes {
+                                        palette.accent
+                                    } else {
+                                        palette.fg_muted
+                                    })
+                                    .cursor_pointer()
+                                    .tooltip(tip(
+                                        "Hide OKF index.md / log.md hub nodes to focus on concept-to-concept edges",
+                                    ))
+                                    .hover(|s| s.bg(palette.hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.graph_hide_indexes = !this.graph_hide_indexes;
+                                        cx.notify();
+                                    }))
+                                    .child(if hide_indexes {
+                                        "Indexes Hidden"
+                                    } else {
+                                        "Hide Indexes"
+                                    }),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -796,6 +947,96 @@ pub fn render_graph_surface(
                 })
                 .child(edge_canvas)
                 .children(node_elements)
+                .when(!type_counts.is_empty(), |el| {
+                    let active_tf = type_filter.clone();
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(12.))
+                            .top(px(10.))
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(6.))
+                            .bg(palette.sidebar_bg)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .id("graph-type-all")
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .text_size(px(10.))
+                                    .cursor_pointer()
+                                    .bg(if active_tf.is_none() {
+                                        palette.accent_soft
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .text_color(if active_tf.is_none() {
+                                        palette.accent
+                                    } else {
+                                        palette.fg_muted
+                                    })
+                                    .hover(|s| s.bg(palette.hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.graph_type_filter = None;
+                                        cx.notify();
+                                    }))
+                                    .child("All Types"),
+                            )
+                            .children(type_counts.iter().take(8).enumerate().map(
+                                |(ti, (ct, count))| {
+                                    let is_selected = active_tf
+                                        .as_deref()
+                                        .is_some_and(|f| f.eq_ignore_ascii_case(ct));
+                                    let color = rgb(crate::dialects::okf::okf_type_color_hex(ct));
+                                    let ct_click = ct.clone();
+                                    div()
+                                        .id(("graph-type-chip", ti))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_size(px(10.))
+                                        .cursor_pointer()
+                                        .bg(if is_selected {
+                                            palette.accent_soft
+                                        } else {
+                                            transparent_black()
+                                        })
+                                        .text_color(if is_selected {
+                                            palette.accent
+                                        } else {
+                                            palette.fg_muted
+                                        })
+                                        .hover(|s| s.bg(palette.hover_bg))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this
+                                                .graph_type_filter
+                                                .as_deref()
+                                                .is_some_and(|f| f.eq_ignore_ascii_case(&ct_click))
+                                            {
+                                                this.graph_type_filter = None;
+                                            } else {
+                                                this.graph_type_filter = Some(ct_click.clone());
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div().size(px(7.)).rounded_full().bg(color),
+                                        )
+                                        .child(format!("{ct} ({count})"))
+                                },
+                            )),
+                    )
+                })
                 .child(
                     div()
                         .absolute()
@@ -828,6 +1069,11 @@ mod tests {
                     id: "a".into(),
                     file: "A.md".into(),
                     title: "Alpha".into(),
+                    concept_type: None,
+                    description: None,
+                    okf_role: None,
+                    status: None,
+                    is_stale: false,
                     words: 100,
                     approx_tokens: 130,
                     headings: 2,
@@ -841,6 +1087,11 @@ mod tests {
                     id: "b".into(),
                     file: "B.md".into(),
                     title: "Beta".into(),
+                    concept_type: None,
+                    description: None,
+                    okf_role: None,
+                    status: None,
+                    is_stale: false,
                     words: 80,
                     approx_tokens: 100,
                     headings: 1,
@@ -854,6 +1105,11 @@ mod tests {
                     id: "c".into(),
                     file: "C.md".into(),
                     title: "Gamma".into(),
+                    concept_type: None,
+                    description: None,
+                    okf_role: None,
+                    status: None,
+                    is_stale: false,
                     words: 50,
                     approx_tokens: 70,
                     headings: 1,
@@ -867,6 +1123,11 @@ mod tests {
                     id: "d".into(),
                     file: "Orphan.md".into(),
                     title: "Orphan".into(),
+                    concept_type: None,
+                    description: None,
+                    okf_role: None,
+                    status: None,
+                    is_stale: false,
                     words: 20,
                     approx_tokens: 30,
                     headings: 1,
@@ -879,15 +1140,15 @@ mod tests {
             ],
             edges: vec![
                 GraphEdge {
-                    from: "a".into(),
-                    to: "b".into(),
+                    from: "A.md".into(),
+                    to: "B.md".into(),
                     anchor: None,
                     broken: false,
                     line: 3,
                 },
                 GraphEdge {
-                    from: "b".into(),
-                    to: "c".into(),
+                    from: "B.md".into(),
+                    to: "C.md".into(),
                     anchor: None,
                     broken: false,
                     line: 5,
@@ -908,6 +1169,8 @@ mod tests {
             GraphScope::LocalOneHop,
             Some(Path::new(r"C:\Vault\A.md")),
             false,
+            false,
+            None,
             "",
         );
         assert_eq!(one_hop.len(), 2);
@@ -919,12 +1182,22 @@ mod tests {
             GraphScope::LocalTwoHop,
             Some(Path::new(r"C:\Vault\A.md")),
             false,
+            false,
+            None,
             "",
         );
         assert_eq!(two_hop.len(), 3);
 
         // Global with Hide Orphans -> {A, B, C}
-        let no_orphans = compute_visible_nodes(&layout, GraphScope::Global, None, true, "");
+        let no_orphans = compute_visible_nodes(
+            &layout,
+            GraphScope::Global,
+            None,
+            true,
+            false,
+            None,
+            "",
+        );
         assert_eq!(no_orphans.len(), 3);
         assert!(!no_orphans.contains(&3));
     }

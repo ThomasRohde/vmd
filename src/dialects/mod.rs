@@ -2,6 +2,7 @@ pub mod external;
 pub mod graphviz;
 pub mod latex;
 pub mod obsidian;
+pub mod okf;
 
 use std::sync::{Arc, OnceLock};
 
@@ -19,6 +20,7 @@ pub struct DialectOptions {
     pub graphviz_dot: bool,
     pub obsidian_wikilinks: bool,
     pub obsidian_callouts: bool,
+    pub okf: bool,
     pub external_plugins: bool,
 }
 
@@ -29,6 +31,7 @@ impl Default for DialectOptions {
             graphviz_dot: true,
             obsidian_wikilinks: true,
             obsidian_callouts: true,
+            okf: true,
             external_plugins: false,
         }
     }
@@ -41,6 +44,7 @@ impl From<&VmdSettings> for DialectOptions {
             graphviz_dot: s.dialect_graphviz_dot,
             obsidian_wikilinks: s.dialect_obsidian_wikilinks,
             obsidian_callouts: s.dialect_obsidian_callouts,
+            okf: s.dialect_okf,
             external_plugins: s.dialect_external_plugins,
         }
     }

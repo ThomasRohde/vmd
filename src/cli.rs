@@ -112,6 +112,7 @@ pub fn handle_cli_args(args: &[String]) -> CliOutcome {
             | "graph"
             | "backlinks"
             | "rename"
+            | "okf"
             | "context"
             | "query"
             | "history"
@@ -288,7 +289,8 @@ fn run_subcommand(cmd: &str, args: &[String]) -> i32 {
                             "latex-math",
                             "graphviz-dot",
                             "obsidian-wikilinks",
-                            "obsidian-callouts"
+                            "obsidian-callouts",
+                            "okf"
                         ],
                         "renderer": "pure-rust-multi-dialect",
                         "mcp": true,
@@ -315,6 +317,7 @@ fn run_subcommand(cmd: &str, args: &[String]) -> i32 {
         "graph" => cmd_graph(args),
         "backlinks" => cmd_backlinks(args),
         "rename" => cmd_rename(args),
+        "okf" => cmd_okf(args),
         "context" => cmd_context(args),
         "query" => cmd_query(args),
         "history" => cmd_history(args),
@@ -1422,15 +1425,28 @@ pub fn validate_path_report(path: &Path, strict: bool) -> Result<serde_json::Val
 fn cmd_validate(args: &[String]) -> i32 {
     let json = has_flag(args, "--json");
     let strict = has_flag(args, "--strict");
+    let okf_flag = has_flag(args, "--okf");
     let no_diagrams = has_flag(args, "--no-diagrams");
     let no_links = has_flag(args, "--no-links");
     let pos = positional_args(args, &[]);
 
     if pos.is_empty() {
         eprintln!(
-            "usage: vmd validate <file|dir>... [--strict] [--no-diagrams] [--no-links] [--json]"
+            "usage: vmd validate <file|dir>... [--okf] [--strict] [--no-diagrams] [--no-links] [--json]"
         );
         return 2;
+    }
+
+    // If `--okf` is requested on a single directory (or an OKF bundle root), delegate to full OKF validation
+    if okf_flag && pos.len() == 1 && Path::new(pos[0]).is_dir() {
+        let mut okf_args = vec!["validate".to_string(), pos[0].to_string()];
+        if strict {
+            okf_args.push("--strict".to_string());
+        }
+        if json {
+            okf_args.push("--json".to_string());
+        }
+        return cmd_okf(&okf_args);
     }
 
     let mut targets: Vec<(String, Option<PathBuf>, String)> = Vec::new();
@@ -1514,6 +1530,190 @@ fn cmd_validate(args: &[String]) -> i32 {
     }
 
     if ok { 0 } else { 1 }
+}
+
+fn cmd_okf(args: &[String]) -> i32 {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        println!(
+            "usage:\n  vmd okf status <bundle-dir> [--json]\n  vmd okf concepts <bundle-dir> [--type <T>] [--tag <T>] [--status <S>] [--stale] [--unindexed] [--json]\n  vmd okf validate <bundle-dir> [--strict] [--json]"
+        );
+        return if args.is_empty() { 2 } else { 0 };
+    }
+
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    let json = has_flag(rest, "--json");
+
+    match sub {
+        "status" => {
+            let pos = positional_args(rest, &[]);
+            let dir = pos.first().copied().unwrap_or(".");
+            match crate::dialects::okf::analyze_okf_bundle(Path::new(dir)) {
+                Ok(analysis) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&analysis.status)
+                                .unwrap_or_else(|_| "{}".to_string())
+                        );
+                    } else {
+                        let s = &analysis.status;
+                        println!("OKF Bundle: {} ({})", s.root, s.profile);
+                        println!(
+                            "  Files: {} | Concepts: {} ({} indexed, {} unindexed)",
+                            s.total_files, s.concept_count, s.indexed_concepts, s.unindexed_concepts
+                        );
+                        println!(
+                            "  Health: {} broken link(s), {} stale, {} deprecated{}",
+                            s.broken_links,
+                            s.stale_concepts,
+                            s.deprecated_concepts,
+                            s.last_log_date
+                                .as_deref()
+                                .map(|d| format!(" | Last log: {d}"))
+                                .unwrap_or_default()
+                        );
+                        if !s.type_counts.is_empty() {
+                            let types = s
+                                .type_counts
+                                .iter()
+                                .map(|(k, v)| format!("{k} ({v})"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            println!("  Types: {types}");
+                        }
+                    }
+                    0
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    1
+                }
+            }
+        }
+        "concepts" => {
+            let type_filter = flag_value(rest, "--type");
+            let tag_filter = flag_value(rest, "--tag");
+            let status_filter = flag_value(rest, "--status");
+            let stale_only = has_flag(rest, "--stale");
+            let unindexed_only = has_flag(rest, "--unindexed");
+            let pos = positional_args(rest, &["--type", "--tag", "--status"]);
+            let dir = pos.first().copied().unwrap_or(".");
+
+            match crate::dialects::okf::analyze_okf_bundle(Path::new(dir)) {
+                Ok(analysis) => {
+                    let filtered: Vec<_> = analysis
+                        .concepts
+                        .into_iter()
+                        .filter(|c| {
+                            if let Some(tf) = type_filter
+                                && !c
+                                    .concept_type
+                                    .as_deref()
+                                    .is_some_and(|t| t.eq_ignore_ascii_case(tf))
+                            {
+                                return false;
+                            }
+                            if let Some(tagf) = tag_filter
+                                && !c.tags.iter().any(|t| t.eq_ignore_ascii_case(tagf))
+                            {
+                                return false;
+                            }
+                            if let Some(sf) = status_filter
+                                && !c.status.eq_ignore_ascii_case(sf)
+                            {
+                                return false;
+                            }
+                            if stale_only && !c.is_stale {
+                                return false;
+                            }
+                            if unindexed_only && c.indexed {
+                                return false;
+                            }
+                            true
+                        })
+                        .collect();
+
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "root": analysis.status.root,
+                                "profile": analysis.status.profile,
+                                "count": filtered.len(),
+                                "concepts": filtered,
+                            }))
+                            .unwrap_or_else(|_| "{}".to_string())
+                        );
+                    } else {
+                        for c in &filtered {
+                            let ty = c.concept_type.as_deref().unwrap_or("-");
+                            let stale_tag = if c.is_stale { " [STALE]" } else { "" };
+                            println!(
+                                "/{}  [{}]  {}  ({} in / {} out){stale_tag}",
+                                c.id, ty, c.title, c.inbound_links, c.outbound_links
+                            );
+                        }
+                        println!("{} concept(s).", filtered.len());
+                    }
+                    0
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    1
+                }
+            }
+        }
+        "validate" => {
+            let strict = has_flag(rest, "--strict");
+            let pos = positional_args(rest, &[]);
+            let dir = pos.first().copied().unwrap_or(".");
+            match crate::dialects::okf::analyze_okf_bundle(Path::new(dir)) {
+                Ok(mut analysis) => {
+                    let ok = analysis.validation.errors == 0
+                        && (!strict || analysis.validation.warnings == 0);
+                    analysis.validation.ok = ok;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&analysis.validation)
+                                .unwrap_or_else(|_| "{}".to_string())
+                        );
+                    } else {
+                        for issue in &analysis.validation.issues {
+                            println!(
+                                "{}:{}: [{}] ({}) {}",
+                                issue.file,
+                                issue.line,
+                                issue.severity,
+                                issue.code,
+                                issue.message
+                            );
+                        }
+                        println!(
+                            "OKF {} validated {} file(s), {} concept(s): {} error(s), {} warning(s).",
+                            analysis.validation.profile,
+                            analysis.validation.files_checked,
+                            analysis.validation.concept_count,
+                            analysis.validation.errors,
+                            analysis.validation.warnings
+                        );
+                    }
+                    if ok { 0 } else { 1 }
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!(
+                "error: unknown `vmd okf` subcommand `{other}` (expected: status, concepts, validate)"
+            );
+            2
+        }
+    }
 }
 
 pub fn validate_document(
@@ -1601,7 +1801,7 @@ pub fn validate_document(
             &mut _td,
             &mut _tt,
         );
-        let base_dir = file_path.and_then(Path::parent);
+        let okf_root = file_path.and_then(crate::dialects::okf::find_okf_bundle_root);
         for link in links {
             let url = link.url.trim();
             if url.is_empty() {
@@ -1635,50 +1835,73 @@ pub fn validate_document(
             {
                 continue;
             }
-            if let Some(dir) = base_dir {
-                let (file_part, anchor_part) = match url.split_once('#') {
-                    Some((f, a)) => (f, Some(a)),
-                    None => (url, None),
-                };
-                let clean = file_part.split('?').next().unwrap_or("");
-                if !clean.is_empty() {
-                    let target_path = dir.join(clean);
-                    if !target_path.exists() {
-                        issues.push(ValidationIssue {
-                            file: file_label.to_string(),
-                            line: link.line,
-                            severity: "error",
-                            code: "broken-link",
-                            message: format!("relative target `{clean}` does not exist"),
-                        });
-                    } else if let Some(anchor) = anchor_part
-                        && target_path.is_file()
-                        && crate::state::explorer::is_markdown_path(&target_path)
+            if let Some(resolved) = crate::dialects::okf::resolve_markdown_link_path(
+                url,
+                file_path,
+                okf_root.as_deref(),
+            ) {
+                let target_path = resolved.path;
+                let anchor_part = resolved.anchor;
+                let clean = url
+                    .split('#')
+                    .next()
+                    .unwrap_or(url)
+                    .split('?')
+                    .next()
+                    .unwrap_or("");
+                if !target_path.exists() {
+                    issues.push(ValidationIssue {
+                        file: file_label.to_string(),
+                        line: link.line,
+                        severity: "error",
+                        code: "broken-link",
+                        message: format!("relative target `{clean}` does not exist"),
+                    });
+                } else if let Some(anchor) = anchor_part
+                    && target_path.is_file()
+                    && crate::state::explorer::is_markdown_path(&target_path)
+                {
+                    let target_slug = heading_slug(&anchor);
+                    if !target_slug.is_empty()
+                        && let Ok(target_src) = std::fs::read_to_string(&target_path)
                     {
-                        let target_slug = heading_slug(anchor);
-                        if !target_slug.is_empty()
-                            && let Ok(target_src) = std::fs::read_to_string(&target_path)
-                        {
-                            let target_doc = parse_markdown(&target_src);
-                            let has_heading = target_doc
-                                .headings
-                                .iter()
-                                .any(|h| heading_slug(&h.text) == target_slug);
-                            if !has_heading {
-                                issues.push(ValidationIssue {
-                                    file: file_label.to_string(),
-                                    line: link.line,
-                                    severity: "error",
-                                    code: "broken-anchor",
-                                    message: format!(
-                                        "anchor `#{anchor}` not found in target `{clean}`"
-                                    ),
-                                });
-                            }
+                        let target_doc = parse_markdown(&target_src);
+                        let has_heading = target_doc
+                            .headings
+                            .iter()
+                            .any(|h| heading_slug(&h.text) == target_slug);
+                        if !has_heading {
+                            issues.push(ValidationIssue {
+                                file: file_label.to_string(),
+                                line: link.line,
+                                severity: "error",
+                                code: "broken-anchor",
+                                message: format!(
+                                    "anchor `#{anchor}` not found in target `{clean}`"
+                                ),
+                            });
                         }
                     }
                 }
             }
+        }
+    }
+
+    // Auto-run OKF frontmatter checks when validating a document inside an OKF bundle
+    if let Some(bundle_root) = file_path.and_then(crate::dialects::okf::find_okf_bundle_root) {
+        for okf_issue in crate::dialects::okf::validate_single_okf_document(
+            file_label,
+            file_path,
+            &bundle_root,
+            &doc,
+        ) {
+            issues.push(ValidationIssue {
+                file: okf_issue.file,
+                line: okf_issue.line,
+                severity: okf_issue.severity,
+                code: okf_issue.code,
+                message: okf_issue.message,
+            });
         }
     }
 

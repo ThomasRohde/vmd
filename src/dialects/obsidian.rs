@@ -645,25 +645,20 @@ pub fn collect_backlinks(vault_root: &Path, target_file: &Path) -> Vec<BacklinkE
             }
         }
 
-        // 2. Check standard Markdown relative links
+        // 2. Check standard Markdown relative & OKF bundle-root-relative (`/dir/file.md`) links
         let mut md_links = Vec::new();
         for block in &doc.blocks {
             collect_md_links_in_block(block, &content, &mut md_links);
         }
-        let parent_dir = file.parent().unwrap_or(&index.root);
         for (url, line) in md_links {
-            if url.starts_with("http://")
-                || url.starts_with("https://")
-                || url.starts_with("mailto:")
-                || url.starts_with('#')
-            {
+            let Some(resolved) = crate::dialects::okf::resolve_markdown_link_path(
+                &url,
+                Some(file),
+                Some(&index.root),
+            ) else {
                 continue;
-            }
-            let path_part = url.split('#').next().unwrap_or("").trim();
-            if path_part.is_empty() {
-                continue;
-            }
-            let candidate = normalize_path(&parent_dir.join(path_part));
+            };
+            let candidate = normalize_path(&resolved.path);
             if candidate == target_norm {
                 let snippet = lines
                     .get(line.saturating_sub(1))

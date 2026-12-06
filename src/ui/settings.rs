@@ -309,6 +309,14 @@ const ALL_SETTINGS: &[SettingMeta] = &[
         description: "Enable extended callout types ([!abstract], [!info], [!todo], [!success], [!question], [!failure], [!danger], [!bug], [!example], [!quote]) plus custom titles and `-`/`+` folding.",
     },
     SettingMeta {
+        id: "dialects.okf",
+        category: SettingsCategory::DialectsAndPlugins,
+        common: true,
+        prefix: "Dialects",
+        title: "Open Knowledge Format (OKF v0.1 + v0.2)",
+        description: "Auto-detect OKF bundles (index.md + concept type frontmatter), auto-open root index.md, render OKF Concept/Provenance/Freshness cards, color-code typed Graph nodes, and complete /dir/concept.md links.",
+    },
+    SettingMeta {
         id: "dialects.externalPlugins",
         category: SettingsCategory::DialectsAndPlugins,
         common: false,
@@ -1337,6 +1345,21 @@ fn render_setting_row(
             .into_any_element(),
             |s| s.dialect_obsidian_callouts = VmdSettings::default().dialect_obsidian_callouts,
         ),
+        "dialects.okf" => (
+            s.dialect_okf != d.dialect_okf,
+            bool_toggle(
+                meta.id,
+                s.dialect_okf,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| {
+                        s.dialect_okf = !s.dialect_okf;
+                    });
+                }),
+            )
+            .into_any_element(),
+            |s| s.dialect_okf = VmdSettings::default().dialect_okf,
+        ),
         "dialects.externalPlugins" => (
             s.dialect_external_plugins != d.dialect_external_plugins,
             bool_toggle(
@@ -1708,6 +1731,7 @@ fn count_modified(s: &VmdSettings, d: &VmdSettings) -> usize {
         s.dialect_graphviz_dot != d.dialect_graphviz_dot,
         s.dialect_obsidian_wikilinks != d.dialect_obsidian_wikilinks,
         s.dialect_obsidian_callouts != d.dialect_obsidian_callouts,
+        s.dialect_okf != d.dialect_okf,
         s.dialect_external_plugins != d.dialect_external_plugins,
         s.update_mode != d.update_mode,
         s.update_include_prereleases != d.update_include_prereleases,

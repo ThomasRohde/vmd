@@ -64,6 +64,26 @@ pub fn render_markdown_viewer(
     let mut content_children: Vec<AnyElement> = Vec::with_capacity(tab.parsed.blocks.len() + 2);
 
     if tab.parsed.frontmatter.is_some() || app.frontmatter_add_open {
+        if app.settings.dialect_okf
+            && let Some(fm) = tab.parsed.frontmatter.as_ref()
+        {
+            let okf_meta = crate::dialects::okf::parse_okf_frontmatter(fm);
+            if okf_meta.is_okf_concept() {
+                let concept_id = tab.path.as_deref().and_then(|p| {
+                    let root = app
+                        .okf_bundle
+                        .as_ref()
+                        .map(|b| b.root.as_path())
+                        .or(app.explorer.root.as_deref())?;
+                    let rel = p.strip_prefix(root).ok()?;
+                    let slash = rel.to_string_lossy().replace('\\', "/");
+                    Some(format!("/{}", crate::dialects::okf::concept_id_from_rel(&slash)))
+                });
+                content_children.push(
+                    render_okf_concept_card(&okf_meta, concept_id, palette, cx).into_any_element(),
+                );
+            }
+        }
         content_children.push(
             render_frontmatter(
                 app,
@@ -710,6 +730,299 @@ fn render_review_composer(
                         .child("Add Review Note (Enter)"),
                 ),
         )
+}
+
+fn render_okf_concept_card(
+    meta: &crate::dialects::okf::OkfConceptMeta,
+    concept_id: Option<String>,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    use crate::dialects::okf::{OkfStatus, OkfTrustTier, okf_type_color_hex};
+
+    let concept_type = meta.concept_type.clone().unwrap_or_else(|| "Concept".to_string());
+    let type_hex = okf_type_color_hex(&concept_type);
+    let type_color: Hsla = rgb(type_hex).into();
+    let type_bg: Hsla = rgba((type_hex << 8) | 0x24).into();
+
+    let (status_label, status_color, status_bg): (Option<&'static str>, Hsla, Hsla) =
+        match meta.status {
+            OkfStatus::Draft => (
+                Some("Draft"),
+                palette.accent,
+                palette.accent_soft,
+            ),
+            OkfStatus::Deprecated => (
+                Some("Deprecated"),
+                palette.danger,
+                rgba(0xef444424).into(),
+            ),
+            OkfStatus::Stable => (None, palette.success, rgba(0x10b98122).into()),
+        };
+
+    let trust_pill: Option<(&'static str, Hsla, Hsla)> = match meta.trust_tier {
+        OkfTrustTier::HumanReviewed => Some((
+            meta.trust_tier.display_label(),
+            rgb(0x10B981).into(),
+            rgba(0x10B98122).into(),
+        )),
+        OkfTrustTier::MachineConfirmed => Some((
+            meta.trust_tier.display_label(),
+            rgb(0x3B82F6).into(),
+            rgba(0x3B82F622).into(),
+        )),
+        OkfTrustTier::Unverified => Some((
+            meta.trust_tier.display_label(),
+            rgb(0xF59E0B).into(),
+            rgba(0xF59E0B22).into(),
+        )),
+        OkfTrustTier::Unspecified => None,
+    };
+
+    let resource_url = meta.resource.clone();
+    let stale_after = meta.stale_after.clone();
+    let timestamp = meta.timestamp.clone();
+    let tags = meta.tags.clone();
+    let sources = meta.sources.clone();
+
+    div()
+        .w_full()
+        .mb(px(8.))
+        .px(px(14.))
+        .py(px(12.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(if meta.status == OkfStatus::Deprecated {
+            palette.danger
+        } else if meta.is_stale {
+            rgb(0xF59E0B).into()
+        } else {
+            palette.border
+        })
+        .bg(palette.sidebar_bg)
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        // Top pill row: type + concept id + status + stale + trust + timestamp
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(type_bg)
+                        .text_color(type_color)
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(concept_type),
+                )
+                .when_some(concept_id, |el, cid| {
+                    el.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(palette.code_bg)
+                            .font_family("Cascadia Code")
+                            .text_size(px(10.))
+                            .text_color(palette.fg_muted)
+                            .child(cid),
+                    )
+                })
+                .when_some(status_label, |el, label| {
+                    el.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(status_bg)
+                            .text_color(status_color)
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(label),
+                    )
+                })
+                .when(meta.is_stale, |el| {
+                    let msg = stale_after
+                        .as_deref()
+                        .map(|s| format!("Stale since {s}"))
+                        .unwrap_or_else(|| "Stale".to_string());
+                    el.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(rgba(0xF59E0B26))
+                            .text_color(rgb(0xF59E0B))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(msg),
+                    )
+                })
+                .when_some(trust_pill, |el, (label, color, bg)| {
+                    el.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(bg)
+                            .text_color(color)
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(label),
+                    )
+                })
+                .when_some(timestamp, |el, ts| {
+                    el.child(
+                        div()
+                            .ml_auto()
+                            .text_size(px(10.))
+                            .text_color(palette.fg_muted)
+                            .child(format!("Updated {ts}")),
+                    )
+                }),
+        )
+        // Concept Title
+        .when_some(meta.title.clone(), |el, title| {
+            el.child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(palette.fg_heading)
+                    .child(title),
+            )
+        })
+        // Concept Description
+        .when_some(meta.description.clone(), |el, desc| {
+            el.child(
+                div()
+                    .text_sm()
+                    .text_color(palette.fg_muted)
+                    .child(desc),
+            )
+        })
+        // Resource URI + Tags row
+        .when(resource_url.is_some() || !tags.is_empty(), |el| {
+            el.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .when_some(resource_url, |row, res| {
+                        let res_click = res.clone();
+                        row.child(
+                            div()
+                                .id("okf-concept-resource")
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.code_bg)
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(11.))
+                                .text_color(palette.link)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.hover_bg))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.activate_markdown_link(&res_click, window, cx);
+                                }))
+                                .child(Icon::new(IconName::ExternalLink).size(px(11.)))
+                                .child(res),
+                        )
+                    })
+                    .children(tags.into_iter().map(|tag| {
+                        div()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(palette.accent_soft)
+                            .text_size(px(10.))
+                            .text_color(palette.accent)
+                            .child(format!("#{tag}"))
+                    })),
+            )
+        })
+        // v0.2 Provenance Sources strip
+        .when(!sources.is_empty(), |el| {
+            el.child(
+                div()
+                    .mt(px(2.))
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(palette.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(palette.fg_muted)
+                            .child(format!("SOURCES ({})", sources.len())),
+                    )
+                    .children(sources.into_iter().enumerate().map(|(si, src)| {
+                        let label = src
+                            .title
+                            .clone()
+                            .or_else(|| src.resource.clone())
+                            .unwrap_or_else(|| src.id.clone());
+                        let res_opt = src.resource.clone();
+                        div()
+                            .id(("okf-src", si))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_xs()
+                            .child(
+                                div()
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(palette.code_bg)
+                                    .font_family("Cascadia Code")
+                                    .text_size(px(10.))
+                                    .text_color(palette.accent)
+                                    .child(format!("[^{}]", src.id)),
+                            )
+                            .child(
+                                div()
+                                    .id(("okf-src-link", si))
+                                    .flex_1()
+                                    .truncate()
+                                    .text_color(if res_opt.is_some() {
+                                        palette.link
+                                    } else {
+                                        palette.fg
+                                    })
+                                    .when_some(res_opt, |el, url| {
+                                        el.cursor_pointer().on_click(cx.listener(
+                                            move |this, _, window, cx| {
+                                                this.activate_markdown_link(&url, window, cx);
+                                            },
+                                        ))
+                                    })
+                                    .child(label),
+                            )
+                            .when_some(src.last_modified, |row, lm| {
+                                row.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(palette.fg_muted)
+                                        .child(lm),
+                                )
+                            })
+                    })),
+            )
+        })
 }
 
 fn render_frontmatter(

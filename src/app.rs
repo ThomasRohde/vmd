@@ -148,6 +148,7 @@ pub struct TabContextMenuState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExplorerPromptKind {
     NewNote,
+    NewOkfConcept,
     NewFolder,
     Rename,
 }
@@ -248,8 +249,9 @@ pub struct VmdApp {
     explorer_prompt_sub: Option<Subscription>,
     pub explorer_context_menu: Option<ExplorerContextMenuState>,
 
-    // Obsidian Vault Index, Backlinks, Unlinked Mentions, Hierarchical Tags & Note Creation
+    // Obsidian Vault Index, OKF Bundle Metadata, Backlinks, Unlinked Mentions, Hierarchical Tags & Note Creation
     pub vault_index: Option<VaultIndex>,
+    pub okf_bundle: Option<crate::dialects::okf::OkfBundleInfo>,
     pub active_backlinks: Vec<BacklinkEntry>,
     pub active_unlinked_mentions: Vec<UnlinkedMention>,
     pub vault_tags: Vec<VaultTagRow>,
@@ -267,6 +269,8 @@ pub struct VmdApp {
     pub vault_graph: Option<VaultGraphLayout>,
     pub graph_scope: GraphScope,
     pub graph_hide_orphans: bool,
+    pub graph_hide_indexes: bool,
+    pub graph_type_filter: Option<String>,
     pub graph_zoom: f32,
     pub graph_pan: (f32, f32),
     pub graph_drag_start: Option<(Point<Pixels>, (f32, f32))>,
@@ -387,6 +391,7 @@ impl VmdApp {
             explorer_prompt_sub: None,
             explorer_context_menu: None,
             vault_index: None,
+            okf_bundle: None,
             active_backlinks: Vec::new(),
             active_unlinked_mentions: Vec::new(),
             vault_tags: Vec::new(),
@@ -400,6 +405,8 @@ impl VmdApp {
             vault_graph: None,
             graph_scope: GraphScope::Global,
             graph_hide_orphans: false,
+            graph_hide_indexes: false,
+            graph_type_filter: None,
             graph_zoom: 1.0,
             graph_pan: (0.0, 0.0),
             graph_drag_start: None,
@@ -428,7 +435,12 @@ impl VmdApp {
                 for path in paths {
                     let norm = normalize_path(&path);
                     if first_parent.is_none() {
-                        first_parent = norm.parent().map(Path::to_path_buf);
+                        first_parent = if app.settings.dialect_okf {
+                            crate::dialects::okf::find_okf_bundle_root(&norm)
+                                .or_else(|| norm.parent().map(Path::to_path_buf))
+                        } else {
+                            norm.parent().map(Path::to_path_buf)
+                        };
                     }
                     app.open_file_fast(norm, initial_file_mode, cx);
                 }
@@ -452,7 +464,14 @@ impl VmdApp {
                 app.explorer.set_root(norm.clone(), app.sidebar_open);
                 app.history.record_folder(&norm);
 
-                for candidate in ["README.md", "readme.md", "AGENTS.md", "index.md"] {
+                let is_okf = app.settings.dialect_okf
+                    && crate::dialects::okf::is_okf_bundle_dir(&norm);
+                let candidates: &[&str] = if is_okf {
+                    &["index.md", "README.md", "readme.md", "AGENTS.md"]
+                } else {
+                    &["README.md", "readme.md", "AGENTS.md", "index.md"]
+                };
+                for candidate in candidates {
                     let p = norm.join(candidate);
                     if p.is_file() {
                         app.open_file_fast(p, initial_file_mode, cx);
@@ -1184,6 +1203,22 @@ impl VmdApp {
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Explorer;
         self.history.record_folder(&norm);
+
+        // If this is an OKF bundle and no open tab already belongs to it, auto-open root `index.md`
+        // so the user lands directly on the clickable bundle entry point.
+        if self.settings.dialect_okf && crate::dialects::okf::is_okf_bundle_dir(&norm) {
+            let has_bundle_tab = self
+                .tabs
+                .iter()
+                .filter_map(|t| t.path.as_ref())
+                .any(|p| p.starts_with(&norm));
+            let root_index = norm.join("index.md");
+            if !has_bundle_tab && root_index.is_file() {
+                self.open_file_fast(root_index, self.settings.default_open_mode, cx);
+                self.queue_diagrams_for_active_tab(cx);
+            }
+        }
+
         self.persist_history_async(cx);
         self.persist_session_async(None, cx);
         self.refresh_vault_and_backlinks(cx);
@@ -1327,6 +1362,7 @@ impl VmdApp {
 
         let placeholder = match kind {
             ExplorerPromptKind::NewNote => "note-name.md (Enter to create)…",
+            ExplorerPromptKind::NewOkfConcept => "Title | Type (e.g. Payment Router | System)…",
             ExplorerPromptKind::NewFolder => "folder-name (Enter to create)…",
             ExplorerPromptKind::Rename => "New name (Enter to rename & update links)…",
         };
@@ -1401,6 +1437,68 @@ impl VmdApp {
                         self.set_status(
                             format!(
                                 "Created note {}",
+                                created
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default()
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(err) => self.set_status(err, cx),
+                }
+            }
+            ExplorerPromptKind::NewOkfConcept => {
+                let bundle_root = self
+                    .okf_bundle
+                    .as_ref()
+                    .map(|b| b.root.clone())
+                    .or_else(|| self.explorer.root.clone())
+                    .unwrap_or_else(|| prompt.target_dir.clone());
+                let (title_part, explicit_type) = match value.split_once('|') {
+                    Some((t, ty)) => (t.trim(), Some(ty.trim())),
+                    None => (value.trim(), None),
+                };
+                let folder_rel = prompt
+                    .target_dir
+                    .strip_prefix(&bundle_root)
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let default_area = if folder_rel.is_empty() {
+                    if bundle_root.join("concepts").is_dir() {
+                        "concepts".to_string()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    folder_rel
+                };
+                let inferred_type = explicit_type.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                    match default_area.to_ascii_lowercase().as_str() {
+                        "systems" => "System",
+                        "processes" => "Process",
+                        "data" => "Data",
+                        _ => "Concept",
+                    }
+                });
+                match crate::dialects::okf::create_okf_concept_file(
+                    &bundle_root,
+                    &default_area,
+                    title_part,
+                    inferred_type,
+                    "",
+                    true,
+                ) {
+                    Ok(created) => {
+                        self.explorer.refresh();
+                        self.explorer.reveal_path(&created);
+                        self.open_file_path(created.clone(), window, cx);
+                        self.set_view_mode(ViewMode::Split, window, cx);
+                        self.refresh_vault_and_backlinks(cx);
+                        self.set_status(
+                            format!(
+                                "Created OKF {inferred_type} concept {}",
                                 created
                                     .file_name()
                                     .map(|n| n.to_string_lossy().to_string())
@@ -1655,6 +1753,34 @@ impl VmdApp {
         let link = format!("[[{stem}]]");
         cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
         self.set_status(format!("Copied wikilink {link}"), cx);
+    }
+
+    pub fn copy_explorer_okf_link(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.explorer_context_menu = None;
+        let root = self
+            .okf_bundle
+            .as_ref()
+            .map(|b| b.root.clone())
+            .or_else(|| crate::dialects::okf::find_okf_bundle_root(path))
+            .or_else(|| self.explorer.root.clone());
+        let title = std::fs::read_to_string(path).ok().and_then(|src| {
+            let doc = crate::markdown::parse_markdown(&src);
+            doc.frontmatter
+                .as_ref()
+                .and_then(crate::dialects::okf::frontmatter_title)
+        });
+        let link = root
+            .as_deref()
+            .and_then(|r| crate::dialects::okf::format_okf_markdown_link(r, path, title.as_deref()))
+            .unwrap_or_else(|| {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                format!("[{name}](/{name})")
+            });
+        cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+        self.set_status(format!("Copied OKF link {link}"), cx);
     }
 
     pub fn reveal_path_in_file_explorer(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -2298,31 +2424,18 @@ impl VmdApp {
             return;
         }
 
-        // 3. `file://` or relative workspace/document path (with optional `#anchor` or `#L123`)
-        let cleaned_file_url = url
-            .strip_prefix("file:///")
-            .or_else(|| url.strip_prefix("file://"))
-            .unwrap_or(url);
-        let (path_part, anchor_part) = match cleaned_file_url.split_once('#') {
-            Some((p, a)) => (p, Some(a.to_string())),
-            None => (cleaned_file_url, None),
+        // 3. `file://`, OKF bundle-root-relative (`/dir/file.md`), or relative path (with optional `#anchor` or `#L123`)
+        let active_path = self.active_tab().and_then(|t| t.path.clone());
+        let workspace_root = self.explorer.root.clone();
+        let Some(link_resolved) = crate::dialects::okf::resolve_markdown_link_path(
+            url,
+            active_path.as_deref(),
+            workspace_root.as_deref(),
+        ) else {
+            return;
         };
-        let path_part = path_part.split('?').next().unwrap_or(path_part);
-
-        let base_dir = self
-            .active_tab()
-            .and_then(|t| t.path.as_ref())
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf)
-            .or_else(|| self.explorer.root.clone());
-
-        let resolved = if Path::new(path_part).is_absolute() {
-            PathBuf::from(path_part)
-        } else if let Some(base) = base_dir {
-            base.join(path_part)
-        } else {
-            PathBuf::from(path_part)
-        };
+        let resolved = link_resolved.path;
+        let anchor_part = link_resolved.anchor;
 
         if !resolved.exists() {
             self.set_status(format!("Target not found: {}", resolved.display()), cx);
@@ -2575,21 +2688,41 @@ impl VmdApp {
 
     pub fn refresh_vault_and_backlinks(&mut self, cx: &mut Context<Self>) {
         let active_path = self.active_tab().and_then(|t| t.path.clone());
+        let okf_enabled = self.settings.dialect_okf;
         let root = self
             .explorer
             .root
             .clone()
+            .or_else(|| {
+                if okf_enabled {
+                    active_path
+                        .as_deref()
+                        .and_then(crate::dialects::okf::find_okf_bundle_root)
+                } else {
+                    None
+                }
+            })
             .or_else(|| active_path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf));
         let Some(root) = root else {
             self.active_backlinks.clear();
+            self.okf_bundle = None;
             return;
         };
 
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let (vault_index, backlinks, unlinked, tags) = bg
+            let (vault_index, okf_bundle, okf_entries, backlinks, unlinked, tags) = bg
                 .spawn(async move {
                     let index = VaultIndex::build(&root);
+                    let okf = if okf_enabled {
+                        crate::dialects::okf::detect_okf_bundle(&root)
+                    } else {
+                        None
+                    };
+                    let okf_entries = okf
+                        .as_ref()
+                        .map(|b| crate::dialects::okf::list_okf_completion_entries(&b.root))
+                        .unwrap_or_default();
                     let links = active_path
                         .as_deref()
                         .map(|target| collect_backlinks(&root, target))
@@ -2599,15 +2732,17 @@ impl VmdApp {
                         .map(|target| collect_unlinked_mentions(&root, target))
                         .unwrap_or_default();
                     let tags = collect_vault_tags(&root);
-                    (index, links, mentions, tags)
+                    (index, okf, okf_entries, links, mentions, tags)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let snap = CompletionSnapshot::from_vault(Some(&vault_index), &tags);
+                let mut snap = CompletionSnapshot::from_vault(Some(&vault_index), &tags);
+                snap.okf_entries = okf_entries;
                 if let Ok(mut guard) = this.completion_snapshot.write() {
                     *guard = snap;
                 }
                 this.vault_index = Some(vault_index);
+                this.okf_bundle = okf_bundle;
                 this.active_backlinks = backlinks;
                 this.active_unlinked_mentions = unlinked;
                 this.vault_tags = tags;
@@ -2869,6 +3004,19 @@ impl VmdApp {
                 .spawn(async move { build_vault_graph_layout(&root) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                // Default to hiding OKF index.md/log.md hubs when there are rich concept-to-concept links
+                if layout.is_okf_bundle && this.vault_graph.is_none() {
+                    let concept_edges = layout
+                        .edges
+                        .iter()
+                        .filter(|e| {
+                            !e.broken
+                                && !layout.nodes[e.from].is_catalog_hub()
+                                && !layout.nodes[e.to].is_catalog_hub()
+                        })
+                        .count();
+                    this.graph_hide_indexes = concept_edges >= (layout.nodes.len() / 2).max(1);
+                }
                 this.vault_graph = Some(layout);
                 this.graph_hovered_node = None;
                 cx.notify();

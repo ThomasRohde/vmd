@@ -22,6 +22,8 @@ pub struct CompletionSnapshot {
     pub notes: Vec<(String, String, PathBuf)>,
     /// `(full_tag, file_count)` for all vault tags.
     pub tags: Vec<(String, usize)>,
+    /// OKF bundle-root-relative completion candidates (`/systems/denon-desktop.md`, etc.).
+    pub okf_entries: Vec<crate::dialects::okf::OkfCompletionEntry>,
 }
 
 impl CompletionSnapshot {
@@ -53,6 +55,7 @@ impl CompletionSnapshot {
         Self {
             notes,
             tags: tag_items,
+            okf_entries: Vec::new(),
         }
     }
 }
@@ -82,6 +85,12 @@ pub enum TriggerKind {
     Tag {
         replace_start: usize,
         query: String,
+    },
+    /// OKF bundle-root-relative Markdown link target inside `](/query` (replace_start is byte offset of `/`).
+    OkfPath {
+        replace_start: usize,
+        query: String,
+        needs_closing_paren: bool,
     },
 }
 
@@ -119,7 +128,20 @@ pub fn detect_completion_trigger(text: &str, offset: usize) -> Option<TriggerKin
         }
     }
 
-    // 2. Check for `#tag` at start-of-line or preceded by whitespace/punctuation (excluding Markdown headings `# `)
+    // 2. Check for an unclosed Markdown link `](/query` for OKF bundle-root-relative completion
+    if let Some(rel_link) = line_before.rfind("](/") {
+        let after_paren = &line_before[rel_link + 2..]; // starts with `/`
+        if !after_paren.contains(')') && !after_paren.contains(char::is_whitespace) {
+            let needs_closing_paren = !after.starts_with(')');
+            return Some(TriggerKind::OkfPath {
+                replace_start: line_start + rel_link + 2,
+                query: after_paren.to_string(),
+                needs_closing_paren,
+            });
+        }
+    }
+
+    // 3. Check for `#tag` at start-of-line or preceded by whitespace/punctuation (excluding Markdown headings `# `)
     if let Some(rel_hash) = line_before.rfind('#') {
         let valid_boundary = if rel_hash == 0 {
             true
@@ -271,6 +293,53 @@ fn build_completion_items(
                     text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                         range: LspRange::new(start_pos, end_pos),
                         new_text: tag.clone(),
+                    })),
+                    ..Default::default()
+                });
+                if items.len() >= 40 {
+                    break;
+                }
+            }
+            items
+        }
+        TriggerKind::OkfPath {
+            replace_start,
+            query,
+            needs_closing_paren,
+        } => {
+            let start_pos = byte_offset_to_lsp_pos(text, replace_start);
+            let q_low = query.to_ascii_lowercase();
+            let mut items = Vec::new();
+            for entry in &snapshot.okf_entries {
+                if !q_low.is_empty()
+                    && !entry.root_rel_path.to_ascii_lowercase().contains(&q_low)
+                    && !entry.title.to_ascii_lowercase().contains(&q_low)
+                    && !entry
+                        .concept_type
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&q_low))
+                {
+                    continue;
+                }
+                let detail = match (&entry.concept_type, &entry.title, &entry.description) {
+                    (Some(ct), t, Some(d)) => format!("[{ct}] {t} — {d}"),
+                    (Some(ct), t, None) => format!("[{ct}] {t}"),
+                    (None, t, Some(d)) => format!("{t} — {d}"),
+                    (None, t, None) => t.clone(),
+                };
+                let new_text = if needs_closing_paren {
+                    format!("{})", entry.root_rel_path)
+                } else {
+                    entry.root_rel_path.clone()
+                };
+                items.push(CompletionItem {
+                    label: entry.root_rel_path.clone(),
+                    kind: Some(CompletionItemKind::FILE),
+                    detail: Some(detail),
+                    filter_text: Some(format!("{} {}", entry.root_rel_path, entry.title)),
+                    text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                        range: LspRange::new(start_pos, end_pos),
+                        new_text,
                     })),
                     ..Default::default()
                 });
@@ -520,6 +589,17 @@ mod tests {
 
         // ATX heading `# Title` should NOT trigger tag completion
         assert_eq!(detect_completion_trigger("# Title", 7), None);
+
+        // OKF bundle-root-relative Markdown link `](/sys`
+        let line = "See [DENON](/sys";
+        assert_eq!(
+            detect_completion_trigger(line, line.len()),
+            Some(TriggerKind::OkfPath {
+                replace_start: 12,
+                query: "/sys".into(),
+                needs_closing_paren: true,
+            })
+        );
     }
 
     #[test]

@@ -849,7 +849,124 @@ fn render_explorer_body(
         ))
         .when(app.section_workspace_open, |el| {
             let prompt_card = render_explorer_prompt_card(app, palette, cx);
-            let el = el.when_some(prompt_card, |el, card| el.child(card));
+            let okf_banner = app.okf_bundle.clone().map(|bundle| {
+                let index_path = bundle.index_path.clone();
+                let log_path = bundle.log_path.clone();
+                let new_concept_dir = if bundle.root.join("concepts").is_dir() {
+                    bundle.root.join("concepts")
+                } else {
+                    bundle.root.clone()
+                };
+                div()
+                    .mx(px(8.))
+                    .my(px(4.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.code_bg)
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(3.))
+                                            .bg(palette.accent_soft)
+                                            .text_color(palette.accent)
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(format!("OKF {}", bundle.profile.as_str())),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(palette.fg_muted)
+                                            .child(format!("{} concepts", bundle.concept_count)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("explorer-okf-new-concept")
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .text_size(px(10.))
+                                    .text_color(palette.accent)
+                                    .cursor_pointer()
+                                    .tooltip(tip("Create a new OKF concept note with frontmatter"))
+                                    .hover(|s| s.bg(palette.hover_bg))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.start_explorer_prompt(
+                                            ExplorerPromptKind::NewOkfConcept,
+                                            new_concept_dir.clone(),
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("+ Concept"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .id("explorer-okf-open-index")
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(3.))
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .text_size(px(10.))
+                                    .text_color(palette.fg)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.hover_bg))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_file_path(index_path.clone(), window, cx);
+                                    }))
+                                    .child("index.md"),
+                            )
+                            .when_some(log_path, |row, lp| {
+                                row.child(
+                                    div()
+                                        .id("explorer-okf-open-log")
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(3.))
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .text_size(px(10.))
+                                        .text_color(palette.fg)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(palette.hover_bg))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_file_path(lp.clone(), window, cx);
+                                        }))
+                                        .child("log.md"),
+                                )
+                            }),
+                    )
+            });
+            let el = el
+                .when_some(okf_banner, |el, banner| el.child(banner))
+                .when_some(prompt_card, |el, card| el.child(card));
             if app.explorer.root.is_none() {
                 el.child(
                     div()
@@ -1836,6 +1953,10 @@ fn render_explorer_prompt_card(
         .unwrap_or_else(|| prompt.target_dir.to_string_lossy().to_string());
     let (heading, confirm_label) = match prompt.kind {
         ExplorerPromptKind::NewNote => (format!("New note in {dir_name}"), "Create"),
+        ExplorerPromptKind::NewOkfConcept => (
+            format!("New OKF concept in {dir_name} (Title | Type)"),
+            "Create",
+        ),
         ExplorerPromptKind::NewFolder => (format!("New folder in {dir_name}"), "Create"),
         ExplorerPromptKind::Rename => (
             "Rename (auto-updates vault links)".to_string(),
@@ -1962,10 +2083,13 @@ pub fn render_explorer_context_menu(
     let p_open = path.clone();
     let is_bookmarked = !is_dir && app.bookmarks.is_bookmarked(&path);
     let p_bookmark = path.clone();
+    let is_okf_bundle = app.okf_bundle.is_some();
     let p_new_note_dir = target_dir_for_create.clone();
+    let p_new_okf_dir = target_dir_for_create.clone();
     let p_new_folder_dir = target_dir_for_create;
     let p_dup = path.clone();
     let p_wiki = path.clone();
+    let p_okf_link = path.clone();
     let p_rename = path.clone();
     let p_copy_abs = path.clone();
     let p_copy_rel = path.clone();
@@ -2047,6 +2171,25 @@ pub fn render_explorer_context_menu(
                         );
                     }),
                 ))
+                .when(is_okf_bundle, |el| {
+                    el.child(explorer_menu_item(
+                        "exp-ctx-new-okf-concept",
+                        IconName::Plus,
+                        "New OKF Concept…",
+                        None,
+                        false,
+                        palette,
+                        cx.listener(move |this, _, window, cx| {
+                            this.start_explorer_prompt(
+                                ExplorerPromptKind::NewOkfConcept,
+                                p_new_okf_dir.clone(),
+                                None,
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                })
                 .child(explorer_menu_item(
                     "exp-ctx-new-folder",
                     IconName::Folder,
@@ -2120,6 +2263,19 @@ pub fn render_explorer_context_menu(
                         );
                     }),
                 ))
+                .when(is_md && is_okf_bundle, |el| {
+                    el.child(explorer_menu_item(
+                        "exp-ctx-copy-okf-link",
+                        IconName::Copy,
+                        "Copy OKF Link (/dir/file.md)",
+                        None,
+                        false,
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            this.copy_explorer_okf_link(&p_okf_link, cx);
+                        }),
+                    ))
+                })
                 .when(is_md, |el| {
                     el.child(explorer_menu_item(
                         "exp-ctx-copy-wikilink",

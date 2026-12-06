@@ -758,6 +758,16 @@ pub struct GraphNode {
     pub id: String,
     pub file: String,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub concept_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub okf_role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_stale: bool,
     pub words: usize,
     pub approx_tokens: usize,
     pub headings: usize,
@@ -853,11 +863,32 @@ pub fn build_markdown_graph(root: &Path) -> WorkspaceGraphReport {
             .filter(|s| !s.is_empty())
             .collect();
         file_slugs.insert(norm.clone(), slugs);
-        let title = doc
-            .headings
-            .first()
-            .map(|h| h.text.clone())
+        let okf_meta = doc
+            .frontmatter
+            .as_ref()
+            .map(crate::dialects::okf::parse_okf_frontmatter);
+        let okf_role_enum =
+            crate::dialects::okf::classify_okf_file_role(&rel, okf_meta.as_ref());
+        let okf_role = if matches!(
+            okf_role_enum,
+            crate::dialects::okf::OkfFileRole::Other
+        ) {
+            None
+        } else {
+            Some(okf_role_enum.as_str().to_string())
+        };
+        let title = okf_meta
+            .as_ref()
+            .and_then(|m| m.title.clone())
+            .or_else(|| doc.headings.first().map(|h| h.text.clone()))
             .unwrap_or_else(|| rel.clone());
+        let concept_type = okf_meta.as_ref().and_then(|m| m.concept_type.clone());
+        let description = okf_meta.as_ref().and_then(|m| m.description.clone());
+        let status = okf_meta
+            .as_ref()
+            .filter(|m| m.status_explicit)
+            .map(|m| m.status.as_str().to_string());
+        let is_stale = okf_meta.as_ref().is_some_and(|m| m.is_stale);
         let tasks = extract_file_tasks(&rel, &content, &doc);
         let tasks_done = tasks.iter().filter(|t| t.checked).count();
         let tasks_todo = tasks.len().saturating_sub(tasks_done);
@@ -872,6 +903,11 @@ pub fn build_markdown_graph(root: &Path) -> WorkspaceGraphReport {
                 id: heading_slug(&rel),
                 file: rel,
                 title,
+                concept_type,
+                description,
+                okf_role,
+                status,
+                is_stale,
                 words: doc.stats.words,
                 approx_tokens: approx_tokens(&content),
                 headings: doc.headings.len(),
@@ -935,28 +971,17 @@ pub fn build_markdown_graph(root: &Path) -> WorkspaceGraphReport {
             }
         }
 
-        let parent = from_abs.parent().unwrap_or(base);
         for (url, line) in links {
-            let trimmed = url.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with('#')
-                || trimmed.starts_with("http://")
-                || trimmed.starts_with("https://")
-                || trimmed.starts_with("mailto:")
-                || trimmed.starts_with("data:")
-            {
+            let Some(resolved) = crate::dialects::okf::resolve_markdown_link_path(
+                &url,
+                Some(&from_abs),
+                Some(base),
+            ) else {
                 continue;
-            }
-            let (file_part, anchor_part) = match trimmed.split_once('#') {
-                Some((f, a)) => (f, Some(a.to_string())),
-                None => (trimmed, None),
             };
-            let file_clean = file_part.split('?').next().unwrap_or(file_part);
-            if file_clean.is_empty() {
-                continue;
-            }
-            let candidate = parent.join(file_clean);
-            let ext_is_md = Path::new(file_clean)
+            let candidate = resolved.path;
+            let anchor_part = resolved.anchor;
+            let ext_is_md = candidate
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| {
@@ -965,9 +990,6 @@ pub fn build_markdown_graph(root: &Path) -> WorkspaceGraphReport {
                         "md" | "markdown" | "mdown" | "mkd" | "mdx"
                     )
                 });
-            if !ext_is_md && !candidate.exists() {
-                continue;
-            }
             if !ext_is_md {
                 continue;
             }

@@ -684,6 +684,116 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
             }
         }
 
+        "vmd_okf_bundle_overview" => {
+            let Some(path_raw) = args.get("path").and_then(Value::as_str) else {
+                return tool_err("missing required parameter `path`");
+            };
+            let include_issues = args
+                .get("include_issues")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            match crate::dialects::okf::analyze_okf_bundle(Path::new(path_raw)) {
+                Ok(analysis) => {
+                    let mut payload = json!({
+                        "status": analysis.status,
+                        "validation_summary": {
+                            "ok": analysis.validation.ok,
+                            "errors": analysis.validation.errors,
+                            "warnings": analysis.validation.warnings,
+                        }
+                    });
+                    if include_issues {
+                        payload["issues"] =
+                            serde_json::to_value(analysis.validation.issues).unwrap_or_default();
+                    }
+                    tool_ok(payload)
+                }
+                Err(e) => tool_err(e),
+            }
+        }
+
+        "vmd_okf_query_concepts" => {
+            let Some(path_raw) = args.get("path").and_then(Value::as_str) else {
+                return tool_err("missing required parameter `path`");
+            };
+            let type_filter = args.get("type").and_then(Value::as_str);
+            let tag_filter = args.get("tag").and_then(Value::as_str);
+            let status_filter = args.get("status").and_then(Value::as_str);
+            let query_filter = args
+                .get("query")
+                .and_then(Value::as_str)
+                .map(|q| q.trim().to_ascii_lowercase())
+                .filter(|q| !q.is_empty());
+            let stale_only = args
+                .get("stale_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let unindexed_only = args
+                .get("unindexed_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(100)
+                .clamp(1, 500) as usize;
+
+            match crate::dialects::okf::analyze_okf_bundle(Path::new(path_raw)) {
+                Ok(analysis) => {
+                    let concepts: Vec<_> = analysis
+                        .concepts
+                        .into_iter()
+                        .filter(|c| {
+                            if let Some(tf) = type_filter
+                                && !c
+                                    .concept_type
+                                    .as_deref()
+                                    .is_some_and(|t| t.eq_ignore_ascii_case(tf))
+                            {
+                                return false;
+                            }
+                            if let Some(tagf) = tag_filter
+                                && !c.tags.iter().any(|t| t.eq_ignore_ascii_case(tagf))
+                            {
+                                return false;
+                            }
+                            if let Some(sf) = status_filter
+                                && !c.status.eq_ignore_ascii_case(sf)
+                            {
+                                return false;
+                            }
+                            if stale_only && !c.is_stale {
+                                return false;
+                            }
+                            if unindexed_only && c.indexed {
+                                return false;
+                            }
+                            if let Some(q) = &query_filter {
+                                let matched = c.id.to_ascii_lowercase().contains(q)
+                                    || c.title.to_ascii_lowercase().contains(q)
+                                    || c.description
+                                        .as_deref()
+                                        .is_some_and(|d| d.to_ascii_lowercase().contains(q))
+                                    || c.tags.iter().any(|t| t.to_ascii_lowercase().contains(q));
+                                if !matched {
+                                    return false;
+                                }
+                            }
+                            true
+                        })
+                        .take(limit)
+                        .collect();
+                    tool_ok(json!({
+                        "root": analysis.status.root,
+                        "profile": analysis.status.profile,
+                        "count": concepts.len(),
+                        "concepts": concepts,
+                    }))
+                }
+                Err(e) => tool_err(e),
+            }
+        }
+
         other => tool_err(format!("unknown tool `{other}`")),
     }
 }
@@ -981,7 +1091,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "vmd_rename_note",
-            "description": "Rename or move a Markdown note and automatically rewrite all vault-wide Obsidian [[wikilinks]], ![[embeds]], and relative Markdown links pointing to it (skipping code blocks).",
+            "description": "Rename or move a Markdown note and automatically rewrite all vault-wide Obsidian [[wikilinks]], ![[embeds]], OKF root-relative (`/dir/file.md`), and relative Markdown links pointing to it (skipping code blocks).",
             "inputSchema": {
                 "type": "object",
                 "required": ["old_path", "new_path"],
@@ -990,6 +1100,36 @@ fn mcp_tool_definitions() -> Value {
                     "new_path": { "type": "string", "description": "Destination file path." },
                     "vault_root": { "type": "string", "description": "Optional vault/workspace root directory to scan for links (defaults to old_path's parent directory)." },
                     "update_links": { "type": "boolean", "description": "Rewrite incoming wikilinks and Markdown links across the vault (default: true)." }
+                }
+            }
+        },
+        {
+            "name": "vmd_okf_bundle_overview",
+            "description": "Inspect an Open Knowledge Format (OKF v0.1/v0.2) bundle: returns spec profile, concept counts by type, index coverage, broken link count, stale/deprecated counts, last log date, and optional spec lint issues.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Path to the OKF bundle root directory." },
+                    "include_issues": { "type": "boolean", "description": "Include detailed OKF validation issues array (default: true)." }
+                }
+            }
+        },
+        {
+            "name": "vmd_okf_query_concepts",
+            "description": "Progressive-disclosure query over an OKF bundle's concepts, filtering by concept type, tag, status, freshness, index coverage, or text query without reading full document bodies.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Path to the OKF bundle root directory." },
+                    "type": { "type": "string", "description": "Filter by OKF frontmatter `type` (case-insensitive)." },
+                    "tag": { "type": "string", "description": "Filter by frontmatter tag (case-insensitive)." },
+                    "status": { "type": "string", "description": "Filter by OKF `status` (`draft`, `stable`, or `deprecated`)." },
+                    "query": { "type": "string", "description": "Case-insensitive substring match against concept id, title, description, or tags." },
+                    "stale_only": { "type": "boolean", "description": "Return only concepts past their `stale_after` timestamp." },
+                    "unindexed_only": { "type": "boolean", "description": "Return only concepts not linked from root/area `index.md`." },
+                    "limit": { "type": "integer", "description": "Maximum concepts to return (default: 100, max: 500)." }
                 }
             }
         }
@@ -1019,7 +1159,7 @@ mod tests {
         });
         let list_resp = handle_rpc_value(&list_req).unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 16);
 
         // Guard: vmd_write_section replace without `content` must return isError: true
         let call_req = json!({

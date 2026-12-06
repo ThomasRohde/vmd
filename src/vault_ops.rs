@@ -321,6 +321,7 @@ pub fn rewrite_links_for_rename(
 
         let (rewritten_line, count) = rewrite_line_outside_code(
             line,
+            vault_root,
             referring_file,
             old_target,
             new_target,
@@ -360,6 +361,7 @@ fn detect_fence(trimmed: &str) -> Option<(u8, usize)> {
 #[allow(clippy::too_many_arguments)]
 fn rewrite_line_outside_code(
     line: &str,
+    vault_root: &Path,
     referring_file: &Path,
     old_target: &Path,
     new_target: &Path,
@@ -447,9 +449,13 @@ fn rewrite_line_outside_code(
             if let Some(rel_close) = line[dest_start..].find(')') {
                 let raw_dest = &line[dest_start..dest_start + rel_close];
                 if !raw_dest.contains('\n') {
-                    if let Some(new_dest) =
-                        rewrite_md_link_dest(raw_dest, referring_file, old_target, new_target)
-                    {
+                    if let Some(new_dest) = rewrite_md_link_dest(
+                        raw_dest,
+                        vault_root,
+                        referring_file,
+                        old_target,
+                        new_target,
+                    ) {
                         out.push_str("](");
                         out.push_str(&new_dest);
                         out.push(')');
@@ -531,6 +537,7 @@ fn rewrite_wikilink_inner(
 
 fn rewrite_md_link_dest(
     raw_dest: &str,
+    vault_root: &Path,
     referring_file: &Path,
     old_target: &Path,
     new_target: &Path,
@@ -560,7 +567,13 @@ fn rewrite_md_link_dest(
 
     let base_dir = referring_file.parent()?;
     let decoded = path_part.replace("%20", " ");
-    let candidate = if Path::new(&decoded).is_absolute() {
+    let is_root_rel = crate::dialects::okf::is_root_relative_md_link(&decoded);
+    let candidate = if is_root_rel {
+        let stripped = decoded.trim_start_matches('/');
+        let root = crate::dialects::okf::find_okf_bundle_root(referring_file)
+            .unwrap_or_else(|| vault_root.to_path_buf());
+        lexical_normalize(&root.join(stripped))
+    } else if Path::new(&decoded).is_absolute() {
         PathBuf::from(&decoded)
     } else {
         lexical_normalize(&base_dir.join(&decoded))
@@ -570,11 +583,19 @@ fn rewrite_md_link_dest(
         return None;
     }
 
-    let had_dot_slash = path_part.starts_with("./");
-    let mut rel_new = compute_relative_path(base_dir, new_target)?;
-    if had_dot_slash && !rel_new.starts_with("../") && !rel_new.starts_with("./") {
-        rel_new = format!("./{rel_new}");
-    }
+    let mut rel_new = if is_root_rel {
+        let root = crate::dialects::okf::find_okf_bundle_root(referring_file)
+            .unwrap_or_else(|| vault_root.to_path_buf());
+        let slash = rel_slash(new_target, &root)?;
+        format!("/{slash}")
+    } else {
+        let had_dot_slash = path_part.starts_with("./");
+        let mut r = compute_relative_path(base_dir, new_target)?;
+        if had_dot_slash && !r.starts_with("../") && !r.starts_with("./") {
+            r = format!("./{r}");
+        }
+        r
+    };
     if path_part.contains("%20") || rel_new.contains(' ') {
         rel_new = rel_new.replace(' ', "%20");
     }
@@ -1021,6 +1042,42 @@ mod tests {
         let (daily2, created2) = open_or_create_daily_note(&dir, "Daily", "Templates").unwrap();
         assert!(!created2);
         assert_eq!(daily, daily2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewrites_okf_leading_slash_links_preserving_root_relative_style() {
+        let dir = std::env::temp_dir().join(format!(
+            "vmd_okf_rename_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("systems")).unwrap();
+        std::fs::create_dir_all(dir.join("concepts")).unwrap();
+
+        std::fs::write(
+            dir.join("index.md"),
+            "# Bundle\n\n- [Denon](/systems/denon-old.md#summary)\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("log.md"), "# Log\n").unwrap();
+        let old_sys = dir.join("systems").join("denon-old.md");
+        let new_sys = dir.join("systems").join("denon-desktop.md");
+        std::fs::write(&old_sys, "---\ntype: System\ntitle: DENON\n---\n").unwrap();
+        let concept = dir.join("concepts").join("overview.md");
+        std::fs::write(
+            &concept,
+            "---\ntype: Concept\ntitle: Overview\n---\nSee [DENON](/systems/denon-old.md).\n",
+        )
+        .unwrap();
+
+        let report = rename_with_link_update(Some(&dir), &old_sys, &new_sys, true).unwrap();
+        assert_eq!(report.links_updated, 2);
+        let index_after = std::fs::read_to_string(dir.join("index.md")).unwrap();
+        assert!(index_after.contains("(/systems/denon-desktop.md#summary)"));
+        let concept_after = std::fs::read_to_string(&concept).unwrap();
+        assert!(concept_after.contains("(/systems/denon-desktop.md)"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

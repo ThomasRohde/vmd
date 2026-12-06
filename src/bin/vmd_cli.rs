@@ -38,6 +38,7 @@ fn is_headless_cli(args: &[String]) -> bool {
             | "graph"
             | "backlinks"
             | "rename"
+            | "okf"
             | "context"
             | "query"
             | "history"
