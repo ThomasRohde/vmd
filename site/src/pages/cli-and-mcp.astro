@@ -1,0 +1,217 @@
+---
+import ManualLayout from '../layouts/ManualLayout.astro';
+
+const toc = [
+  { id: 'mcp-setup', label: 'Connecting VMD as an MCP server' },
+  { id: 'mcp-tools', label: 'All 16 MCP tools and 2 resources' },
+  { id: 'cli-reference', label: 'Complete CLI command reference' },
+  { id: 'validation-ci', label: 'Using VMD in CI pipelines' },
+];
+---
+
+<ManualLayout
+  slug="cli-and-mcp"
+  title="CLI, Sidecar IPC, and MCP Server"
+  description="Automate Markdown inspection, surgical section editing, diagram validation, OKF bundle queries, and live GUI presentation from any terminal or AI coding agent."
+  toc={toc}
+>
+  <h2 id="mcp-setup">Connecting VMD as an MCP server</h2>
+  <p>
+    VMD embeds a zero-dependency JSON-RPC 2.0 Model Context Protocol server directly inside the main executable (<code>vmd mcp</code>). Print a client-ready configuration snippet for Antigravity, Claude Code, Claude Desktop, Cursor, or VS Code at any time:
+  </p>
+  <div class="code-block">
+    <button class="copy-code-btn" type="button">Copy</button>
+    <pre><code>{`vmd mcp-config`}</code></pre>
+  </div>
+  <div class="code-block">
+    <button class="copy-code-btn" type="button">Copy</button>
+    <pre><code>{`{
+  "mcpServers": {
+    "vmd": {
+      "command": "vmd",
+      "args": ["mcp"]
+    }
+  }
+}`}</code></pre>
+  </div>
+  <p>
+    You can also copy the configuration with one click inside VMD under <strong>Settings &gt; Agentic Sidecar &amp; MCP</strong>.
+  </p>
+
+  <h2 id="mcp-tools">All 16 MCP tools and 2 resources</h2>
+  <p>
+    Running <code>vmd mcp</code> exposes 16 structural document, knowledge graph, OKF, and live sidecar tools plus 2 live resources (<code>vmd://active</code> and <code>vmd://reviews</code>):
+  </p>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>MCP tool</th>
+          <th>Purpose</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>vmd_active_context</code></td>
+          <td>Inspect what the human currently has open in VMD (active file, section in viewport, open tabs, pending review comments).</td>
+        </tr>
+        <tr>
+          <td><code>vmd_present</code></td>
+          <td>Open or scroll to a specific file, heading section, or line in the live VMD sidecar window (<code>focus: false</code> keeps terminal focus).</td>
+        </tr>
+        <tr>
+          <td><code>vmd_context_pack</code></td>
+          <td>Generate a token-budgeted workspace documentation map covering key project files, outlines, and open tasks.</td>
+        </tr>
+        <tr>
+          <td><code>vmd_read_section</code></td>
+          <td>Read a single heading section by title or slug to save 80 to 95 percent of tokens versus full-file reads.</td>
+        </tr>
+        <tr>
+          <td><code>vmd_write_section</code></td>
+          <td>Surgical AST-safe section mutation supporting <code>replace</code>, <code>append</code>, <code>prepend</code>, <code>insert_after</code>, and <code>delete</code>.</td>
+        </tr>
+        <tr>
+          <td><code>vmd_manage_tasks</code></td>
+          <td>List, check, uncheck, toggle, or add GFM <code>- [ ]</code> tasks across a file or workspace.</td>
+        </tr>
+        <tr>
+          <td><code>vmd_frontmatter</code></td>
+          <td>Read, set, or delete YAML frontmatter properties while preserving multi-line lists and mappings.</td>
+        </tr>
+        <tr>
+          <td><code>vmd_search</code></td>
+          <td>Heading-scoped Markdown search returning matches with full <code>H1 &gt; H2 &gt; H3</code> breadcrumbs.</td>
+        </tr>
+        <tr>
+          <td><code>vmd_graph</code></td>
+          <td>Workspace Markdown, Obsidian wikilink, and OKF root-relative link graph with broken links, orphans, and Mermaid output.</td>
+        </tr>
+        <tr>
+          <td><code>vmd_backlinks</code></td>
+          <td>Find all files linking to a target note via wikilinks, embeds, relative paths, or OKF leading-slash paths.</td>
+        </tr>
+        <tr>
+          <td><code>vmd_rename_note</code></td>
+          <td>Rename or move a Markdown note and automatically rewrite all incoming links across the vault while skipping code blocks.</td>
+        </tr>
+        <tr>
+          <td><code>vmd_validate</code></td>
+          <td>Validate relative and OKF links, cross-file heading anchors, OKF frontmatter, Mermaid, Graphviz DOT, and LaTeX Math.</td>
+        </tr>
+        <tr>
+          <td><code>vmd_inspect</code></td>
+          <td>Full document AST summary including frontmatter, word/line/token counts, headings, diagrams, math, wikilinks, and tasks.</td>
+        </tr>
+        <tr>
+          <td><code>vmd_resolve_review</code></td>
+          <td>Mark one or all out-of-band human review annotations resolved once addressed.</td>
+        </tr>
+        <tr>
+          <td><code>vmd_okf_bundle_overview</code></td>
+          <td>Inspect an OKF v0.1/v0.2 bundle: spec profile, concept counts by type, index coverage, broken links, stale counts, last log date, and lint issues.</td>
+        </tr>
+        <tr>
+          <td><code>vmd_okf_query_concepts</code></td>
+          <td>Progressive-disclosure concept query filtered by <code>type</code>, <code>tag</code>, <code>status</code>, <code>stale_only</code>, <code>unindexed_only</code>, or text query.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="cli-reference">Complete CLI command reference</h2>
+  <p>
+    Every headless command runs synchronously via <code>vmd</code> with zero GPU startup overhead and supports <code>--json</code> for deterministic machine parsing.
+  </p>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Command</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>vmd present &lt;file&gt; [--section &lt;h&gt;] [--line &lt;n&gt;]</code></td>
+          <td>Wake the running VMD sidecar window and navigate directly to a file, heading, or line.</td>
+        </tr>
+        <tr>
+          <td><code>vmd inspect &lt;file&gt; [--json]</code></td>
+          <td>Output document AST metrics, headings, frontmatter, diagrams, math, and tasks.</td>
+        </tr>
+        <tr>
+          <td><code>vmd outline &lt;file&gt; [--json]</code></td>
+          <td>List heading hierarchy with slugs and line numbers.</td>
+        </tr>
+        <tr>
+          <td><code>vmd section &lt;file&gt; &lt;heading&gt; [--replace|--append|...]</code></td>
+          <td>Read or surgically mutate a single Markdown section.</td>
+        </tr>
+        <tr>
+          <td><code>vmd frontmatter &lt;file&gt; [--get|--set|--delete]</code></td>
+          <td>Inspect or mutate YAML frontmatter fields safely.</td>
+        </tr>
+        <tr>
+          <td><code>vmd tasks &lt;file|dir&gt; [--open|--toggle|--add]</code></td>
+          <td>Query or update GFM checklist tasks across a file or workspace.</td>
+        </tr>
+        <tr>
+          <td><code>vmd search &lt;query&gt; [dir] [--json]</code></td>
+          <td>Heading-scoped full-text Markdown search.</td>
+        </tr>
+        <tr>
+          <td><code>vmd graph [dir] [--mermaid] [--json]</code></td>
+          <td>Build the workspace Markdown, Obsidian, and OKF link graph.</td>
+        </tr>
+        <tr>
+          <td><code>vmd backlinks &lt;file&gt; [--root &lt;dir&gt;] [--json]</code></td>
+          <td>List all incoming links referencing a target note.</td>
+        </tr>
+        <tr>
+          <td><code>vmd rename &lt;old&gt; &lt;new&gt; [--root &lt;dir&gt;]</code></td>
+          <td>Rename or move a note and rewrite incoming vault links automatically.</td>
+        </tr>
+        <tr>
+          <td><code>vmd okf status|concepts|validate &lt;dir&gt; [--json]</code></td>
+          <td>Inspect OKF bundle health, query concepts progressively, or run full OKF v0.1/v0.2 spec linting.</td>
+        </tr>
+        <tr>
+          <td><code>vmd validate &lt;file|dir&gt; [--okf] [--strict] [--json]</code></td>
+          <td>Compile-check diagrams and math, verify local and OKF links/anchors, and lint OKF frontmatter.</td>
+        </tr>
+        <tr>
+          <td><code>vmd render-diagram &lt;file&gt; -o &lt;out.svg|png&gt;</code></td>
+          <td>Render Mermaid, Graphviz DOT, or LaTeX Math blocks to SVG or HiDPI PNG headlessly.</td>
+        </tr>
+        <tr>
+          <td><code>vmd context [dir] [--budget &lt;tokens&gt;]</code></td>
+          <td>Generate a token-budgeted workspace documentation context pack for AI agents.</td>
+        </tr>
+        <tr>
+          <td><code>vmd review [list|add|resolve|prompt]</code></td>
+          <td>Manage out-of-band human review annotations from the CLI.</td>
+        </tr>
+        <tr>
+          <td><code>vmd status | history | settings | update | context-menu</code></td>
+          <td>Inspect live sidecar status, clear recent history, view settings, check updates, or manage the Windows 11 Explorer shell menu.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="validation-ci">Using VMD in CI pipelines</h2>
+  <p>
+    Because VMD compiles Mermaid, LaTeX, and Graphviz in pure Rust with zero browser dependencies, <code>vmd validate</code> makes a fast documentation gate in GitHub Actions:
+  </p>
+  <div class="code-block">
+    <button class="copy-code-btn" type="button">Copy</button>
+    <pre><code>{`# Validate all Markdown links, anchors, Mermaid, Graphviz, and LaTeX blocks
+vmd validate . --json
+
+# Enforce strict OKF bundle compliance (non-zero exit on errors or warnings)
+vmd okf validate ./knowledge-bundle --strict --json`}</code></pre>
+  </div>
+</ManualLayout>

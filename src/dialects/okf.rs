@@ -1527,6 +1527,27 @@ fn collect_footnote_refs_inlines(inlines: &[Inline], out: &mut Vec<String>) {
     for inline in inlines {
         match inline {
             Inline::FootnoteRef(id) => out.push(id.clone()),
+            Inline::Text(text) => {
+                // OKF v0.2 defines `sources:` in YAML frontmatter (without bottom `[^id]:` defs),
+                // so pulldown-cmark leaves `[^source-id]` as plain text; scan those too.
+                let mut rest = text.as_str();
+                while let Some(pos) = rest.find("[^") {
+                    let after = &rest[pos + 2..];
+                    if let Some(close) = after.find(']') {
+                        let id = &after[..close];
+                        if !id.is_empty()
+                            && id
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                        {
+                            out.push(id.to_string());
+                        }
+                        rest = &after[close + 1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
             Inline::Emphasis(ch)
             | Inline::Strong(ch)
             | Inline::Strikethrough(ch)

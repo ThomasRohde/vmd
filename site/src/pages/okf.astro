@@ -1,0 +1,161 @@
+---
+import ManualLayout from '../layouts/ManualLayout.astro';
+import { SITE_BASE } from '../data/manual';
+
+const toc = [
+  { id: 'bundle-detection', label: 'Automatic bundle detection' },
+  { id: 'root-relative-links', label: 'Root-relative link resolution' },
+  { id: 'concept-card', label: 'Concept cards, trust, and freshness' },
+  { id: 'typed-graph', label: 'Typed GPU Vault Graph View' },
+  { id: 'authoring', label: 'Authoring, autocomplete, and rename' },
+  { id: 'okf-cli-mcp', label: 'OKF CLI and MCP workflows' },
+];
+---
+
+<ManualLayout
+  slug="okf"
+  title="Open Knowledge Format (OKF)"
+  description="Read, author, validate, and visualize OKF v0.1 and v0.2 knowledge bundles natively in VMD with zero configuration."
+  toc={toc}
+>
+  <h2 id="bundle-detection">Automatic bundle detection</h2>
+  <p>
+    <a href="https://okf.md/" target="_blank" rel="noreferrer">Open Knowledge Format (OKF)</a> structures durable knowledge for both humans and AI agents using a root <code>index.md</code> catalog, optional <code>log.md</code>, domain directories (<code>concepts/</code>, <code>systems/</code>, <code>processes/</code>, <code>data/</code>), and typed YAML frontmatter.
+  </p>
+  <p>
+    Whenever you open an OKF bundle folder or even a single concept file nested inside one, VMD walks upward to locate the enclosing bundle root automatically:
+  </p>
+  <ul>
+    <li>Opening a bundle folder prioritizes root <code>index.md</code> automatically so you land directly on the clickable bundle entry point.</li>
+    <li>Opening a single concept note (for example <code>systems/gpu-renderer.md</code>) automatically scopes the Explorer sidebar, Backlinks, Autocomplete, and Vault Graph to the full bundle root.</li>
+    <li>The Explorer sidebar pins a compact OKF bar displaying the detected spec profile (<code>OKF v0.1</code> or <code>OKF v0.2</code>), total concept count, quick-jump buttons for <code>index.md</code> and <code>log.md</code>, and a <strong>+ Concept</strong> scaffolding trigger.</li>
+  </ul>
+
+  <div class="manual-note">
+    <strong>Try the bundled sample:</strong> VMD ships a runnable OKF v0.2 bundle in <code>examples/okf-sample</code>. Run <code>vmd examples\okf-sample</code> or <code>vmd okf status examples\okf-sample</code> to explore it immediately.
+  </div>
+
+  <h2 id="root-relative-links">Root-relative link resolution</h2>
+  <p>
+    OKF bundles use leading-slash bundle-root-relative Markdown links such as <code>[Pure-Rust Rendering](/concepts/pure-rust-rendering.md)</code> alongside sibling-relative links in area indexes. VMD uses one unified resolver across every surface so leading-slash links work reliably on Windows without colliding with drive roots:
+  </p>
+  <ul>
+    <li><strong>Click navigation</strong>: Resolves <code>/dir/concept.md</code>, heading anchors (<code>#summary</code>), line ranges (<code>#L24</code>), and bare concept IDs (<code>/systems/gpu-renderer</code>) while recording history for <kbd>Alt+Left</kbd> / <kbd>Alt+Right</kbd>.</li>
+    <li><strong>Backlinks panel</strong>: Finds incoming references from root <code>index.md</code>, area indexes, and cross-linked concepts.</li>
+    <li><strong>Knowledge graph &amp; validator</strong>: Connects every valid root-relative edge cleanly with zero false-positive broken links.</li>
+    <li><strong>Link-safe rename (<kbd>F2</kbd>)</strong>: Renaming a concept rewrites incoming links while preserving their leading-slash OKF path format (<code>/systems/new-name.md</code>).</li>
+  </ul>
+
+  <h2 id="concept-card">Concept cards, trust, and freshness</h2>
+  <p>
+    When viewing any concept note with a YAML <code>type:</code> field, VMD renders an <strong>OKF Concept Card</strong> above the collapsible YAML Properties editor. Both OKF v0.1 and OKF v0.2 fields are supported:
+  </p>
+
+  <figure class="manual-figure">
+    <img
+      src={`${SITE_BASE}/screenshots/okf-concept-dark.png`}
+      alt="VMD displaying an OKF v0.2 Concept Card with Architecture type pill, concept ID, Human-reviewed badge, resource URL, tags, and provenance sources"
+      loading="lazy"
+      data-zoomable
+    />
+    <figcaption>
+      OKF v0.2 Concept Card displaying concept type, concept ID, human-reviewed trust tier, clickable resource link, tags, and provenance sources alongside the OKF Explorer bar.
+    </figcaption>
+  </figure>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Frontmatter field</th>
+          <th>Spec version</th>
+          <th>Behavior in VMD</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>type</code></td>
+          <td>v0.1+</td>
+          <td>Renders a color-coded concept badge matching the node color in Graph View.</td>
+        </tr>
+        <tr>
+          <td><code>title</code>, <code>description</code></td>
+          <td>v0.1+</td>
+          <td>Displayed prominently on the Concept Card and preferred over generic <code># Summary</code> headings in Graph View.</td>
+        </tr>
+        <tr>
+          <td><code>resource</code>, <code>tags</code>, <code>timestamp</code></td>
+          <td>v0.1+</td>
+          <td>Clickable external/local resource chip, tag pills, and Updated date stamp.</td>
+        </tr>
+        <tr>
+          <td><code>status</code></td>
+          <td>v0.2</td>
+          <td>Highlights <code>draft</code> concepts and outlines <code>deprecated</code> notes with warning styling.</td>
+        </tr>
+        <tr>
+          <td><code>stale_after</code></td>
+          <td>v0.2</td>
+          <td>Compares against UTC date and flags expired concepts with an amber Stale warning badge and graph ring.</td>
+        </tr>
+        <tr>
+          <td><code>generated</code>, <code>verified</code></td>
+          <td>v0.2</td>
+          <td>Computes advisory trust tier: <strong>Human-reviewed</strong> (<code>human:*</code>), <strong>Machine-confirmed</strong>, or <strong>AI-generated · Unverified</strong>.</td>
+        </tr>
+        <tr>
+          <td><code>sources</code></td>
+          <td>v0.2</td>
+          <td>Renders clickable citation rows cross-checked against body <code>[^source-id]</code> references during validation.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="typed-graph">Typed GPU Vault Graph View</h2>
+  <p>
+    Press <kbd>Ctrl+Shift+G</kbd> inside an OKF bundle to launch the interactive typed GPU Vault Graph. Nodes are color-coded by frontmatter <code>type</code>, labeled with frontmatter <code>title</code>, and accompanied by interactive type filter chips.
+  </p>
+  <p>
+    Because catalog files (<code>index.md</code>, area <code>index.md</code>, and <code>log.md</code>) link to dozens of entries and create star-topology hub clutter, VMD provides a one-click <strong>Hide Indexes / Indexes Hidden</strong> toggle that automatically activates on densely interconnected bundles so concept-to-concept architecture stands out immediately.
+  </p>
+
+  <figure class="manual-figure">
+    <img
+      src={`${SITE_BASE}/screenshots/okf-graph-dark.png`}
+      alt="VMD interactive GPU Vault Graph View with color-coded OKF concept nodes, type filter legend, and Indexes Hidden toggle"
+      loading="lazy"
+      data-zoomable
+    />
+    <figcaption>
+      Connected OKF concept graph with six color-coded types, live note filtering, local hop scopes, and catalog hubs hidden cleanly.
+    </figcaption>
+  </figure>
+
+  <h2 id="authoring">Authoring, autocomplete, and rename</h2>
+  <ul>
+    <li><strong>Path Autocomplete</strong>: Typing <code>](/</code> inside the Markdown editor opens live completions of bundle-root-relative OKF paths (<code>/systems/gpu-renderer.md</code>) annotated with each concept's <code>[Type] Title</code>.</li>
+    <li><strong>Copy OKF Link</strong>: Right-click any Markdown file in Explorer and choose <strong>Copy OKF Link (/dir/file.md)</strong> to copy a canonical <code>[Title](/dir/file.md)</code> link to the clipboard.</li>
+    <li><strong>New OKF Concept</strong>: Click <strong>+ Concept</strong> in the OKF Explorer bar or right-click any folder and choose <strong>New OKF Concept</strong>. Enter <code>Title | Type</code> (for example <code>Payment Router | System</code>) to scaffold valid frontmatter and automatically append the concept to that area's <code>index.md</code>.</li>
+  </ul>
+
+  <h2 id="okf-cli-mcp">OKF CLI and MCP workflows</h2>
+  <p>
+    Scheduled Codex, Claude, or CI jobs that maintain OKF bundles can inspect health, query concepts by progressive disclosure, and enforce spec hygiene using JSON-first commands:
+  </p>
+  <div class="code-block">
+    <button class="copy-code-btn" type="button">Copy</button>
+    <pre><code>{String.raw`# Inspect bundle profile, concept counts, coverage, broken links, and last log date
+vmd okf status C:\path\to\bundle --json
+
+# Progressive-disclosure concept catalog query without reading full bodies
+vmd okf concepts C:\path\to\bundle --type System --json
+vmd okf concepts C:\path\to\bundle --stale --unindexed --json
+
+# Full v0.1 + v0.2 spec lint (exit code 1 on errors, or on warnings with --strict)
+vmd okf validate C:\path\to\bundle --strict --json`}</code></pre>
+  </div>
+  <p>
+    You can disable OKF auto-detection anytime under <strong>Settings &gt; Dialects &amp; Plugins &gt; Open Knowledge Format (OKF v0.1 + v0.2)</strong>.
+  </p>
+</ManualLayout>

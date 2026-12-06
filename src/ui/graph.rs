@@ -154,8 +154,8 @@ pub fn layout_from_report(root: &Path, report: &WorkspaceGraphReport) -> VaultGr
 
     // Fruchterman-Reingold relaxation (capped iterations for snappy O(N^2) performance)
     if n > 1 {
-        let area_span = (n as f32).sqrt().max(2.0) * 145.0;
-        let k = (area_span / (n as f32).sqrt()).max(64.0);
+        let area_span = (n as f32).sqrt().max(2.0) * 112.0;
+        let k = (area_span / (n as f32).sqrt()).max(54.0);
         let k_sq = k * k;
         let iterations = if n > 250 { 70 } else { 130 };
         let mut disp = vec![(0.0_f32, 0.0_f32); n];
@@ -719,6 +719,9 @@ pub fn render_graph_surface(
                                     palette.fg_muted
                                 })
                                 .cursor_pointer()
+                                .tooltip(tip(format!(
+                                    "Toggle visibility of {orphan_count} unlinked orphan note(s)"
+                                )))
                                 .hover(|s| s.bg(palette.hover_bg))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.graph_hide_orphans = !this.graph_hide_orphans;
@@ -780,7 +783,7 @@ pub fn render_graph_surface(
                         .gap(px(6.))
                         .when_some(app.graph_filter_input.as_ref(), |el, inp| {
                             el.child(
-                                div().w(px(190.)).child(
+                                div().w(px(136.)).child(
                                     Input::new(inp)
                                         .prefix(Icon::new(IconName::Search).size(px(12.)))
                                         .cleanable(true),
@@ -791,9 +794,7 @@ pub fn render_graph_surface(
                             div()
                                 .text_size(px(11.))
                                 .text_color(palette.fg_muted)
-                                .child(format!(
-                                    "{shown_nodes}/{total_nodes} notes · {shown_edges} links · {orphan_count} orphans"
-                                )),
+                                .child(format!("{shown_nodes}/{total_nodes} · {shown_edges} links")),
                         )
                         .child(
                             div()

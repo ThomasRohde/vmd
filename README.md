@@ -1,12 +1,15 @@
 # VMD — Native Markdown & Mermaid Sidecar for Human and Agentic Engineering
 
+[![Manual](https://img.shields.io/badge/Manual-GitHub%20Pages-339af0.svg)](https://thomasrohde.github.io/vmd/)
 [![CI](https://github.com/ThomasRohde/vmd/actions/workflows/ci.yml/badge.svg)](https://github.com/ThomasRohde/vmd/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ThomasRohde/vmd?color=007acc&label=Download)](https://github.com/ThomasRohde/vmd/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-007acc.svg)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20GPUI%20%2B%20GPUI%20Kit-orange.svg)](Cargo.toml)
-[![Mermaid + MCP](https://img.shields.io/badge/Pure--Rust-Mermaid%20%2B%20Embedded%20MCP-3fb950.svg)](src/mcp.rs)
+[![Mermaid + MCP](https://img.shields.io/badge/Pure--Rust-Mermaid%20%2B%20OKF%20%2B%20MCP-3fb950.svg)](src/mcp.rs)
 
-**VMD** is an ultra-fast, GPU-accelerated native Markdown viewer, editor, **embedded MCP server**, and **bidirectional engineering sidecar** built in **Rust**, **GPUI**, and **GPUI Kit** — engineered for sub-second cold-opening of `.md` files and seamless live collaboration with AI coding agents (Antigravity, Claude Code, Cursor, Codex).
+**VMD** is an ultra-fast, GPU-accelerated native Markdown viewer, editor, **OKF knowledge workbench**, **embedded MCP server**, and **bidirectional engineering sidecar** built in **Rust**, **GPUI**, and **GPUI Kit** — engineered for sub-second cold-opening of `.md` files and seamless live collaboration with AI coding agents (Antigravity, Claude Code, Cursor, Codex).
+
+> **Read the full interactive manual:** [**thomasrohde.github.io/vmd**](https://thomasrohde.github.io/vmd/)
 
 ![VMD Dark+ Sidecar View](docs/screenshots/view-dark.png)
 
@@ -26,9 +29,10 @@
   - **LaTeX Math** (`latex-rust` with TeX box layout + embedded **STIX Two Math** for `$$...$$`, ```` ```math ````, and hybrid inline `$...$`).
   - **Graphviz DOT** (`graphviz-pure` across all 8 engines: `dot`, `neato`, `fdp`, `sfdp`, `twopi`, `circo`, `osage`, `patchwork`, auto-themed for Dark+/Light+).
   - **Obsidian Flavored Markdown & Native Vault PKM**: `[[wikilinks]]`, `[[Target|Alias]]`, `[[Target#Heading]]`, `![[embeds]]`, clickable `#tag` pills, extended & foldable `> [!callout]-/+`, Explorer file CRUD with **link-safe rename**, **Back/Forward navigation** (`Alt+Left`/`Alt+Right`), **Bookmarks** (`Ctrl+D`), **Hierarchical Vault Tag Explorer**, **Unlinked Mentions** (1-click `Link`), **Daily Notes** (`Ctrl+Shift+D`) & **Templates** (`Ctrl+Shift+I`), interactive **YAML Properties**, native **`[[`/`#` editor autocomplete**, **clipboard PNG image paste** (`Ctrl+V`), and an **Interactive GPU Vault Graph View** (`Ctrl+Shift+G`).
+  - **Open Knowledge Format (OKF v0.1 + v0.2)**: Automatic bundle detection, root `index.md` auto-open, unified leading-`/` root-relative link resolution, OKF Concept Cards with trust tiers, freshness alerts, and clickable provenance `sources`, typed GPU Vault Graph (`Indexes Hidden` toggle + type filter chips), `](/` editor autocomplete, `vmd okf` CLI, and 2 OKF MCP tools.
   - **Opt-in External CLI Dialect Plugins**: Declarative JSON manifests in `%APPDATA%\vmd\plugins\*.json` for D2, PlantUML, Typst, etc.
   - Every visual block supports **Full-Window Zoom Lightbox**, **1-click Copy SVG**, **Export PNG/SVG**, **Source** toggle, and **`+ Review`** anchoring.
-- **Embedded Model Context Protocol Server (`vmd mcp`)**: Built directly into the single binary — exposes 14 structural Markdown, pure-Rust multi-dialect validation, workspace search/graph/backlinks, link-safe note renaming (`vmd_rename_note`), task board, and live sidecar presentation tools over JSON-RPC 2.0 stdio.
+- **Embedded Model Context Protocol Server (`vmd mcp`)**: Built directly into the single binary — exposes 16 structural Markdown, pure-Rust multi-dialect validation, OKF progressive-disclosure querying, workspace search/graph/backlinks, link-safe note renaming (`vmd_rename_note`), task board, and live sidecar presentation tools over JSON-RPC 2.0 stdio.
 - **VS Code & Windows 11 Power UX + Auto-Updates**:
   - **Command Palette (`Ctrl+Shift+P`)**, **Quick Open (`Ctrl+P` / `@heading`)**, **Floating Find (`Ctrl+F`)**, **Workspace Search (`Ctrl+Shift+F`)**, **Tasks & Review Queue**, **Tab & Explorer Right-Click Context Menus**, **Native Windows 11 `"Open in VMD"` Explorer Shell Extension**, **Inline Local GPU Images**, and **35 live Settings (`Ctrl+,`)**.
   - **VS Code-Style Auto-Updater**: Background checks against GitHub Releases, pure-Rust FIPS 180-4 **SHA-256 verification**, Settings gear badge, and 1-click **`↻ Restart to Update`** with full session restore.
@@ -36,6 +40,12 @@
 ---
 
 ## Screenshots
+
+### Native OKF v0.2 Concept Card, Provenance & Quick-Jump Bar
+![VMD OKF Concept Card](docs/screenshots/okf-concept-dark.png)
+
+### Typed Interactive GPU Vault Graph View (`Ctrl+Shift+G`)
+![VMD Typed GPU Vault Graph](docs/screenshots/okf-graph-dark.png)
 
 ### Pure-Rust Multi-Dialect Engine (LaTeX Math, Graphviz DOT & Obsidian Wikilinks)
 ![VMD Multi-Dialect Pure-Rust Engine](docs/screenshots/dialects-dark.png)
@@ -58,7 +68,7 @@
 
 ### Option 1: Windows Installer (Recommended)
 
-Download **`VMD-Setup-0.3.0-x64.exe`** from [**GitHub Releases**](https://github.com/ThomasRohde/vmd/releases/latest) and run it:
+Download **`VMD-Setup-1.0.0-x64.exe`** from [**GitHub Releases**](https://github.com/ThomasRohde/vmd/releases/latest) and run it:
 
 - Per-user install to `%LOCALAPPDATA%\Programs\VMD` (zero UAC prompt, automatically closes running/tray instances on upgrade)
 - Optional **`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx` file associations**
@@ -102,7 +112,7 @@ vmd mcp-config
 }
 ```
 
-### Exposed MCP Tools (13 Tools + 2 Live Resources)
+### Exposed MCP Tools (16 Tools + 2 Live Resources)
 
 | MCP Tool | Purpose |
 | :--- | :--- |
@@ -114,11 +124,14 @@ vmd mcp-config
 | `vmd_manage_tasks` | List, `check`, `uncheck`, `toggle`, or `add` GFM `- [ ]` checklist tasks across a file or workspace |
 | `vmd_frontmatter` | Read, `set`, or `delete` YAML frontmatter metadata cleanly |
 | `vmd_search` | Heading-scoped Markdown search returning hits with `H1 › H2 › H3` section breadcrumbs |
-| `vmd_graph` | Workspace Markdown & Obsidian wikilink graph, broken doc links, orphans, and ready-to-render Mermaid diagram |
-| `vmd_backlinks` | Discover all workspace Markdown files linking to a target note via Obsidian `[[wikilinks]]`, `![[embeds]]`, or relative links |
-| `vmd_validate` | Lint relative links, heading anchors, and compile-verify Mermaid, Graphviz DOT, and LaTeX Math in pure Rust |
+| `vmd_graph` | Workspace Markdown, Obsidian wikilink & OKF link graph, broken doc links, orphans, and ready-to-render Mermaid diagram |
+| `vmd_backlinks` | Discover all workspace Markdown files linking to a target note via Obsidian `[[wikilinks]]`, `![[embeds]]`, OKF `/dir/file.md`, or relative links |
+| `vmd_rename_note` | Rename or move a note and rewrite incoming wikilinks, OKF root-relative links, and relative links across the vault |
+| `vmd_validate` | Lint relative/OKF links, heading anchors, OKF frontmatter, and compile-verify Mermaid, Graphviz DOT, and LaTeX Math in pure Rust |
 | `vmd_inspect` | Full document AST summary (frontmatter, word/line/token counts, headings, diagrams, math, wikilinks, code blocks, tasks) |
 | `vmd_resolve_review` | Mark human review comments resolved and live-refresh the VMD sidecar UI |
+| `vmd_okf_bundle_overview` | Inspect an OKF v0.1/v0.2 bundle (spec profile, type distribution, index coverage, broken/stale counts, last log date, and lint issues) |
+| `vmd_okf_query_concepts` | Progressive-disclosure OKF concept query filtered by `type`, `tag`, `status`, `stale_only`, `unindexed_only`, or text query |
 
 ---
 

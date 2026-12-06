@@ -1,6 +1,9 @@
 /target
 /shell-ext/target
 /dist
+/site/node_modules
+/site/dist
+/site/.astro
 Cargo.lock
 shell-ext/Cargo.lock
 *.swp

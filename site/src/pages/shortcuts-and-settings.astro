@@ -1,0 +1,165 @@
+---
+import ManualLayout from '../layouts/ManualLayout.astro';
+import { SITE_BASE } from '../data/manual';
+
+const toc = [
+  { id: 'shortcuts', label: 'Searchable keyboard shortcuts' },
+  { id: 'settings-ui', label: 'Live Settings overlay' },
+  { id: 'settings-categories', label: 'All 36 live settings by category' },
+];
+
+const shortcuts = [
+  { keys: 'Ctrl+P', action: 'Quick Open workspace files (prefix @ for in-document headings)', category: 'Navigation' },
+  { keys: 'Ctrl+Shift+P', action: 'Open Command Palette', category: 'Navigation' },
+  { keys: 'Alt+Left / Alt+Right', action: 'Navigate Back and Forward across visited notes and headings', category: 'Navigation' },
+  { keys: 'Ctrl+Shift+G', action: 'Toggle Interactive GPU Vault Graph View', category: 'Navigation' },
+  { keys: 'Ctrl+D', action: 'Bookmark or unbookmark the active note', category: 'Navigation' },
+  { keys: 'Ctrl+1 / Ctrl+2 / Ctrl+3', action: 'Switch between View, Split, and Edit modes', category: 'Workspace' },
+  { keys: 'Ctrl+B (outside editor)', action: 'Toggle primary Explorer / Outline / Search sidebar', category: 'Workspace' },
+  { keys: 'Ctrl+,', action: 'Open searchable Live Settings overlay', category: 'Workspace' },
+  { keys: 'Ctrl+O / Ctrl+S / Ctrl+W', action: 'Open file, Save active note, Close active tab', category: 'Workspace' },
+  { keys: 'Ctrl+F', action: 'Find inside active document', category: 'Search' },
+  { keys: 'Ctrl+Shift+F', action: 'Search across workspace Markdown with heading breadcrumbs', category: 'Search' },
+  { keys: 'Ctrl+Shift+L', action: 'Toggle Follow Agent auto-scroll mode', category: 'Sidecar' },
+  { keys: 'Ctrl+Shift+A', action: 'Toggle Pin Always-on-Top window state', category: 'Sidecar' },
+  { keys: 'Ctrl+Shift+R', action: 'Copy structured Human-to-Agent Review Prompt', category: 'Sidecar' },
+  { keys: 'Ctrl+Shift+C', action: 'Copy @Context reference with line range and token count', category: 'Sidecar' },
+  { keys: 'Esc', action: 'Close active overlay or minimize VMD to Windows System Tray', category: 'Sidecar' },
+  { keys: 'Ctrl+Shift+N', action: 'Create a new note in the active vault folder', category: 'Vault PKM' },
+  { keys: 'F2', action: 'Link-safe rename of selected Explorer note or folder', category: 'Vault PKM' },
+  { keys: 'Ctrl+Shift+D', action: 'Open or create today\'s Daily Note', category: 'Vault PKM' },
+  { keys: 'Ctrl+Shift+I', action: 'Open Templates picker and expand variables at cursor', category: 'Vault PKM' },
+  { keys: 'Ctrl+Space', action: 'Trigger native [[wikilink]], #tag, or OKF ](/ path autocomplete', category: 'Editor' },
+  { keys: 'Ctrl+B / Ctrl+I', action: 'Wrap or unwrap bold (**text**) or italic (*text*) in editor', category: 'Editor' },
+  { keys: 'Ctrl+K / Ctrl+Shift+K', action: 'Insert Markdown link or wrap inline code (`code`) in editor', category: 'Editor' },
+  { keys: 'Ctrl+Shift+X', action: 'Toggle task checkbox (- [ ] / - [x]) on cursor line', category: 'Editor' },
+  { keys: 'Ctrl+V / Ctrl+Shift+V', action: 'Paste Windows clipboard PNG/DIB screenshot into assets/ and insert image link', category: 'Editor' },
+];
+---
+
+<ManualLayout
+  slug="shortcuts-and-settings"
+  title="Shortcuts and Settings"
+  description="Filter every VMD keyboard shortcut instantly and browse all 36 live settings across Appearance, Editor, Sidecar, Dialects, Updates, and Windows integration."
+  toc={toc}
+>
+  <h2 id="shortcuts">Searchable keyboard shortcuts</h2>
+  <p>
+    Type a key combination, feature name, or category below to filter shortcuts live.
+  </p>
+
+  <div class="filter-bar">
+    <input
+      class="filter-input"
+      id="shortcut-filter"
+      type="search"
+      placeholder="Filter shortcuts (for example graph, okf, Ctrl+Shift, rename)..."
+      aria-label="Filter keyboard shortcuts"
+    />
+    <span class="filter-count" id="shortcut-count">{shortcuts.length} of {shortcuts.length} shortcuts</span>
+  </div>
+
+  <div class="table-wrap">
+    <table id="shortcut-table">
+      <thead>
+        <tr>
+          <th>Shortcut</th>
+          <th>Action</th>
+          <th>Category</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          shortcuts.map((s) => (
+            <tr data-shortcut-row={`${s.keys} ${s.action} ${s.category}`.toLowerCase()}>
+              <td><kbd>{s.keys}</kbd></td>
+              <td>{s.action}</td>
+              <td>{s.category}</td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="settings-ui">Live Settings overlay</h2>
+  <p>
+    Press <kbd>Ctrl+,</kbd> or click the gear icon in the Activity Bar to open VMD's VS Code-style Settings surface. Every preference applies live without restarting, displays a modified indicator with one-click reset, and persists cleanly to <code>%APPDATA%\vmd\settings.json</code>.
+  </p>
+
+  <figure class="manual-figure">
+    <img
+      src={`${SITE_BASE}/screenshots/settings-dark.png`}
+      alt="VMD Settings overlay showing searchable preferences, dialect toggles, auto-updater, and MCP config"
+      loading="lazy"
+      data-zoomable
+    />
+    <figcaption>
+      Searchable Settings surface with category filters, live toggles, auto-update status, and one-click MCP client configuration.
+    </figcaption>
+  </figure>
+
+  <h2 id="settings-categories">All 36 live settings by category</h2>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Category</th>
+          <th>Key settings</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Appearance &amp; Reader</strong></td>
+          <td>Dark+/Light+ theme, reader font size, code font size, reader max width, line height percentage, status bar visibility, breadcrumbs visibility.</td>
+        </tr>
+        <tr>
+          <td><strong>Files &amp; Session</strong></td>
+          <td>Auto-save toggle, auto-save delay (ms), restore previous session on launch, default open mode (View, Split, or Edit).</td>
+        </tr>
+        <tr>
+          <td><strong>Agentic Sidecar &amp; MCP</strong></td>
+          <td>Live file watching, Follow Agent auto-scroll, Live Diff Gutter visibility, single-instance localhost IPC reuse, Pin Always-on-Top, one-click Copy MCP Config.</td>
+        </tr>
+        <tr>
+          <td><strong>Editor Ergonomics</strong></td>
+          <td>Word wrap, line numbers, visible whitespace, synchronized split scrolling, Obsidian embed syntax for pasted clipboard images, Daily Notes folder, Templates folder.</td>
+        </tr>
+        <tr>
+          <td><strong>Markdown &amp; Diagrams</strong></td>
+          <td>Mermaid preset (6 Dark/Light studio palettes), Mermaid HiDPI scale (1.0x to 3.0x), expanded frontmatter properties by default, clickable GFM task checkboxes in View mode.</td>
+        </tr>
+        <tr>
+          <td><strong>Dialects &amp; Plugins</strong></td>
+          <td>LaTeX Math, Graphviz DOT, Obsidian Wikilinks &amp; Embeds, Extended Foldable Callouts, <strong>Open Knowledge Format (OKF v0.1 + v0.2)</strong>, opt-in External CLI Dialect Plugins.</td>
+        </tr>
+        <tr>
+          <td><strong>Window, Explorer &amp; Updates</strong></td>
+          <td>Esc minimizes to System Tray, Markdown-only Explorer filter, native Windows 11 Open in VMD Explorer context menu toggle, Auto-Update mode (Default / Manual / Off), include pre-releases toggle.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <script is:inline>
+    (() => {
+      const input = document.getElementById('shortcut-filter');
+      const countEl = document.getElementById('shortcut-count');
+      const rows = Array.from(document.querySelectorAll('[data-shortcut-row]'));
+      if (!input || !countEl) return;
+
+      input.addEventListener('input', () => {
+        const q = input.value.trim().toLowerCase();
+        let shown = 0;
+        rows.forEach((row) => {
+          const hay = row.getAttribute('data-shortcut-row') || '';
+          const match = !q || hay.includes(q);
+          row.style.display = match ? '' : 'none';
+          if (match) shown += 1;
+        });
+        countEl.textContent = `${shown} of ${rows.length} shortcuts`;
+      });
+    })();
+  </script>
+</ManualLayout>

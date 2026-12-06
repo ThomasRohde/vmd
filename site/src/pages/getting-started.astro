@@ -1,0 +1,113 @@
+---
+import ManualLayout from '../layouts/ManualLayout.astro';
+import { INSTALLER_URL, RELEASE_VERSION, SITE_BASE } from '../data/manual';
+
+const toc = [
+  { id: 'windows-installer', label: 'Windows 11 installer' },
+  { id: 'explorer-menu', label: 'Windows 11 Explorer menu' },
+  { id: 'first-launch', label: 'Launching from CLI or Explorer' },
+  { id: 'auto-updates', label: 'SHA-256 verified auto-updates' },
+  { id: 'build-from-source', label: 'Building from source' },
+];
+---
+
+<ManualLayout
+  slug="getting-started"
+  title="Getting Started"
+  description="Install VMD 1.0.0 on Windows, enable the native Windows 11 Explorer menu, open single files or OKF bundles in under a second, and stay updated automatically."
+  toc={toc}
+>
+  <h2 id="windows-installer">Windows 11 installer</h2>
+  <p>
+    The recommended way to install VMD is the per-user Windows x64 installer. It installs cleanly to <code>%LOCALAPPDATA%\Programs\VMD</code> with zero UAC elevation prompt and gracefully upgrades running or tray-minimized instances.
+  </p>
+  <p>
+    <a class="primary-cta" href={INSTALLER_URL}>Download VMD-Setup-{RELEASE_VERSION}-x64.exe</a>
+  </p>
+  <ul>
+    <li>Installs both <code>vmd.exe</code> (native GPUI desktop app) and <code>bin\vmd.exe</code> (synchronous console launcher on User <code>PATH</code> for PowerShell, terminals, CI, and MCP hosts).</li>
+    <li>Optional file associations for <code>.md</code>, <code>.markdown</code>, <code>.mdown</code>, <code>.mkd</code>, and <code>.mdx</code>.</li>
+    <li>Optional native Windows 11 <strong>Open in VMD</strong> right-click menu for files, folders, and folder backgrounds.</li>
+    <li>Automatic silent upgrades verified via pure-Rust FIPS 180-4 SHA-256 checksums.</li>
+  </ul>
+
+  <div class="code-block">
+    <button class="copy-code-btn" type="button">Copy</button>
+    <pre><code>{String.raw`# Silent install or upgrade from PowerShell
+Start-Process .\VMD-Setup-${RELEASE_VERSION}-x64.exe -ArgumentList "/S" -Wait
+
+# Verify CLI installation and enabled dialects
+vmd --version --json`}</code></pre>
+  </div>
+
+  <h2 id="explorer-menu">Windows 11 Explorer menu</h2>
+  <p>
+    VMD ships a zero-dependency pure-Rust COM shell extension (<code>vmd_explorer_command.dll</code>) packaged with a Sparse MSIX manifest so <strong>Open in VMD</strong> appears directly in Windows 11's modern right-click menu alongside classic registry fallback entries.
+  </p>
+  <p>
+    You can inspect, install, or remove Explorer integration at any time from <strong>Settings &gt; Window &amp; System</strong> or from the terminal:
+  </p>
+  <div class="code-block">
+    <button class="copy-code-btn" type="button">Copy</button>
+    <pre><code>{`vmd context-menu status --json
+vmd context-menu install
+vmd context-menu uninstall`}</code></pre>
+  </div>
+
+  <h2 id="first-launch">Launching from CLI or Explorer</h2>
+  <p>
+    Opening a single file renders Markdown immediately on frame one in <strong>View</strong> mode using <code>pulldown-cmark</code> SIMD. Tree-sitter editor buffers initialize lazily only when you switch to <strong>Split</strong> or <strong>Edit</strong>, and subsequent launches wake the running instance over localhost IPC in under 2 milliseconds.
+  </p>
+  <div class="code-block">
+    <button class="copy-code-btn" type="button">Copy</button>
+    <pre><code>{String.raw`# Open a single file directly in View mode
+vmd README.md
+
+# Open a folder or OKF bundle (OKF bundles auto-open root index.md)
+vmd C:\path\to\knowledge-bundle
+
+# Open in Split mode, pinned Always-on-Top, jumping straight to a heading
+vmd SPEC.md --mode split --always-on-top --section "Architecture"
+
+# Open a dedicated second window without reusing the active instance
+vmd NOTES.md --new-window --no-restore`}</code></pre>
+  </div>
+
+  <figure class="manual-figure">
+    <img
+      src={`${SITE_BASE}/screenshots/view-dark.png`}
+      alt="VMD Dark+ single-file View mode displaying frontmatter properties, headings, callouts, and token stats"
+      loading="lazy"
+      data-zoomable
+    />
+    <figcaption>
+      Cold-opening a Markdown file lands straight in View mode with live token counts, heading quick-copy actions, and background diagram compilation.
+    </figcaption>
+  </figure>
+
+  <h2 id="auto-updates">SHA-256 verified auto-updates</h2>
+  <p>
+    VMD periodically checks GitHub Releases (<code>ThomasRohde/vmd</code>) in the background. When a newer release is available, a subtle dot appears on the Settings gear icon. VMD downloads the installer, verifies its SHA-256 digest against <code>SHA256SUMS.txt</code> in pure Rust, and offers a one-click <strong>Restart to Update</strong> button that preserves your open tabs and session.
+  </p>
+  <div class="code-block">
+    <button class="copy-code-btn" type="button">Copy</button>
+    <pre><code>{`# Check for updates headlessly or inspect update policy
+vmd update --check --json`}</code></pre>
+  </div>
+
+  <h2 id="build-from-source">Building from source</h2>
+  <p>
+    Building VMD requires a recent Rust toolchain (<code>1.85+</code> / Edition 2024) on Windows x64, plus optional <a href="https://nsis.sourceforge.io/" target="_blank" rel="noreferrer">NSIS</a> if you want to package the Windows installer.
+  </p>
+  <div class="code-block">
+    <button class="copy-code-btn" type="button">Copy</button>
+    <pre><code>{String.raw`# Run unit, dialect, OKF, and MCP protocol tests
+cargo test --bin vmd
+
+# Build optimized release binaries (vmd.exe + vmd-cli.exe)
+cargo build --release --bins
+
+# Build the Windows installer into dist/VMD-Setup-${RELEASE_VERSION}-x64.exe
+.\installer\build-installer.ps1`}</code></pre>
+  </div>
+</ManualLayout>

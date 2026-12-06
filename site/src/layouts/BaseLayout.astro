@@ -1,0 +1,209 @@
+---
+import '../styles/global.css';
+import {
+  MANUAL_CHAPTERS,
+  RELEASE_URL,
+  RELEASE_VERSION,
+  REPO_URL,
+  SITE_BASE,
+} from '../data/manual';
+
+interface Props {
+  title: string;
+  description: string;
+  activeNav?: string;
+  isDocs?: boolean;
+}
+
+const { title, description, activeNav = 'overview', isDocs = false } = Astro.props;
+const fullTitle = title === 'VMD' ? `VMD ${RELEASE_VERSION} Manual` : `${title} | VMD Manual`;
+---
+
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content={description} />
+    <link rel="icon" type="image/svg+xml" href={`${SITE_BASE}/favicon.svg`} />
+    <link rel="icon" type="image/png" href={`${SITE_BASE}/vmd-logo.png`} />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <title>{fullTitle}</title>
+    <script is:inline>
+      (() => {
+        try {
+          const saved = localStorage.getItem('vmd-manual-theme');
+          if (saved === 'light' || saved === 'dark') {
+            document.documentElement.setAttribute('data-theme', saved);
+          }
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body>
+    <header class:list={['site-header', isDocs && 'is-docs']} id="site-header">
+      <div class="header-inner">
+        <a class="brand-link" href={`${SITE_BASE}/`}>
+          <img src={`${SITE_BASE}/favicon.svg`} alt="VMD logo" width="28" height="28" />
+          <span>VMD</span>
+        </a>
+
+        <nav class="nav-links" aria-label="Primary manual navigation">
+          <a href={`${SITE_BASE}/`} aria-current={activeNav === 'overview' ? 'page' : undefined}>
+            Overview
+          </a>
+          {
+            MANUAL_CHAPTERS.map((chapter) => (
+              <a
+                href={chapter.href}
+                aria-current={activeNav === chapter.slug ? 'page' : undefined}
+              >
+                {chapter.navLabel}
+              </a>
+            ))
+          }
+        </nav>
+
+        <div class="header-actions">
+          <a class="icon-btn" href={REPO_URL} target="_blank" rel="noreferrer">
+            GitHub
+          </a>
+          <button
+            class="icon-btn"
+            type="button"
+            id="theme-toggle"
+            aria-label="Toggle color theme"
+          >
+            Light
+          </button>
+          <button
+            class="icon-btn mobile-menu-btn"
+            type="button"
+            id="mobile-menu-toggle"
+            aria-expanded="false"
+            aria-controls="mobile-drawer"
+          >
+            Menu
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <nav class="mobile-drawer" id="mobile-drawer" aria-label="Mobile manual navigation">
+      <a href={`${SITE_BASE}/`}>Overview</a>
+      {MANUAL_CHAPTERS.map((chapter) => <a href={chapter.href}>{chapter.title}</a>)}
+      <a href={RELEASE_URL} target="_blank" rel="noreferrer">Download v{RELEASE_VERSION}</a>
+    </nav>
+
+    <main>
+      <slot />
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <div>
+          <strong>VMD {RELEASE_VERSION}</strong>. Pure-Rust GPU Markdown viewer, editor, OKF workbench, and embedded MCP server.
+        </div>
+        <div class="footer-links">
+          <a href={`${SITE_BASE}/getting-started/`}>Install</a>
+          <a href={`${SITE_BASE}/okf/`}>OKF Guide</a>
+          <a href={`${SITE_BASE}/cli-and-mcp/`}>CLI &amp; MCP</a>
+          <a href={RELEASE_URL} target="_blank" rel="noreferrer">Releases</a>
+          <a href={REPO_URL} target="_blank" rel="noreferrer">Source on GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <div class="lightbox" id="vmd-lightbox" role="dialog" aria-modal="true" aria-label="Screenshot preview">
+      <button class="lightbox-close" type="button" id="vmd-lightbox-close">Close</button>
+      <img id="vmd-lightbox-img" src="" alt="" />
+    </div>
+
+    <script is:inline>
+      (() => {
+        const root = document.documentElement;
+        const themeBtn = document.getElementById('theme-toggle');
+        const syncThemeLabel = () => {
+          const isLight = root.getAttribute('data-theme') === 'light';
+          if (themeBtn) themeBtn.textContent = isLight ? 'Dark' : 'Light';
+        };
+        syncThemeLabel();
+
+        if (themeBtn) {
+          themeBtn.addEventListener('click', () => {
+            const next = root.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+            root.setAttribute('data-theme', next);
+            try {
+              localStorage.setItem('vmd-manual-theme', next);
+            } catch {}
+            syncThemeLabel();
+          });
+        }
+
+        const header = document.getElementById('site-header');
+        const updateHeader = () => {
+          if (!header) return;
+          header.classList.toggle('is-scrolled', window.scrollY > 12);
+        };
+        updateHeader();
+        window.addEventListener('scroll', updateHeader, { passive: true });
+
+        const menuBtn = document.getElementById('mobile-menu-toggle');
+        const drawer = document.getElementById('mobile-drawer');
+        if (menuBtn && drawer) {
+          menuBtn.addEventListener('click', () => {
+            const open = drawer.classList.toggle('is-open');
+            menuBtn.setAttribute('aria-expanded', String(open));
+            menuBtn.textContent = open ? 'Close' : 'Menu';
+          });
+        }
+
+        const lightbox = document.getElementById('vmd-lightbox');
+        const lightboxImg = document.getElementById('vmd-lightbox-img');
+        const lightboxClose = document.getElementById('vmd-lightbox-close');
+        const closeLightbox = () => {
+          if (lightbox) lightbox.classList.remove('is-open');
+        };
+        document.querySelectorAll('img[data-zoomable]').forEach((img) => {
+          img.addEventListener('click', () => {
+            if (!lightbox || !lightboxImg) return;
+            lightboxImg.setAttribute('src', img.getAttribute('src') || '');
+            lightboxImg.setAttribute('alt', img.getAttribute('alt') || '');
+            lightbox.classList.add('is-open');
+          });
+        });
+        if (lightboxClose) lightboxClose.addEventListener('click', closeLightbox);
+        if (lightbox) {
+          lightbox.addEventListener('click', (e) => {
+            if (e.target === lightbox) closeLightbox();
+          });
+        }
+        document.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') closeLightbox();
+        });
+
+        document.querySelectorAll('.code-block').forEach((block) => {
+          const btn = block.querySelector('.copy-code-btn');
+          const code = block.querySelector('pre code');
+          if (!btn || !code) return;
+          btn.addEventListener('click', async () => {
+            try {
+              await navigator.clipboard.writeText(code.textContent || '');
+              btn.textContent = 'Copied';
+              setTimeout(() => {
+                btn.textContent = 'Copy';
+              }, 1600);
+            } catch {
+              btn.textContent = 'Failed';
+            }
+          });
+        });
+      })();
+    </script>
+  </body>
+</html>

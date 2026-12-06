@@ -22,6 +22,33 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.0.0] - 2026-12-06
+
+First stable **1.0.0** release of **VMD** — introducing **first-class Open Knowledge Format (OKF v0.1 + v0.2)** support, a **typed & connected interactive GPU Vault Graph View**, a complete **Astro Documentation Manual** published on GitHub Pages (`https://thomasrohde.github.io/vmd/`), and full CLI + 16-tool MCP parity.
+
+### Added in 1.0.0
+
+- **Native Open Knowledge Format (OKF v0.1 + v0.2) Support (`src/dialects/okf.rs`)**:
+  - Automatic OKF bundle detection & upward bundle-root discovery (works whether opening a bundle folder or a single nested concept file), prioritizing root `index.md` on folder open.
+  - Unified bundle-root-relative (`/dir/concept.md`) link resolver across click navigation, knowledge graph, backlinks, validation, and link-safe rename (preserving leading-`/` OKF link syntax on rename).
+  - **OKF Concept Header Card** in View mode displaying color-coded `type` pill, Concept ID, `title`, `description`, `status` (`draft`/`stable`/`deprecated`), `stale_after` freshness warnings, v0.2 `generated`/`verified` advisory trust tiers (`Human-reviewed`, `Machine-confirmed`, `AI-generated · Unverified`), clickable `resource` chip, `#tags`, and clickable `sources` citations.
+  - **OKF Explorer Quick-Jump Bar** (`OKF v0.1/v0.2` badge, concept count, 1-click `index.md` & `log.md`, `+ Concept` scaffolding), Explorer context menu **Copy OKF Link (`/dir/file.md`)** & **New OKF Concept…**, native LSP `](/...` path autocomplete, and `dialects.okf` toggle under **Settings → Dialects & Plugins**.
+  - **OKF CLI & MCP Parity**: `vmd okf status|concepts|validate [--json]`, `vmd validate --okf`, and 2 new progressive-disclosure MCP tools (`vmd_okf_bundle_overview`, `vmd_okf_query_concepts` — 16 MCP tools total).
+  - Runnable public **OKF v0.2 sample bundle** in `examples/okf-sample/`.
+- **Typed & Connected GPU Vault Graph View (`src/ui/graph.rs`, `src/workspace.rs`)**:
+  - Color-coded nodes by OKF `concept_type`, interactive **Type filter legend**, **Hide Indexes / Indexes Hidden** catalog hub toggle, frontmatter `title:` priority (preventing `# Summary` collisions), and stale/deprecated node rings.
+  - Fixed `layout_from_report` node-to-edge lookup to index both `node.file` and `node.id` so real vault graphs connect cleanly across all Markdown, Obsidian, and OKF vaults.
+- **Official Astro User Manual on GitHub Pages (`site/`, `.github/workflows/pages.yml`)**:
+  - Multi-chapter documentation site at **https://thomasrohde.github.io/vmd/** with Dark+/Light+ theme switcher, interactive 7-view HiDPI screenshot stage, zoom lightbox, copyable code blocks, and searchable keyboard shortcuts.
+
+### Fixed in 1.0.0
+
+- Background-index Vault, OKF bundle metadata, backlinks, and LSP completions immediately on initial startup (`VmdApp::new`) so Explorer's OKF quick-jump bar and Backlinks appear on frame one without switching tabs.
+- Recognized OKF v0.2 inline `[^source-id]` citations defined in YAML `sources:` without requiring duplicate Markdown bottom footnote definitions.
+- Tightened Graph View toolbar spacing and Fruchterman-Reingold layout span so all toolbar buttons and graph nodes stay cleanly framed with the sidebar open.
+
+---
+
 ## [0.4.0] - 2026-12-06
 
 Major **Native-Rust PKM & Obsidian Alternative** release bringing full Vault file CRUD with link-safe refactoring, Back/Forward navigation, persistent Bookmarks, Hierarchical Vault Tag Explorer, native LSP-backed `[[wikilink]]`/`#tag` editor autocomplete, clipboard PNG image paste, Daily Notes & Templates, Unlinked Mentions with 1-click linking, interactive YAML Properties, an interactive **GPU-accelerated Vault Graph View**, a **native Windows 11 modern Explorer context menu (`Open in VMD`)**, Tab right-click context menu, and hardened MCP/CLI reliability.

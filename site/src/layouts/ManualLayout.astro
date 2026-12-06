@@ -1,0 +1,82 @@
+---
+import BaseLayout from './BaseLayout.astro';
+import { MANUAL_CHAPTERS } from '../data/manual';
+
+interface TocHeading {
+  id: string;
+  label: string;
+}
+
+interface Props {
+  slug: string;
+  title: string;
+  description: string;
+  toc: TocHeading[];
+}
+
+const { slug, title, description, toc } = Astro.props;
+const currentIndex = MANUAL_CHAPTERS.findIndex((c) => c.slug === slug);
+const prevChapter = currentIndex > 0 ? MANUAL_CHAPTERS[currentIndex - 1] : null;
+const nextChapter =
+  currentIndex >= 0 && currentIndex < MANUAL_CHAPTERS.length - 1
+    ? MANUAL_CHAPTERS[currentIndex + 1]
+    : null;
+---
+
+<BaseLayout title={title} description={description} activeNav={slug} isDocs={true}>
+  <div class="docs-shell">
+    <aside class="docs-sidebar" aria-label="Manual chapters">
+      <p class="docs-sidebar-title">Manual chapters</p>
+      <nav class="docs-nav">
+        {
+          MANUAL_CHAPTERS.map((chapter) => (
+            <a
+              href={chapter.href}
+              aria-current={chapter.slug === slug ? 'page' : undefined}
+            >
+              {chapter.title}
+            </a>
+          ))
+        }
+      </nav>
+    </aside>
+
+    <article class="manual-prose">
+      <h1>{title}</h1>
+      <p class="chapter-intro">{description}</p>
+      <slot />
+
+      <nav class="chapter-pager" aria-label="Chapter pagination">
+        {
+          prevChapter && (
+            <a class="pager-link" href={prevChapter.href}>
+              <span class="pager-dir">Previous chapter</span>
+              <span class="pager-title">{prevChapter.title}</span>
+            </a>
+          )
+        }
+        {
+          nextChapter && (
+            <a class="pager-link is-next" href={nextChapter.href}>
+              <span class="pager-dir">Next chapter</span>
+              <span class="pager-title">{nextChapter.title}</span>
+            </a>
+          )
+        }
+      </nav>
+    </article>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <p class="docs-toc-title">On this page</p>
+      <ul>
+        {
+          toc.map((item) => (
+            <li>
+              <a href={`#${item.id}`}>{item.label}</a>
+            </li>
+          ))
+        }
+      </ul>
+    </aside>
+  </div>
+</BaseLayout>

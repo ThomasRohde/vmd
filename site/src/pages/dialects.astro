@@ -1,0 +1,99 @@
+---
+import ManualLayout from '../layouts/ManualLayout.astro';
+import { SITE_BASE } from '../data/manual';
+
+const toc = [
+  { id: 'mermaid', label: 'Pure-Rust Mermaid diagrams' },
+  { id: 'latex', label: 'LaTeX math with STIX Two' },
+  { id: 'graphviz', label: 'Graphviz DOT (8 engines)' },
+  { id: 'obsidian', label: 'Obsidian Flavored Markdown' },
+  { id: 'external-plugins', label: 'Opt-in External CLI Plugins' },
+];
+---
+
+<ManualLayout
+  slug="dialects"
+  title="Pure-Rust Multi-Dialect Engine"
+  description="Render Mermaid diagrams, LaTeX math, Graphviz DOT across eight engines, Obsidian wikilinks and foldable callouts, and optional CLI plugins with zero external runtimes."
+  toc={toc}
+>
+  <h2 id="mermaid">Pure-Rust Mermaid diagrams</h2>
+  <p>
+    VMD embeds the pure-Rust <code>merman</code> renderer with bundled sans and monospace fonts, compiling flowcharts, sequence diagrams, state machines, class diagrams, ER diagrams, and more directly to SVG and HiDPI PNG off the UI thread.
+  </p>
+  <ul>
+    <li>Choose from six Dark+ and Light+ presets in <strong>Settings &gt; Markdown &amp; Diagrams</strong> and scale output cleanly at 1.5x, 2x, or 3x HiDPI.</li>
+    <li>Every rendered diagram block includes a toolbar with <strong>Zoom</strong> (full-window lightbox), <strong>SVG</strong> (copy vector markup), <strong>Export</strong> (save SVG or PNG), <strong>Source</strong> toggle, and <strong>+ Review</strong> anchoring.</li>
+    <li>Validate all Mermaid blocks in CI or via MCP using <code>vmd validate</code>.</li>
+  </ul>
+
+  <figure class="manual-figure">
+    <img
+      src={`${SITE_BASE}/screenshots/mermaid-diagrams.png`}
+      alt="VMD rendering crisp HiDPI Mermaid flowcharts and sequence diagrams natively in Rust"
+      loading="lazy"
+      data-zoomable
+    />
+    <figcaption>
+      Mermaid diagrams compile asynchronously with bundled fonts and crisp 2x HiDPI rasterization.
+    </figcaption>
+  </figure>
+
+  <h2 id="latex">LaTeX math with STIX Two</h2>
+  <p>
+    Powered by <code>latex-rust</code> using Knuth's TeX box layout algorithm and embedded <strong>STIX Two Math</strong> fonts, VMD renders both display equations and inline expressions without KaTeX, MathJax, or Node.js.
+  </p>
+  <div class="code-block">
+    <button class="copy-code-btn" type="button">Copy</button>
+    <pre><code>{String.raw`Inline math: $E = mc^2$ and $\frac{a + b}{c^2 + 1}$
+
+Display block:
+$$
+\int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}
+$$`}</code></pre>
+  </div>
+  <p>
+    Simple inline expressions render as crisp Unicode typography while complex fractions, integrals, and matrices render as HiDPI STIX Two Math chips. Regular currency amounts like <code>$5 and $10</code> are safely ignored by both the parser and <code>vmd validate</code>.
+  </p>
+
+  <h2 id="graphviz">Graphviz DOT (8 engines)</h2>
+  <p>
+    Write fenced code blocks tagged with <code>dot</code>, <code>graphviz</code>, <code>neato</code>, <code>fdp</code>, <code>sfdp</code>, <code>twopi</code>, <code>circo</code>, <code>osage</code>, or <code>patchwork</code>. VMD compiles them in pure Rust via <code>graphviz-pure</code> and automatically injects Dark+ or Light+ defaults while honoring any custom DOT styling you specify.
+  </p>
+
+  <figure class="manual-figure">
+    <img
+      src={`${SITE_BASE}/screenshots/dialects-dark.png`}
+      alt="VMD displaying inline and display LaTeX math, a Graphviz DOT pipeline graph, Obsidian wikilinks, tags, and a foldable callout"
+      loading="lazy"
+      data-zoomable
+    />
+    <figcaption>
+      Foldable Obsidian callouts, STIX Two LaTeX math, Graphviz DOT, wikilinks, and tags rendered side by side in a single document.
+    </figcaption>
+  </figure>
+
+  <h2 id="obsidian">Obsidian Flavored Markdown</h2>
+  <ul>
+    <li><strong>Wikilinks &amp; Embeds</strong>: Full support for <code>[[Note]]</code>, <code>[[Note|Alias]]</code>, <code>[[Note#Heading]]</code>, <code>![[image.png|width]]</code>, and cycle-safe note transclusion cards (<code>![[Note#Section]]</code>).</li>
+    <li><strong>Unresolved Note Creation</strong>: Clicking an unresolved <code>[[New Note]]</code> opens a non-intrusive bar offering <strong>Create &amp; Open</strong> or <strong>Dismiss</strong>.</li>
+    <li><strong>Extended Foldable Callouts</strong>: Supports GitHub alerts plus Obsidian types (<code>[!abstract]</code>, <code>[!info]</code>, <code>[!todo]</code>, <code>[!success]</code>, <code>[!question]</code>, <code>[!failure]</code>, <code>[!danger]</code>, <code>[!bug]</code>, <code>[!example]</code>, <code>[!quote]</code>) with custom titles and interactive <code>-</code> (collapsed) or <code>+</code> (expanded) fold toggles.</li>
+    <li><strong>Clickable Tags</strong>: Clicking any <code>#tag</code> or nested <code>#topic/subtopic</code> pill opens Workspace Search filtered to that tag.</li>
+  </ul>
+
+  <h2 id="external-plugins">Opt-in External CLI Plugins</h2>
+  <p>
+    Need D2, PlantUML, Typst, or a bespoke diagram tool? Enable <strong>External CLI Dialect Plugins</strong> in <strong>Settings &gt; Dialects &amp; Plugins</strong> and drop a declarative JSON manifest into <code>%APPDATA%\vmd\plugins\*.json</code>. VMD invokes the configured executable directly with <code>stdin</code>/<code>stdout</code> (no shell interpolation), passes <code>VMD_THEME=dark|light</code>, enforces configurable timeouts, and rasterizes the returned SVG onto the same GPU lightbox and export surface.
+  </p>
+  <div class="code-block">
+    <button class="copy-code-btn" type="button">Copy</button>
+    <pre><code>{`{
+  "name": "d2",
+  "languages": ["d2"],
+  "command": "d2",
+  "args": ["-", "-"],
+  "output": "svg",
+  "timeout_ms": 5000
+}`}</code></pre>
+  </div>
+</ManualLayout>

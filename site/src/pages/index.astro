@@ -1,0 +1,202 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import {
+  INSTALLER_URL,
+  MANUAL_CHAPTERS,
+  RELEASE_VERSION,
+  SHOWCASE_SLIDES,
+  SITE_BASE,
+} from '../data/manual';
+---
+
+<BaseLayout
+  title="VMD"
+  description="Official manual for VMD 1.0.0: a GPU-accelerated Rust Markdown viewer, editor, OKF knowledge workbench, pure-Rust diagram engine, and embedded MCP server."
+  activeNav="overview"
+>
+  <section class="hero-band">
+    <div class="hero-inner">
+      <h1 class="hero-title">Native Markdown, Mermaid, and OKF at GPU speed</h1>
+      <p class="hero-subtitle">
+        A single pure-Rust desktop workspace and embedded MCP server built for instant reading, visual knowledge graphs, and live human-agent collaboration.
+      </p>
+      <div class="hero-actions">
+        <a class="primary-cta" href={INSTALLER_URL}>
+          Download VMD {RELEASE_VERSION} for Windows
+        </a>
+        <a class="hero-secondary-link" href={`${SITE_BASE}/getting-started/`}>
+          Read the manual
+        </a>
+      </div>
+
+      <div class="stage-wrap">
+        <div class="segmented-tabs" role="tablist" aria-label="VMD interface views">
+          {
+            SHOWCASE_SLIDES.map((slide, idx) => (
+              <button
+                class="segmented-tab"
+                type="button"
+                role="tab"
+                id={`tab-${slide.id}`}
+                aria-selected={idx === 0 ? 'true' : 'false'}
+                aria-controls={`panel-${slide.id}`}
+                data-slide-target={slide.id}
+              >
+                {slide.label}
+              </button>
+            ))
+          }
+        </div>
+
+        <div class="stage-frame">
+          {
+            SHOWCASE_SLIDES.map((slide, idx) => (
+              <figure
+                class:list={['stage-slide', idx === 0 && 'is-active']}
+                id={`panel-${slide.id}`}
+                role="tabpanel"
+                aria-labelledby={`tab-${slide.id}`}
+                data-slide-panel={slide.id}
+              >
+                <img
+                  src={slide.src}
+                  alt={slide.alt}
+                  loading={idx === 0 ? 'eager' : 'lazy'}
+                  data-zoomable
+                />
+                <figcaption class="stage-caption">
+                  <div>
+                    <strong>{slide.title}</strong>
+                    <p>{slide.caption}</p>
+                  </div>
+                </figcaption>
+              </figure>
+            ))
+          }
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="editorial-split">
+      <div class="editorial-copy">
+        <h2>First-class Open Knowledge Format workspaces</h2>
+        <p>
+          Open any OKF v0.1 or v0.2 bundle folder or single concept note and VMD automatically discovers the bundle root, opens <code>index.md</code>, and resolves leading-slash links across navigation, backlinks, validation, and refactoring.
+        </p>
+        <ul>
+          <li>Dedicated OKF Concept Cards display concept type, ID, verification tier, freshness alerts, and clickable provenance sources.</li>
+          <li>The GPU Vault Graph color-codes nodes by concept type and hides catalog hubs when you want pure concept-to-concept relationships.</li>
+          <li>Built-in <code>vmd okf</code> CLI commands and two OKF MCP tools power scheduled agent workflows.</li>
+        </ul>
+        <a href={`${SITE_BASE}/okf/`}>Explore the OKF chapter</a>
+      </div>
+      <figure class="editorial-shot">
+        <img
+          src={`${SITE_BASE}/screenshots/okf-concept-dark.png`}
+          alt="VMD displaying an OKF v0.2 concept note with type pill, verification status, sources, and OKF sidebar"
+          loading="lazy"
+          data-zoomable
+        />
+      </figure>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="editorial-split is-reversed">
+      <figure class="editorial-shot">
+        <img
+          src={`${SITE_BASE}/screenshots/dialects-dark.png`}
+          alt="VMD rendering LaTeX math, Graphviz DOT diagrams, and Obsidian wikilinks and callouts in pure Rust"
+          loading="lazy"
+          data-zoomable
+        />
+      </figure>
+      <div class="editorial-copy">
+        <h2>Zero-runtime diagrams, math, and vault PKM</h2>
+        <p>
+          Every first-party visual dialect compiles directly inside the native binary without Node.js, headless Chromium, or Python. Diagrams rasterize asynchronously at 2x or 3x HiDPI while text renders on frame one.
+        </p>
+        <ul>
+          <li>Mermaid diagrams across six Dark+ and Light+ presets with zoom lightbox and SVG/PNG export.</li>
+          <li>LaTeX math using Knuth TeX box layout and embedded STIX Two Math fonts, plus all eight Graphviz DOT layout engines.</li>
+          <li>Obsidian wikilinks, transclusions, foldable callouts, hierarchical tags, Daily Notes, templates, and link-safe note renaming.</li>
+        </ul>
+        <a href={`${SITE_BASE}/dialects/`}>Read the Multi-Dialect guide</a>
+      </div>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="editorial-split">
+      <div class="editorial-copy">
+        <h2>Bidirectional sidecar for AI coding agents</h2>
+        <p>
+          Pin VMD beside your terminal or IDE with Follow Agent enabled. As Antigravity, Claude Code, Codex, or Cursor edits specs and architecture docs, VMD reloads live, marks changed blocks in the diff gutter, and serves 16 structural MCP tools from the same executable.
+        </p>
+        <div class="code-block">
+          <button class="copy-code-btn" type="button">Copy</button>
+          <pre><code>{`{
+  "mcpServers": {
+    "vmd": {
+      "command": "vmd",
+      "args": ["mcp"]
+    }
+  }
+}`}</code></pre>
+        </div>
+        <a href={`${SITE_BASE}/cli-and-mcp/`}>See all CLI commands and 16 MCP tools</a>
+      </div>
+      <figure class="editorial-shot">
+        <img
+          src={`${SITE_BASE}/screenshots/split-explorer.png`}
+          alt="VMD Split view with Explorer tree, Tree-sitter Markdown editor, and synchronized rendered preview"
+          loading="lazy"
+          data-zoomable
+        />
+      </figure>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="band-header">
+      <h2>Complete VMD {RELEASE_VERSION} manual</h2>
+      <p>
+        Jump straight to any chapter for step-by-step workflows, CLI examples, MCP schemas, and keyboard shortcut references.
+      </p>
+    </div>
+
+    <div class="chapter-grid">
+      {
+        MANUAL_CHAPTERS.map((chapter) => (
+          <a class="chapter-tile" href={chapter.href}>
+            <div>
+              <h3>{chapter.title}</h3>
+              <p>{chapter.summary}</p>
+            </div>
+            <span>Open chapter</span>
+          </a>
+        ))
+      }
+    </div>
+  </section>
+
+  <script is:inline>
+    (() => {
+      const tabs = document.querySelectorAll('[data-slide-target]');
+      const panels = document.querySelectorAll('[data-slide-panel]');
+      tabs.forEach((tab) => {
+        tab.addEventListener('click', () => {
+          const target = tab.getAttribute('data-slide-target');
+          tabs.forEach((t) =>
+            t.setAttribute('aria-selected', String(t.getAttribute('data-slide-target') === target))
+          );
+          panels.forEach((p) =>
+            p.classList.toggle('is-active', p.getAttribute('data-slide-panel') === target)
+          );
+        });
+      });
+    })();
+  </script>
+</BaseLayout>

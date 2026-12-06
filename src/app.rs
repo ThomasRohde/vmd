@@ -534,6 +534,10 @@ impl VmdApp {
             app.ensure_workspace_search_input(window, cx);
         }
 
+        // Background-index Vault, OKF bundle metadata, backlinks, and LSP completions on startup
+        // (runs off-thread so frame-1 cold-open remains instantaneous).
+        app.refresh_vault_and_backlinks(cx);
+
         // Apply optional initial section / line jump after initial layout settles
         if let Some(sec_q) = gui_opts.section {
             app.schedule_deferred_jump(Some(sec_q), gui_opts.line, cx);
