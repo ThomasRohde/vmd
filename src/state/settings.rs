@@ -112,10 +112,16 @@ pub struct VmdSettings {
     pub frontmatter_expanded: bool,
     pub clickable_task_lists: bool,
 
+    // Dialects & Plugins (v0.3.0)
+    pub dialect_latex_math: bool,
+    pub dialect_graphviz_dot: bool,
+    pub dialect_obsidian_wikilinks: bool,
+    pub dialect_obsidian_callouts: bool,
+    pub dialect_external_plugins: bool,
+
     // Window & System
     pub esc_minimizes_to_tray: bool,
     pub explorer_markdown_only: bool,
-    pub show_cold_open_metric: bool,
     pub update_mode: UpdateMode,
     pub update_include_prereleases: bool,
 }
@@ -152,9 +158,14 @@ impl Default for VmdSettings {
             frontmatter_expanded: true,
             clickable_task_lists: true,
 
+            dialect_latex_math: true,
+            dialect_graphviz_dot: true,
+            dialect_obsidian_wikilinks: true,
+            dialect_obsidian_callouts: true,
+            dialect_external_plugins: false,
+
             esc_minimizes_to_tray: true,
             explorer_markdown_only: true,
-            show_cold_open_metric: true,
             update_mode: UpdateMode::Default,
             update_include_prereleases: false,
         }
@@ -217,6 +228,10 @@ impl VmdSettings {
 
     pub fn mermaid_scale(&self) -> f32 {
         self.mermaid_scale_tenths as f32 / 10.0
+    }
+
+    pub fn dialect_options(&self) -> crate::dialects::DialectOptions {
+        crate::dialects::DialectOptions::from(self)
     }
 }
 

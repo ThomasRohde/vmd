@@ -17,6 +17,7 @@ pub enum SettingsCategory {
     FilesAndAutoSave,
     Editor,
     MarkdownAndDiagrams,
+    DialectsAndPlugins,
     WindowAndSystem,
 }
 
@@ -28,6 +29,7 @@ impl SettingsCategory {
         Self::FilesAndAutoSave,
         Self::Editor,
         Self::MarkdownAndDiagrams,
+        Self::DialectsAndPlugins,
         Self::WindowAndSystem,
     ];
 
@@ -39,6 +41,7 @@ impl SettingsCategory {
             Self::FilesAndAutoSave => "Files & Auto-Save",
             Self::Editor => "Editor",
             Self::MarkdownAndDiagrams => "Markdown & Diagrams",
+            Self::DialectsAndPlugins => "Dialects & Plugins",
             Self::WindowAndSystem => "Window & Updates",
         }
     }
@@ -51,6 +54,7 @@ impl SettingsCategory {
             Self::FilesAndAutoSave => IconName::FileText,
             Self::Editor => IconName::SquareTerminal,
             Self::MarkdownAndDiagrams => IconName::Network,
+            Self::DialectsAndPlugins => IconName::BookOpen,
             Self::WindowAndSystem => IconName::Settings2,
         }
     }
@@ -263,6 +267,47 @@ const ALL_SETTINGS: &[SettingMeta] = &[
         title: "Clickable GFM Task Checkboxes",
         description: "Allow toggling [ ] / [x] checklist items directly inside View mode.",
     },
+    // Dialects & Plugins
+    SettingMeta {
+        id: "dialects.latexMath",
+        category: SettingsCategory::DialectsAndPlugins,
+        common: true,
+        prefix: "Dialects",
+        title: "LaTeX Math (Pure Rust STIX Two Math)",
+        description: "Render inline `$...$`, display `$$...$$`, and fenced ```math/latex/tex equations natively in pure Rust with zero external runtimes.",
+    },
+    SettingMeta {
+        id: "dialects.graphvizDot",
+        category: SettingsCategory::DialectsAndPlugins,
+        common: true,
+        prefix: "Dialects",
+        title: "Graphviz DOT Diagrams (Pure Rust)",
+        description: "Render ```dot, ```graphviz, ```neato, ```circo, ```fdp, and ```twopi fences natively in pure Rust with automatic Dark+/Light+ theming.",
+    },
+    SettingMeta {
+        id: "dialects.obsidianWikilinks",
+        category: SettingsCategory::DialectsAndPlugins,
+        common: true,
+        prefix: "Dialects",
+        title: "Obsidian [[Wikilinks]], ![[Embeds]] & #tags",
+        description: "Parse Obsidian wikilinks, note/image transclusions, and clickable #tag pills with workspace Vault resolution and Backlinks discovery.",
+    },
+    SettingMeta {
+        id: "dialects.obsidianCallouts",
+        category: SettingsCategory::DialectsAndPlugins,
+        common: false,
+        prefix: "Dialects",
+        title: "Extended & Foldable Obsidian Callouts",
+        description: "Enable extended callout types ([!abstract], [!info], [!todo], [!success], [!question], [!failure], [!danger], [!bug], [!example], [!quote]) plus custom titles and `-`/`+` folding.",
+    },
+    SettingMeta {
+        id: "dialects.externalPlugins",
+        category: SettingsCategory::DialectsAndPlugins,
+        common: false,
+        prefix: "Plugins",
+        title: "External CLI Dialect Plugins (Opt-in)",
+        description: "Allow declarative JSON plugin manifests in `<config_dir>/vmd/plugins/*.json` to invoke local CLI renderers (e.g. D2, PlantUML, Typst) via stdin/stdout.",
+    },
     // Window & Updates
     SettingMeta {
         id: "update.mode",
@@ -295,14 +340,6 @@ const ALL_SETTINGS: &[SettingMeta] = &[
         prefix: "Explorer",
         title: "Filter Explorer to Markdown Files",
         description: "Show only Markdown files (.md, .markdown, .mdx) and folders in the Explorer tree by default.",
-    },
-    SettingMeta {
-        id: "workbench.showColdOpenMetric",
-        category: SettingsCategory::WindowAndSystem,
-        common: false,
-        prefix: "Window",
-        title: "Show Cold-Open Timing in Status Bar",
-        description: "Display process-to-first-frame cold-open latency in the bottom status bar.",
     },
 ];
 
@@ -1194,6 +1231,81 @@ fn render_setting_row(
             .into_any_element(),
             |s| s.clickable_task_lists = VmdSettings::default().clickable_task_lists,
         ),
+        "dialects.latexMath" => (
+            s.dialect_latex_math != d.dialect_latex_math,
+            bool_toggle(
+                meta.id,
+                s.dialect_latex_math,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| {
+                        s.dialect_latex_math = !s.dialect_latex_math;
+                    });
+                }),
+            )
+            .into_any_element(),
+            |s| s.dialect_latex_math = VmdSettings::default().dialect_latex_math,
+        ),
+        "dialects.graphvizDot" => (
+            s.dialect_graphviz_dot != d.dialect_graphviz_dot,
+            bool_toggle(
+                meta.id,
+                s.dialect_graphviz_dot,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| {
+                        s.dialect_graphviz_dot = !s.dialect_graphviz_dot;
+                    });
+                }),
+            )
+            .into_any_element(),
+            |s| s.dialect_graphviz_dot = VmdSettings::default().dialect_graphviz_dot,
+        ),
+        "dialects.obsidianWikilinks" => (
+            s.dialect_obsidian_wikilinks != d.dialect_obsidian_wikilinks,
+            bool_toggle(
+                meta.id,
+                s.dialect_obsidian_wikilinks,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| {
+                        s.dialect_obsidian_wikilinks = !s.dialect_obsidian_wikilinks;
+                    });
+                }),
+            )
+            .into_any_element(),
+            |s| s.dialect_obsidian_wikilinks = VmdSettings::default().dialect_obsidian_wikilinks,
+        ),
+        "dialects.obsidianCallouts" => (
+            s.dialect_obsidian_callouts != d.dialect_obsidian_callouts,
+            bool_toggle(
+                meta.id,
+                s.dialect_obsidian_callouts,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| {
+                        s.dialect_obsidian_callouts = !s.dialect_obsidian_callouts;
+                    });
+                }),
+            )
+            .into_any_element(),
+            |s| s.dialect_obsidian_callouts = VmdSettings::default().dialect_obsidian_callouts,
+        ),
+        "dialects.externalPlugins" => (
+            s.dialect_external_plugins != d.dialect_external_plugins,
+            bool_toggle(
+                meta.id,
+                s.dialect_external_plugins,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| {
+                        s.dialect_external_plugins = !s.dialect_external_plugins;
+                    });
+                }),
+            )
+            .into_any_element(),
+            |s| s.dialect_external_plugins = VmdSettings::default().dialect_external_plugins,
+        ),
         "update.mode" => {
             let opts: Vec<(UpdateMode, &'static str)> =
                 UpdateMode::ALL.iter().map(|m| (*m, m.label())).collect();
@@ -1243,7 +1355,7 @@ fn render_setting_row(
             .into_any_element(),
             |s| s.esc_minimizes_to_tray = VmdSettings::default().esc_minimizes_to_tray,
         ),
-        "explorer.markdownOnly" => (
+        _ => (
             s.explorer_markdown_only != d.explorer_markdown_only,
             bool_toggle(
                 meta.id,
@@ -1257,21 +1369,6 @@ fn render_setting_row(
             )
             .into_any_element(),
             |s| s.explorer_markdown_only = VmdSettings::default().explorer_markdown_only,
-        ),
-        _ => (
-            s.show_cold_open_metric != d.show_cold_open_metric,
-            bool_toggle(
-                meta.id,
-                s.show_cold_open_metric,
-                palette,
-                cx.listener(|this, _, window, cx| {
-                    this.update_settings(window, cx, |s| {
-                        s.show_cold_open_metric = !s.show_cold_open_metric;
-                    });
-                }),
-            )
-            .into_any_element(),
-            |s| s.show_cold_open_metric = VmdSettings::default().show_cold_open_metric,
         ),
     };
 
@@ -1547,11 +1644,15 @@ fn count_modified(s: &VmdSettings, d: &VmdSettings) -> usize {
         s.mermaid_scale_tenths != d.mermaid_scale_tenths,
         s.frontmatter_expanded != d.frontmatter_expanded,
         s.clickable_task_lists != d.clickable_task_lists,
+        s.dialect_latex_math != d.dialect_latex_math,
+        s.dialect_graphviz_dot != d.dialect_graphviz_dot,
+        s.dialect_obsidian_wikilinks != d.dialect_obsidian_wikilinks,
+        s.dialect_obsidian_callouts != d.dialect_obsidian_callouts,
+        s.dialect_external_plugins != d.dialect_external_plugins,
         s.update_mode != d.update_mode,
         s.update_include_prereleases != d.update_include_prereleases,
         s.esc_minimizes_to_tray != d.esc_minimizes_to_tray,
         s.explorer_markdown_only != d.explorer_markdown_only,
-        s.show_cold_open_metric != d.show_cold_open_metric,
     ]
     .into_iter()
     .filter(|&changed| changed)

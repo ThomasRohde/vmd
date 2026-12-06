@@ -8,7 +8,8 @@ use gpui_kit::component::input::EditorState;
 use gpui_kit::{App, AppContext as _, Entity, ScrollHandle, Subscription, Window};
 use serde::{Deserialize, Serialize};
 
-use crate::markdown::{MarkdownDocument, parse_markdown};
+use crate::dialects::DialectOptions;
+use crate::markdown::{MarkdownDocument, parse_markdown_with_options};
 
 /// Editing/viewing mode of a Markdown document tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +81,8 @@ pub struct DocumentTab {
     pub viewer_scroll: ScrollHandle,
     /// Diagram blocks whose raw source is currently expanded in View mode.
     pub show_diagram_source: HashSet<u64>,
+    /// User-toggled fold state for foldable Obsidian callouts (keyed by block source start byte).
+    pub folded_callouts: HashMap<usize, bool>,
     pub frontmatter_expanded: bool,
     /// Suppresses recursive re-parse when programmatically updating `EditorState`.
     pub syncing_editor: bool,
@@ -93,7 +96,18 @@ pub struct DocumentTab {
 }
 
 impl DocumentTab {
+    #[allow(dead_code)]
     pub fn from_content(id: u64, path: Option<PathBuf>, content: String, mode: ViewMode) -> Self {
+        Self::from_content_with_options(id, path, content, mode, DialectOptions::default())
+    }
+
+    pub fn from_content_with_options(
+        id: u64,
+        path: Option<PathBuf>,
+        content: String,
+        mode: ViewMode,
+        dialect_opts: DialectOptions,
+    ) -> Self {
         let title = path
             .as_ref()
             .and_then(|p| p.file_name())
@@ -101,7 +115,7 @@ impl DocumentTab {
             .unwrap_or_else(|| format!("Untitled-{id}.md"));
         let disk_stamp = path.as_deref().and_then(DiskStamp::for_path);
         let saved_hash = hash_str(&content);
-        let parsed = parse_markdown(&content);
+        let parsed = parse_markdown_with_options(&content, dialect_opts);
         Self {
             id,
             path,
@@ -115,6 +129,7 @@ impl DocumentTab {
             editor_subscription: None,
             viewer_scroll: ScrollHandle::new(),
             show_diagram_source: HashSet::new(),
+            folded_callouts: HashMap::new(),
             frontmatter_expanded: true,
             syncing_editor: false,
             block_changes: HashMap::new(),
@@ -135,14 +150,37 @@ impl DocumentTab {
         self.disk_conflict = false;
     }
 
+    #[allow(dead_code)]
     pub fn update_content_and_reparse(&mut self, new_content: String) {
+        self.update_content_and_reparse_with_options(new_content, DialectOptions::default());
+    }
+
+    pub fn update_content_and_reparse_with_options(
+        &mut self,
+        new_content: String,
+        dialect_opts: DialectOptions,
+    ) {
         self.content = new_content;
-        self.parsed = parse_markdown(&self.content);
+        self.parsed = parse_markdown_with_options(&self.content, dialect_opts);
+    }
+
+    pub fn reparse_with_options(&mut self, dialect_opts: DialectOptions) {
+        self.parsed = parse_markdown_with_options(&self.content, dialect_opts);
     }
 
     /// Applies an external disk update cleanly, computing shift-resilient block-level diff markers
     /// so blocks added or edited by an AI agent light up in the live diff gutter.
+    #[allow(dead_code)]
     pub fn apply_external_disk_content(&mut self, new_content: String, stamp: Option<DiskStamp>) {
+        self.apply_external_disk_content_with_options(new_content, stamp, DialectOptions::default());
+    }
+
+    pub fn apply_external_disk_content_with_options(
+        &mut self,
+        new_content: String,
+        stamp: Option<DiskStamp>,
+        dialect_opts: DialectOptions,
+    ) {
         let old_block_hashes: HashSet<u64> = self
             .parsed
             .blocks
@@ -152,7 +190,7 @@ impl DocumentTab {
         let old_block_count = self.parsed.blocks.len();
 
         self.content = new_content;
-        self.parsed = parse_markdown(&self.content);
+        self.parsed = parse_markdown_with_options(&self.content, dialect_opts);
         self.saved_hash = hash_str(&self.content);
         self.disk_stamp = stamp.or_else(|| self.path.as_deref().and_then(DiskStamp::for_path));
         self.disk_conflict = false;

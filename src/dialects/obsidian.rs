@@ -1,0 +1,733 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::markdown::{AlertKind, Block, BlockKind, Inline, MarkdownDocument};
+use crate::state::normalize_path;
+
+/// Parsed Obsidian / GitHub callout header from line 1 of a blockquote (`> [!tip]- Custom Title`).
+#[derive(Debug, Clone)]
+pub struct CalloutHeader {
+    pub kind: AlertKind,
+    pub title: Option<String>,
+    /// `None` = non-foldable; `Some(true)` = folded by default (`-`); `Some(false)` = expanded (`+`).
+    pub foldable_default_collapsed: Option<bool>,
+}
+
+/// Parses `[!TYPE]`, `[!TYPE]-`, `[!TYPE]+`, and optional custom title on the same line.
+pub fn parse_callout_header(line: &str, obsidian_callouts: bool) -> Option<CalloutHeader> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("[!") {
+        return None;
+    }
+    let close_bracket = trimmed.find(']')?;
+    let raw_type = &trimmed[2..close_bracket];
+    if raw_type.is_empty() || raw_type.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
+        return None;
+    }
+
+    let kind = AlertKind::from_callout_type(raw_type, obsidian_callouts)?;
+    let mut rest = &trimmed[close_bracket + 1..];
+
+    let foldable_default_collapsed = if obsidian_callouts {
+        if let Some(after) = rest.strip_prefix('-') {
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                rest = after;
+                Some(true)
+            } else {
+                None
+            }
+        } else if let Some(after) = rest.strip_prefix('+') {
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                rest = after;
+                Some(false)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let rest_trimmed = rest.trim();
+    let title = if rest_trimmed.is_empty() {
+        None
+    } else if obsidian_callouts {
+        Some(rest_trimmed.to_string())
+    } else {
+        // GitHub alerts require the marker alone on line 1.
+        return None;
+    };
+
+    Some(CalloutHeader {
+        kind,
+        title,
+        foldable_default_collapsed,
+    })
+}
+
+/// Post-pass over parsed inline sequences to expand Obsidian `[[wikilinks]]`, `![[embeds]]`,
+/// and `#tags` inside `Inline::Text` nodes only (never inside code spans, math, or links).
+pub fn expand_obsidian_inlines(inlines: Vec<Inline>) -> Vec<Inline> {
+    let mut out = Vec::with_capacity(inlines.len());
+    for inline in inlines {
+        match inline {
+            Inline::Text(text) => parse_obsidian_text(&text, &mut out),
+            Inline::Strong(children) => out.push(Inline::Strong(expand_obsidian_inlines(children))),
+            Inline::Emphasis(children) => {
+                out.push(Inline::Emphasis(expand_obsidian_inlines(children)))
+            }
+            Inline::Strikethrough(children) => {
+                out.push(Inline::Strikethrough(expand_obsidian_inlines(children)))
+            }
+            // Do not rewrite inside existing links, code spans, inline math, images, etc.
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn parse_obsidian_text(text: &str, out: &mut Vec<Inline>) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+
+    while i < len {
+        // 1. Check for `![[...]]` embed or `[[...]]` wikilink
+        let is_embed = i + 2 < len && bytes[i] == b'!' && bytes[i + 1] == b'[' && bytes[i + 2] == b'[';
+        let is_wikilink = !is_embed && i + 1 < len && bytes[i] == b'[' && bytes[i + 1] == b'[';
+
+        if is_embed || is_wikilink {
+            let content_start = i + if is_embed { 3 } else { 2 };
+            if let Some(rel_close) = text[content_start..].find("]]") {
+                let inner = &text[content_start..content_start + rel_close];
+                // Reject empty or multiline brackets
+                if !inner.trim().is_empty() && !inner.contains('\n') && !inner.contains('[') {
+                    if i > plain_start {
+                        push_text_merged(out, &text[plain_start..i]);
+                    }
+                    let (target_part, alias_part) = match inner.split_once('|') {
+                        Some((lhs, rhs)) => (lhs.trim(), Some(rhs.trim().to_string())),
+                        None => (inner.trim(), None),
+                    };
+                    let (target, anchor) = match target_part.split_once('#') {
+                        Some((t, a)) => (t.trim().to_string(), Some(a.trim().to_string())),
+                        None => (target_part.to_string(), None),
+                    };
+                    if is_embed {
+                        out.push(Inline::Embed {
+                            target,
+                            anchor,
+                            alias_or_width: alias_part.filter(|s| !s.is_empty()),
+                        });
+                    } else {
+                        out.push(Inline::Wikilink {
+                            target,
+                            anchor,
+                            alias: alias_part.filter(|s| !s.is_empty()),
+                        });
+                    }
+                    i = content_start + rel_close + 2;
+                    plain_start = i;
+                    continue;
+                }
+            }
+        }
+
+        // 2. Check for Obsidian `#tag` (must be at start or preceded by whitespace/opening paren)
+        if bytes[i] == b'#' {
+            let prev_ok = if i == 0 {
+                true
+            } else {
+                let prev = text[..i].chars().next_back().unwrap_or(' ');
+                prev.is_whitespace() || matches!(prev, '(' | '[' | ',' | ';')
+            };
+            if prev_ok && i + 1 < len {
+                let after = &text[i + 1..];
+                let mut tag_len = 0usize;
+                let mut has_alpha = false;
+                for ch in after.chars() {
+                    if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '/') {
+                        if ch.is_ascii_alphabetic() {
+                            has_alpha = true;
+                        }
+                        tag_len += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                // Require at least one letter (so `#123` issue refs stay plain text) and don't end with `/`
+                let candidate = &after[..tag_len];
+                if has_alpha && !candidate.is_empty() && !candidate.ends_with('/') {
+                    if i > plain_start {
+                        push_text_merged(out, &text[plain_start..i]);
+                    }
+                    out.push(Inline::Tag(candidate.to_string()));
+                    i += 1 + tag_len;
+                    plain_start = i;
+                    continue;
+                }
+            }
+        }
+
+        // Advance by one UTF-8 character
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+
+    if plain_start < len {
+        push_text_merged(out, &text[plain_start..]);
+    }
+}
+
+fn push_text_merged(out: &mut Vec<Inline>, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    if let Some(Inline::Text(prev)) = out.last_mut() {
+        prev.push_str(chunk);
+    } else {
+        out.push(Inline::Text(chunk.to_string()));
+    }
+}
+
+/// Extracted Obsidian reference from a parsed `MarkdownDocument`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ObsidianRef {
+    pub target: String,
+    pub anchor: Option<String>,
+    pub alias: Option<String>,
+    pub is_embed: bool,
+    pub line: usize,
+}
+
+/// Extracts all Obsidian wikilinks, embeds, and tags from a parsed document.
+pub fn collect_obsidian_metadata(
+    doc: &MarkdownDocument,
+    source: &str,
+) -> (Vec<ObsidianRef>, Vec<String>) {
+    let mut refs = Vec::new();
+    let mut tags = Vec::new();
+    let mut seen_tags = HashSet::new();
+
+    for block in &doc.blocks {
+        let line = byte_offset_to_line(source, block.source_range.start);
+        walk_block_obsidian(block, line, &mut refs, &mut tags, &mut seen_tags);
+    }
+
+    (refs, tags)
+}
+
+fn walk_block_obsidian(
+    block: &Block,
+    line: usize,
+    refs: &mut Vec<ObsidianRef>,
+    tags: &mut Vec<String>,
+    seen_tags: &mut HashSet<String>,
+) {
+    match &block.kind {
+        BlockKind::Heading { inlines, .. } | BlockKind::Paragraph(inlines) => {
+            walk_inlines_obsidian(inlines, line, refs, tags, seen_tags);
+        }
+        BlockKind::BlockQuote(children) | BlockKind::Alert { blocks: children, .. } => {
+            for child in children {
+                walk_block_obsidian(child, line, refs, tags, seen_tags);
+            }
+        }
+        BlockKind::List { items, .. } => {
+            for item in items {
+                for child in &item.blocks {
+                    walk_block_obsidian(child, line, refs, tags, seen_tags);
+                }
+            }
+        }
+        BlockKind::Table(table) => {
+            for cell in &table.headers {
+                walk_inlines_obsidian(cell, line, refs, tags, seen_tags);
+            }
+            for row in &table.rows {
+                for cell in row {
+                    walk_inlines_obsidian(cell, line, refs, tags, seen_tags);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn walk_inlines_obsidian(
+    inlines: &[Inline],
+    line: usize,
+    refs: &mut Vec<ObsidianRef>,
+    tags: &mut Vec<String>,
+    seen_tags: &mut HashSet<String>,
+) {
+    for inline in inlines {
+        match inline {
+            Inline::Wikilink {
+                target,
+                anchor,
+                alias,
+            } => refs.push(ObsidianRef {
+                target: target.clone(),
+                anchor: anchor.clone(),
+                alias: alias.clone(),
+                is_embed: false,
+                line,
+            }),
+            Inline::Embed {
+                target,
+                anchor,
+                alias_or_width,
+            } => refs.push(ObsidianRef {
+                target: target.clone(),
+                anchor: anchor.clone(),
+                alias: alias_or_width.clone(),
+                is_embed: true,
+                line,
+            }),
+            Inline::Tag(tag) => {
+                let lower = tag.to_ascii_lowercase();
+                if seen_tags.insert(lower) {
+                    tags.push(tag.clone());
+                }
+            }
+            Inline::Strong(c)
+            | Inline::Emphasis(c)
+            | Inline::Strikethrough(c)
+            | Inline::Link { children: c, .. } => {
+                walk_inlines_obsidian(c, line, refs, tags, seen_tags);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Fast vault index for Obsidian wikilink resolution & backlink discovery.
+#[derive(Debug, Clone, Default)]
+pub struct VaultIndex {
+    pub root: PathBuf,
+    /// All indexed files (markdown + images/assets), normalized.
+    pub files: Vec<PathBuf>,
+    /// Case-insensitive file stem -> candidate paths.
+    by_stem: HashMap<String, Vec<PathBuf>>,
+    /// Case-insensitive file name (with extension) -> candidate paths.
+    by_filename: HashMap<String, Vec<PathBuf>>,
+}
+
+impl VaultIndex {
+    pub fn build(root: &Path) -> Self {
+        let root_norm = normalize_path(root);
+        let mut files = Vec::new();
+        collect_vault_files(&root_norm, 0, &mut files);
+        files.sort();
+
+        let mut by_stem: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut by_filename: HashMap<String, Vec<PathBuf>> = HashMap::new();
+
+        for path in &files {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                by_stem
+                    .entry(stem.to_ascii_lowercase())
+                    .or_default()
+                    .push(path.clone());
+            }
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                by_filename
+                    .entry(name.to_ascii_lowercase())
+                    .or_default()
+                    .push(path.clone());
+            }
+        }
+
+        Self {
+            root: root_norm,
+            files,
+            by_stem,
+            by_filename,
+        }
+    }
+
+    /// Resolves an Obsidian `[[target]]` or `![[target]]` in standard Obsidian priority order:
+    /// 1. Exact relative path from `current_file`'s folder or `vault_root` (with or without `.md`)
+    /// 2. Path suffix match (`folder/note` matches `docs/folder/note.md`)
+    /// 3. Case-insensitive filename or stem match (closest folder to `current_file` wins)
+    pub fn resolve(&self, target: &str, current_file: Option<&Path>) -> Option<PathBuf> {
+        let clean = target.trim().replace('\\', "/");
+        if clean.is_empty() {
+            // Same-file anchor `[[#Heading]]`
+            return current_file.map(normalize_path);
+        }
+
+        let current_dir = current_file.and_then(|p| p.parent());
+
+        // 1. Exact relative match from current directory or vault root
+        let base_dirs: Vec<&Path> = [current_dir, Some(self.root.as_path())]
+            .into_iter()
+            .flatten()
+            .collect();
+
+        for base in &base_dirs {
+            let direct = base.join(&clean);
+            if direct.is_file() {
+                return Some(normalize_path(&direct));
+            }
+            if direct.extension().is_none() {
+                let with_md = direct.with_extension("md");
+                if with_md.is_file() {
+                    return Some(normalize_path(&with_md));
+                }
+            }
+        }
+
+        let clean_lower = clean.to_ascii_lowercase();
+        let clean_md_lower = if clean_lower.ends_with(".md") {
+            clean_lower.clone()
+        } else {
+            format!("{clean_lower}.md")
+        };
+
+        // 2. Relative path suffix match (e.g. `notes/design` matches `docs/notes/design.md`)
+        if clean.contains('/') {
+            let mut suffix_matches: Vec<&PathBuf> = self
+                .files
+                .iter()
+                .filter(|p| {
+                    let rel = p
+                        .strip_prefix(&self.root)
+                        .unwrap_or(p)
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .to_ascii_lowercase();
+                    rel == clean_lower
+                        || rel == clean_md_lower
+                        || rel.ends_with(&format!("/{clean_lower}"))
+                        || rel.ends_with(&format!("/{clean_md_lower}"))
+                })
+                .collect();
+            if !suffix_matches.is_empty() {
+                suffix_matches.sort_by_key(|p| folder_distance(p, current_dir));
+                return Some(suffix_matches[0].clone());
+            }
+        }
+
+        // 3. Exact filename match (for assets like `![[diagram.png]]` or `[[README.md]]`)
+        if let Some(candidates) = self.by_filename.get(&clean_lower) {
+            return pick_closest(candidates, current_dir);
+        }
+
+        // 4. Case-insensitive markdown stem match (`[[Showcase]]` -> `examples/showcase.md`)
+        let stem_key = clean_lower.trim_end_matches(".md");
+        if let Some(candidates) = self.by_stem.get(stem_key) {
+            // Prefer Markdown notes over other file extensions when extension is omitted.
+            let md_only: Vec<PathBuf> = candidates
+                .iter()
+                .filter(|p| is_markdown_file(p))
+                .cloned()
+                .collect();
+            if !md_only.is_empty() {
+                return pick_closest(&md_only, current_dir);
+            }
+            return pick_closest(candidates, current_dir);
+        }
+
+        None
+    }
+
+    /// Computes the default destination path if the user confirms creating an unresolved note.
+    pub fn planned_create_path(&self, target: &str, current_file: Option<&Path>) -> PathBuf {
+        let clean = target.trim().replace('\\', "/");
+        let base = current_file
+            .and_then(|p| p.parent())
+            .unwrap_or(self.root.as_path());
+        let candidate = base.join(&clean);
+        if candidate.extension().is_some() {
+            normalize_path(&candidate)
+        } else {
+            normalize_path(&candidate.with_extension("md"))
+        }
+    }
+}
+
+fn pick_closest(candidates: &[PathBuf], current_dir: Option<&Path>) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .min_by_key(|p| (folder_distance(p, current_dir), p.as_os_str().len()))
+        .cloned()
+}
+
+fn folder_distance(candidate: &Path, current_dir: Option<&Path>) -> usize {
+    let Some(cur) = current_dir else {
+        return candidate.components().count();
+    };
+    let Some(cand_dir) = candidate.parent() else {
+        return 99;
+    };
+    let a: Vec<_> = cur.components().collect();
+    let b: Vec<_> = cand_dir.components().collect();
+    let common = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+    (a.len() - common) + (b.len() - common)
+}
+
+fn collect_vault_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 7 || out.len() >= 4000 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            if matches!(
+                name.as_str(),
+                "target" | "node_modules" | "dist" | "build" | "__pycache__"
+            ) {
+                continue;
+            }
+            collect_vault_files(&path, depth + 1, out);
+        } else if path.is_file() {
+            out.push(normalize_path(&path));
+        }
+    }
+}
+
+fn is_markdown_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx"))
+}
+
+/// Kind of incoming link recorded in the Backlinks panel / CLI / MCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BacklinkKind {
+    Wikilink,
+    Embed,
+    MarkdownLink,
+}
+
+/// An incoming reference from another Markdown document in the workspace.
+#[derive(Debug, Clone, Serialize)]
+pub struct BacklinkEntry {
+    pub source_file: String,
+    pub source_rel: String,
+    pub line: usize,
+    pub snippet: String,
+    pub kind: BacklinkKind,
+}
+
+/// Scans the workspace for all Markdown files linking to `target_file` via either Obsidian
+/// `[[wikilinks]]`/`![[embeds]]` or standard Markdown `[label](path.md)` links.
+pub fn collect_backlinks(vault_root: &Path, target_file: &Path) -> Vec<BacklinkEntry> {
+    let index = VaultIndex::build(vault_root);
+    let target_norm = normalize_path(target_file);
+    let mut results = Vec::new();
+
+    for file in &index.files {
+        if !is_markdown_file(file) || *file == target_norm {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let doc = crate::markdown::parse_markdown(&content);
+        let rel = file
+            .strip_prefix(&index.root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let lines: Vec<&str> = content.lines().collect();
+
+        // 1. Check Obsidian wikilinks & embeds
+        let (obs_refs, _) = collect_obsidian_metadata(&doc, &content);
+        for r in obs_refs {
+            if r.target.is_empty() {
+                continue;
+            }
+            if let Some(resolved) = index.resolve(&r.target, Some(file))
+                && resolved == target_norm
+            {
+                let snippet = lines
+                    .get(r.line.saturating_sub(1))
+                    .map(|l| l.trim().chars().take(120).collect::<String>())
+                    .unwrap_or_default();
+                results.push(BacklinkEntry {
+                    source_file: file.to_string_lossy().to_string(),
+                    source_rel: rel.clone(),
+                    line: r.line,
+                    snippet,
+                    kind: if r.is_embed {
+                        BacklinkKind::Embed
+                    } else {
+                        BacklinkKind::Wikilink
+                    },
+                });
+            }
+        }
+
+        // 2. Check standard Markdown relative links
+        let mut md_links = Vec::new();
+        for block in &doc.blocks {
+            let line = byte_offset_to_line(&content, block.source_range.start);
+            collect_md_links_in_block(block, line, &mut md_links);
+        }
+        let parent_dir = file.parent().unwrap_or(&index.root);
+        for (url, line) in md_links {
+            if url.starts_with("http://")
+                || url.starts_with("https://")
+                || url.starts_with("mailto:")
+                || url.starts_with('#')
+            {
+                continue;
+            }
+            let path_part = url.split('#').next().unwrap_or("").trim();
+            if path_part.is_empty() {
+                continue;
+            }
+            let candidate = normalize_path(&parent_dir.join(path_part));
+            if candidate == target_norm {
+                let snippet = lines
+                    .get(line.saturating_sub(1))
+                    .map(|l| l.trim().chars().take(120).collect::<String>())
+                    .unwrap_or_default();
+                results.push(BacklinkEntry {
+                    source_file: file.to_string_lossy().to_string(),
+                    source_rel: rel.clone(),
+                    line,
+                    snippet,
+                    kind: BacklinkKind::MarkdownLink,
+                });
+            }
+        }
+    }
+
+    results.sort_by(|a, b| a.source_rel.cmp(&b.source_rel).then(a.line.cmp(&b.line)));
+    results
+}
+
+fn collect_md_links_in_block(block: &Block, line: usize, out: &mut Vec<(String, usize)>) {
+    match &block.kind {
+        BlockKind::Heading { inlines, .. } | BlockKind::Paragraph(inlines) => {
+            collect_md_links_in_inlines(inlines, line, out);
+        }
+        BlockKind::BlockQuote(children) | BlockKind::Alert { blocks: children, .. } => {
+            for c in children {
+                collect_md_links_in_block(c, line, out);
+            }
+        }
+        BlockKind::List { items, .. } => {
+            for item in items {
+                for c in &item.blocks {
+                    collect_md_links_in_block(c, line, out);
+                }
+            }
+        }
+        BlockKind::Table(table) => {
+            for cell in &table.headers {
+                collect_md_links_in_inlines(cell, line, out);
+            }
+            for row in &table.rows {
+                for cell in row {
+                    collect_md_links_in_inlines(cell, line, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_md_links_in_inlines(inlines: &[Inline], line: usize, out: &mut Vec<(String, usize)>) {
+    for inline in inlines {
+        match inline {
+            Inline::Link { url, children, .. } => {
+                out.push((url.clone(), line));
+                collect_md_links_in_inlines(children, line, out);
+            }
+            Inline::Strong(c) | Inline::Emphasis(c) | Inline::Strikethrough(c) => {
+                collect_md_links_in_inlines(c, line, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn byte_offset_to_line(src: &str, offset: usize) -> usize {
+    let clamped = offset.min(src.len());
+    src[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_wikilinks_embeds_and_tags() {
+        let inlines = expand_obsidian_inlines(vec![Inline::Text(
+            "See [[Design Doc#Math|the math spec]], ![[diagram.png|480]], and #rust/gpui (not #123)."
+                .to_string(),
+        )]);
+
+        assert!(inlines.iter().any(|i| matches!(
+            i,
+            Inline::Wikilink { target, anchor: Some(a), alias: Some(al) }
+                if target == "Design Doc" && a == "Math" && al == "the math spec"
+        )));
+        assert!(inlines.iter().any(|i| matches!(
+            i,
+            Inline::Embed { target, alias_or_width: Some(w), .. }
+                if target == "diagram.png" && w == "480"
+        )));
+        assert!(inlines.iter().any(|i| matches!(i, Inline::Tag(t) if t == "rust/gpui")));
+        assert!(!inlines.iter().any(|i| matches!(i, Inline::Tag(t) if t == "123")));
+    }
+
+    #[test]
+    fn parses_foldable_obsidian_callout_headers() {
+        let folded = parse_callout_header("[!tip]- Hidden Pro Tip", true).unwrap();
+        assert_eq!(folded.kind, AlertKind::Tip);
+        assert_eq!(folded.foldable_default_collapsed, Some(true));
+        assert_eq!(folded.title.as_deref(), Some("Hidden Pro Tip"));
+
+        let expanded = parse_callout_header("[!bug]+ Known Edge Case", true).unwrap();
+        assert_eq!(expanded.kind, AlertKind::Bug);
+        assert_eq!(expanded.foldable_default_collapsed, Some(false));
+        assert_eq!(expanded.title.as_deref(), Some("Known Edge Case"));
+    }
+
+    #[test]
+    fn resolves_wikilinks_and_discovers_backlinks() {
+        let dir = std::env::temp_dir().join("vmd_obsidian_backlinks_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+
+        let target = dir.join("notes").join("Architecture.md");
+        let caller = dir.join("README.md");
+        std::fs::write(&target, "# Architecture\nDetails here.\n").unwrap();
+        std::fs::write(
+            &caller,
+            "# Home\nSee [[Architecture#Overview|Arch]] for details.\n",
+        )
+        .unwrap();
+
+        let idx = VaultIndex::build(&dir);
+        let resolved = idx.resolve("Architecture", Some(&caller)).unwrap();
+        assert_eq!(resolved, normalize_path(&target));
+
+        let backlinks = collect_backlinks(&dir, &target);
+        assert_eq!(backlinks.len(), 1);
+        assert_eq!(backlinks[0].source_rel, "README.md");
+        assert_eq!(backlinks[0].kind, BacklinkKind::Wikilink);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

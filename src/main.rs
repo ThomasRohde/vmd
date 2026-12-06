@@ -6,6 +6,7 @@
 mod app;
 mod cli;
 mod diagrams;
+mod dialects;
 mod ipc;
 mod markdown;
 mod mcp;
@@ -16,7 +17,6 @@ mod updater;
 mod workspace;
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
@@ -70,7 +70,6 @@ fn try_handoff_to_running_instance(opts: &GuiLaunchOptions) -> bool {
 }
 
 fn main() {
-    let startup_instant = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     // Fast headless CLI & MCP dispatch — executes and exits before touching GPU / GPUI!
@@ -127,7 +126,6 @@ fn main() {
                             settings,
                             session,
                             ipc_rx,
-                            startup_instant,
                             window,
                             cx,
                         )

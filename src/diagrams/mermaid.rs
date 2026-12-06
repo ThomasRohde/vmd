@@ -161,18 +161,28 @@ mod tests {
     fn renders_all_diagrams_in_showcase_document() {
         let showcase = include_str!("../../examples/showcase.md");
         let doc = crate::markdown::parse_markdown(showcase);
-        assert_eq!(doc.stats.diagram_count, 3);
-        let backend = MermaidBackend;
+        assert_eq!(doc.stats.diagram_count, 4); // 3 Mermaid + 1 Graphviz DOT
+        assert!(doc.stats.math_count >= 2); // Display + inline LaTeX math
+        assert!(doc.stats.wikilink_count >= 2);
         let mut rendered = 0;
         for block in &doc.blocks {
-            if let crate::markdown::BlockKind::Diagram { source, .. } = &block.kind {
-                let res = backend
-                    .render_png(source, true)
-                    .expect("showcase mermaid diagram should render");
+            if let crate::markdown::BlockKind::Diagram {
+                dialect, source, ..
+            } = &block.kind
+            {
+                let res = crate::diagrams::render_diagram_blocking(
+                    dialect,
+                    source,
+                    MermaidPreset::Studio,
+                    true,
+                    2.0,
+                    false,
+                )
+                .expect("showcase visual dialect block should render");
                 assert!(res.png_bytes.len() > 100);
                 rendered += 1;
             }
         }
-        assert_eq!(rendered, 3);
+        assert_eq!(rendered, 6); // 3 Mermaid + 1 Graphviz DOT + 2 Display LaTeX blocks
     }
 }

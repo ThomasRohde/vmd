@@ -17,6 +17,9 @@ pub struct DocumentStats {
     #[allow(dead_code)]
     pub chars: usize,
     pub diagram_count: usize,
+    pub math_count: usize,
+    pub wikilink_count: usize,
+    pub tag_count: usize,
     pub reading_time_mins: usize,
 }
 
@@ -43,7 +46,7 @@ pub struct FootnoteDef {
 }
 
 /// Every top-level block preserves its source byte range for scroll synchronization
-/// and interactive features (like task checkbox toggling).
+/// and interactive features (like task checkbox toggling and foldable callouts).
 #[derive(Debug, Clone)]
 pub struct Block {
     pub kind: BlockKind,
@@ -60,6 +63,9 @@ pub enum BlockKind {
     BlockQuote(Vec<Block>),
     Alert {
         kind: AlertKind,
+        title: Option<String>,
+        /// `None` = non-foldable; `Some(true)` = collapsed by default (`-`); `Some(false)` = expanded (`+`).
+        foldable: Option<bool>,
         blocks: Vec<Block>,
     },
     List {
@@ -83,21 +89,55 @@ pub enum BlockKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AlertKind {
+    // GitHub Alerts (also Obsidian callouts)
     Note,
     Tip,
     Important,
     Warning,
     Caution,
+    // Extended Obsidian Callouts
+    Abstract,
+    Info,
+    Todo,
+    Success,
+    Question,
+    Failure,
+    Danger,
+    Bug,
+    Example,
+    Quote,
 }
 
 impl AlertKind {
+    #[allow(dead_code)]
     pub fn from_marker(marker: &str) -> Option<Self> {
-        match marker.trim().to_ascii_uppercase().as_str() {
-            "[!NOTE]" => Some(Self::Note),
-            "[!TIP]" => Some(Self::Tip),
-            "[!IMPORTANT]" => Some(Self::Important),
-            "[!WARNING]" => Some(Self::Warning),
-            "[!CAUTION]" => Some(Self::Caution),
+        let trimmed = marker.trim();
+        let inner = trimmed.strip_prefix("[!")?.strip_suffix(']')?;
+        Self::from_callout_type(inner, false)
+    }
+
+    pub fn from_callout_type(raw: &str, obsidian_callouts: bool) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "note" => Some(Self::Note),
+            "tip" => Some(Self::Tip),
+            "important" => Some(Self::Important),
+            "warning" => Some(Self::Warning),
+            "caution" => Some(Self::Caution),
+            other if obsidian_callouts => match other {
+                "abstract" | "summary" | "tldr" => Some(Self::Abstract),
+                "info" => Some(Self::Info),
+                "todo" => Some(Self::Todo),
+                "hint" => Some(Self::Tip),
+                "success" | "check" | "done" => Some(Self::Success),
+                "question" | "help" | "faq" => Some(Self::Question),
+                "attention" => Some(Self::Warning),
+                "failure" | "fail" | "missing" => Some(Self::Failure),
+                "danger" | "error" => Some(Self::Danger),
+                "bug" => Some(Self::Bug),
+                "example" => Some(Self::Example),
+                "quote" | "cite" => Some(Self::Quote),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -109,33 +149,77 @@ impl AlertKind {
             Self::Important => "Important",
             Self::Warning => "Warning",
             Self::Caution => "Caution",
+            Self::Abstract => "Abstract",
+            Self::Info => "Info",
+            Self::Todo => "Todo",
+            Self::Success => "Success",
+            Self::Question => "Question",
+            Self::Failure => "Failure",
+            Self::Danger => "Danger",
+            Self::Bug => "Bug",
+            Self::Example => "Example",
+            Self::Quote => "Quote",
         }
     }
 }
 
-/// Extensible diagram dialect identifier.
-/// Phase 1 ships with pure-Rust Mermaid (`merman`), while keeping the AST and
-/// renderer registry open for future dialects (Graphviz DOT, D2, PlantUML, Svgbob, etc.).
+/// Extensible visual dialect identifier.
+/// Ships with 100% pure-Rust Mermaid (`merman`), Graphviz DOT (`graphviz-pure`),
+/// and LaTeX Math (`latex-rust`), plus opt-in declarative external CLI plugins.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DiagramDialect {
     Mermaid,
-    // Extensible hook for future dialects without breaking AST shape:
-    #[allow(dead_code)]
+    GraphvizDot(String),
+    LatexMath,
     Custom(String),
 }
 
 impl DiagramDialect {
+    #[allow(dead_code)]
     pub fn from_fence_lang(lang: &str) -> Option<Self> {
+        Self::from_fence_lang_with_options(lang, crate::dialects::DialectOptions::default())
+    }
+
+    pub fn from_fence_lang_with_options(
+        lang: &str,
+        opts: crate::dialects::DialectOptions,
+    ) -> Option<Self> {
         let primary = lang.split_whitespace().next()?.to_ascii_lowercase();
         match primary.as_str() {
             "mermaid" | "mmd" => Some(Self::Mermaid),
-            _ => None,
+            "math" | "latex" | "tex" if opts.latex_math => Some(Self::LatexMath),
+            _ => {
+                if opts.graphviz_dot
+                    && let Some(engine) = crate::dialects::graphviz::resolve_engine(&primary)
+                {
+                    return Some(Self::GraphvizDot(engine.to_string()));
+                }
+                if opts.external_plugins
+                    && let Some(plugin) =
+                        crate::dialects::external::find_external_plugin(&primary, true)
+                {
+                    return Some(Self::Custom(plugin.name));
+                }
+                None
+            }
         }
     }
 
-    pub fn display_name(&self) -> &str {
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Mermaid => "mermaid".to_string(),
+            Self::GraphvizDot(engine) if engine == "dot" => "graphviz dot".to_string(),
+            Self::GraphvizDot(engine) => format!("graphviz ({engine})"),
+            Self::LatexMath => "latex math".to_string(),
+            Self::Custom(name) => name.clone(),
+        }
+    }
+
+    pub fn cli_name(&self) -> &str {
         match self {
             Self::Mermaid => "mermaid",
+            Self::GraphvizDot(engine) => engine.as_str(),
+            Self::LatexMath => "latex",
             Self::Custom(name) => name.as_str(),
         }
     }
@@ -169,6 +253,7 @@ pub struct Table {
 pub enum Inline {
     Text(String),
     Code(String),
+    Math(String),
     Strong(Vec<Inline>),
     Emphasis(Vec<Inline>),
     Strikethrough(Vec<Inline>),
@@ -178,6 +263,17 @@ pub enum Inline {
         title: String,
         children: Vec<Inline>,
     },
+    Wikilink {
+        target: String,
+        anchor: Option<String>,
+        alias: Option<String>,
+    },
+    Embed {
+        target: String,
+        anchor: Option<String>,
+        alias_or_width: Option<String>,
+    },
+    Tag(String),
     Image {
         url: String,
         alt: String,
@@ -194,10 +290,39 @@ impl Inline {
         for inline in inlines {
             match inline {
                 Inline::Text(t) | Inline::Code(t) => out.push_str(t),
+                Inline::Math(tex) => {
+                    out.push_str(&crate::dialects::latex::latex_to_unicode_text(tex));
+                }
                 Inline::Strong(c) | Inline::Emphasis(c) | Inline::Strikethrough(c) => {
                     out.push_str(&Self::plain_text(c));
                 }
                 Inline::Link { children, .. } => out.push_str(&Self::plain_text(children)),
+                Inline::Wikilink {
+                    target,
+                    anchor,
+                    alias,
+                } => {
+                    if let Some(a) = alias {
+                        out.push_str(a);
+                    } else if let Some(h) = anchor {
+                        if target.is_empty() {
+                            out.push_str(h);
+                        } else {
+                            out.push_str(target);
+                            out.push_str(" › ");
+                            out.push_str(h);
+                        }
+                    } else {
+                        out.push_str(target);
+                    }
+                }
+                Inline::Embed { target, alias_or_width, .. } => {
+                    out.push_str(alias_or_width.as_deref().unwrap_or(target));
+                }
+                Inline::Tag(tag) => {
+                    out.push('#');
+                    out.push_str(tag);
+                }
                 Inline::Image { alt, .. } => out.push_str(alt),
                 Inline::FootnoteRef(label) => {
                     out.push('[');

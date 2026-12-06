@@ -21,15 +21,24 @@
   - Click **`+ Review`** on any heading, code block, or Mermaid diagram to anchor out-of-band review feedback (`%APPDATA%\vmd\reviews.json` — zero repo clutter).
   - Click **`Copy Review Prompt`** (`Ctrl+Shift+R`) to paste a structured `file:line + § section + excerpt + instruction` prompt into any agent chat — or let your agent read & resolve reviews live via **`vmd mcp`** or **`vmd review --json`**.
   - Click **`@Section`** or **`@Copy`** (`Ctrl+Shift+C`) to copy surgical section references with exact line ranges and `~token` estimates.
-- **Embedded Model Context Protocol Server (`vmd mcp`)**: Built directly into the single binary — exposes 12 structural Markdown, pure-Rust Mermaid validation, workspace search/graph, task board, and live sidecar presentation tools over JSON-RPC 2.0 stdio.
-- **Pure-Rust Native Mermaid Diagrams**: Powered by `merman` with bundled fonts — zero Node.js, zero Chromium, zero external CLIs. Features 2×/3× HiDPI rendering, 6 paired Dark/Light presets, **Full-Window Zoom Lightbox**, **1-click Copy SVG**, **Export PNG/SVG**, and raw Source toggle.
+- **Pure-Rust Multi-Dialect Engine (Zero External Runtimes)**:
+  - **Mermaid** (`merman` with bundled fonts, 6 Dark/Light presets, 2×/3× HiDPI).
+  - **LaTeX Math** (`latex-rust` with TeX box layout + embedded **STIX Two Math** for `$$...$$`, ```` ```math ````, and hybrid inline `$...$`).
+  - **Graphviz DOT** (`graphviz-pure` across all 8 engines: `dot`, `neato`, `fdp`, `sfdp`, `twopi`, `circo`, `osage`, `patchwork`, auto-themed for Dark+/Light+).
+  - **Obsidian Flavored Markdown**: `[[wikilinks]]`, `[[Target|Alias]]`, `[[Target#Heading]]`, `![[embeds]]`, clickable `#tag` pills, extended & foldable `> [!callout]-/+`, confirmation-gated note creation, and live **Backlinks** in the sidebar & CLI/MCP.
+  - **Opt-in External CLI Dialect Plugins**: Declarative JSON manifests in `%APPDATA%\vmd\plugins\*.json` for D2, PlantUML, Typst, etc.
+  - Every visual block supports **Full-Window Zoom Lightbox**, **1-click Copy SVG**, **Export PNG/SVG**, **Source** toggle, and **`+ Review`** anchoring.
+- **Embedded Model Context Protocol Server (`vmd mcp`)**: Built directly into the single binary — exposes 13 structural Markdown, pure-Rust multi-dialect validation, workspace search/graph/backlinks, task board, and live sidecar presentation tools over JSON-RPC 2.0 stdio.
 - **VS Code Power UX & Auto-Updates**:
-  - **Command Palette (`Ctrl+Shift+P`)**, **Quick Open (`Ctrl+P` / `@heading`)**, **Floating Find (`Ctrl+F`)**, **Workspace Search (`Ctrl+Shift+F`)**, **Tasks & Review Queue**, **Clickable Links**, **Inline Local GPU Images**, and **29 live Settings (`Ctrl+,`)**.
+  - **Command Palette (`Ctrl+Shift+P`)**, **Quick Open (`Ctrl+P` / `@heading`)**, **Floating Find (`Ctrl+F`)**, **Workspace Search (`Ctrl+Shift+F`)**, **Tasks & Review Queue**, **Clickable Links**, **Inline Local GPU Images**, and **33 live Settings (`Ctrl+,`)**.
   - **VS Code-Style Auto-Updater**: Background checks against GitHub Releases, pure-Rust FIPS 180-4 **SHA-256 verification**, Settings gear badge, and 1-click **`↻ Restart to Update`** with full session restore.
 
 ---
 
 ## Screenshots
+
+### Pure-Rust Multi-Dialect Engine (LaTeX Math, Graphviz DOT & Obsidian Wikilinks)
+![VMD Multi-Dialect Pure-Rust Engine](docs/screenshots/dialects-dark.png)
 
 ### Pure-Rust Mermaid Diagrams (2× HiDPI, Zoom Lightbox & SVG/PNG Export)
 ![VMD Pure-Rust Mermaid Diagrams](docs/screenshots/mermaid-diagrams.png)
@@ -49,7 +58,7 @@
 
 ### Option 1: Windows Installer (Recommended)
 
-Download **`VMD-Setup-0.2.0-x64.exe`** from [**GitHub Releases**](https://github.com/ThomasRohde/vmd/releases/latest) and run it:
+Download **`VMD-Setup-0.3.0-x64.exe`** from [**GitHub Releases**](https://github.com/ThomasRohde/vmd/releases/latest) and run it:
 
 - Per-user install to `%LOCALAPPDATA%\Programs\VMD` (zero UAC prompt, automatically closes running/tray instances on upgrade)
 - Optional **`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx` file associations**
@@ -93,7 +102,7 @@ vmd mcp-config
 }
 ```
 
-### Exposed MCP Tools (12 Tools + 2 Live Resources)
+### Exposed MCP Tools (13 Tools + 2 Live Resources)
 
 | MCP Tool | Purpose |
 | :--- | :--- |
@@ -105,9 +114,10 @@ vmd mcp-config
 | `vmd_manage_tasks` | List, `check`, `uncheck`, `toggle`, or `add` GFM `- [ ]` checklist tasks across a file or workspace |
 | `vmd_frontmatter` | Read, `set`, or `delete` YAML frontmatter metadata cleanly |
 | `vmd_search` | Heading-scoped Markdown search returning hits with `H1 › H2 › H3` section breadcrumbs |
-| `vmd_graph` | Workspace Markdown link graph, broken doc links, orphans, and ready-to-render Mermaid diagram |
-| `vmd_validate` | Lint relative links, heading anchors, and compile-verify every Mermaid diagram in pure Rust |
-| `vmd_inspect` | Full document AST summary (frontmatter, word/line/token counts, headings, diagrams, code blocks, tasks) |
+| `vmd_graph` | Workspace Markdown & Obsidian wikilink graph, broken doc links, orphans, and ready-to-render Mermaid diagram |
+| `vmd_backlinks` | Discover all workspace Markdown files linking to a target note via Obsidian `[[wikilinks]]`, `![[embeds]]`, or relative links |
+| `vmd_validate` | Lint relative links, heading anchors, and compile-verify Mermaid, Graphviz DOT, and LaTeX Math in pure Rust |
+| `vmd_inspect` | Full document AST summary (frontmatter, word/line/token counts, headings, diagrams, math, wikilinks, code blocks, tasks) |
 | `vmd_resolve_review` | Mark human review comments resolved and live-refresh the VMD sidecar UI |
 
 ---
@@ -125,10 +135,11 @@ vmd status --json
 vmd review --prompt
 vmd review --resolve 1 --json
 
-# Token-budgeted workspace doc map, heading-scoped search & knowledge graph
+# Token-budgeted workspace doc map, heading-scoped search, knowledge graph & backlinks
 vmd context . --budget 4000 --json
 vmd search . "mermaid" --json
 vmd graph . --mermaid
+vmd backlinks README.md --root . --json
 
 # Surgical AST-safe section, frontmatter & repo-wide task mutations
 vmd section PLAN.md "Phase 2" --append "- [ ] Add integration benchmarks" --json

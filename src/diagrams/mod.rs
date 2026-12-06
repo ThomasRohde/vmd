@@ -1,14 +1,17 @@
 pub mod mermaid;
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use gpui_kit::{Image, ImageFormat};
 
+use crate::dialects::RenderContext;
 use crate::markdown::DiagramDialect;
 use crate::state::MermaidPreset;
 
-/// Output of a pure-Rust diagram backend.
+/// Output of a pure-Rust diagram / math visual dialect backend.
 #[derive(Debug, Clone)]
 pub struct DiagramRenderResult {
     pub png_bytes: Vec<u8>,
@@ -17,20 +20,57 @@ pub struct DiagramRenderResult {
 }
 
 /// Extensible backend trait for pure-Rust diagram dialects.
-/// New dialects (Graphviz DOT, D2, PlantUML, Svgbob, LaTeX math) can be registered
-/// by implementing this trait without changing the UI or caching pipeline.
 pub trait DiagramBackend: Send + Sync {
     #[allow(dead_code)]
     fn render_png(&self, source: &str, dark_mode: bool) -> Result<DiagramRenderResult, String>;
 }
 
-/// Cache key combining diagram content hash, theme appearance, Mermaid preset, and scale.
+/// Cache key combining diagram content hash, dialect hash, theme appearance, Mermaid preset, and scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DiagramCacheKey {
     pub content_hash: u64,
+    pub dialect_hash: u64,
     pub dark_mode: bool,
     pub preset: MermaidPreset,
     pub scale_tenths: u16,
+}
+
+impl DiagramCacheKey {
+    pub fn new(
+        dialect: &DiagramDialect,
+        content_hash: u64,
+        dark_mode: bool,
+        preset: MermaidPreset,
+        scale_tenths: u16,
+    ) -> Self {
+        let mut h = DefaultHasher::new();
+        dialect.hash(&mut h);
+        Self {
+            content_hash,
+            dialect_hash: h.finish(),
+            dark_mode,
+            preset: if matches!(dialect, DiagramDialect::Mermaid) {
+                preset
+            } else {
+                MermaidPreset::Studio
+            },
+            scale_tenths,
+        }
+    }
+
+    pub fn for_inline_math(tex: &str, dark_mode: bool, font_size: u16, scale_tenths: u16) -> Self {
+        let mut h = DefaultHasher::new();
+        "inline_math".hash(&mut h);
+        tex.trim().hash(&mut h);
+        font_size.hash(&mut h);
+        Self {
+            content_hash: h.finish(),
+            dialect_hash: 0x1A7E_C0DE,
+            dark_mode,
+            preset: MermaidPreset::Studio,
+            scale_tenths,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -47,8 +87,8 @@ pub enum DiagramEntry {
     Error(String),
 }
 
-/// Manages cached rendered diagrams and tracks in-flight background renders
-/// so each unique `(content_hash, dark_mode)` is rendered at most once.
+/// Manages cached rendered diagrams & math blocks and tracks in-flight background renders
+/// so each unique `(dialect, content_hash, theme)` is rendered at most once.
 #[derive(Default)]
 pub struct DiagramCache {
     entries: HashMap<DiagramCacheKey, DiagramEntry>,
@@ -107,22 +147,30 @@ impl DiagramCache {
     }
 }
 
-/// Dispatches synchronous diagram rendering to the appropriate pure-Rust backend.
-/// Always invoke this on a background thread pool (`cx.background_executor().spawn(...)`).
+/// Dispatches synchronous visual dialect rendering (Mermaid, Graphviz DOT, LaTeX Math, or opt-in
+/// external CLI plugins). Always invoke on a background worker thread in GUI mode.
 pub fn render_diagram_blocking(
     dialect: &DiagramDialect,
     source: &str,
     preset: MermaidPreset,
     dark_mode: bool,
     scale: f32,
+    external_plugins: bool,
 ) -> Result<DiagramRenderResult, String> {
-    match dialect {
-        DiagramDialect::Mermaid => {
-            let backend = mermaid::MermaidBackend;
-            backend.render_png_configured(source, preset, dark_mode, scale)
-        }
-        DiagramDialect::Custom(name) => Err(format!(
-            "Diagram dialect `{name}` is not enabled in this build yet."
-        )),
-    }
+    let mut ctx = RenderContext::new(dark_mode, preset, scale);
+    ctx.external_plugins = external_plugins;
+    crate::dialects::render_visual_dialect_png(dialect, source, &ctx)
+}
+
+/// Dispatches synchronous SVG export for any visual dialect.
+pub fn render_diagram_svg_blocking(
+    dialect: &DiagramDialect,
+    source: &str,
+    preset: MermaidPreset,
+    dark_mode: bool,
+    external_plugins: bool,
+) -> Result<String, String> {
+    let mut ctx = RenderContext::new(dark_mode, preset, 2.0);
+    ctx.external_plugins = external_plugins;
+    crate::dialects::render_visual_dialect_svg(dialect, source, &ctx)
 }

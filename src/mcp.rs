@@ -593,6 +593,30 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
             }
         }
 
+        "vmd_backlinks" => {
+            let Some(raw_path) = args.get("path").and_then(Value::as_str) else {
+                return tool_err("missing required parameter `path`");
+            };
+            let target = normalize_path(Path::new(raw_path));
+            let root = args
+                .get("root")
+                .and_then(Value::as_str)
+                .map(|r| normalize_path(Path::new(r)))
+                .unwrap_or_else(|| {
+                    target
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from("."))
+                });
+            let entries = crate::dialects::obsidian::collect_backlinks(&root, &target);
+            tool_ok(json!({
+                "target": target.to_string_lossy(),
+                "root": root.to_string_lossy(),
+                "count": entries.len(),
+                "backlinks": entries
+            }))
+        }
+
         "vmd_resolve_review" => {
             let mut store = ReviewStore::load();
             let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
@@ -841,12 +865,24 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "vmd_validate",
-            "description": "Lint Markdown files for broken relative links, invalid heading anchors, and compile-verify every Mermaid diagram in pure Rust.",
+            "description": "Lint Markdown files for broken relative links, invalid heading anchors, and compile-verify every Mermaid, Graphviz DOT, and LaTeX Math block in pure Rust.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "File or directory to validate (defaults to `.`)." },
                     "strict": { "type": "boolean", "description": "Treat warnings as errors." }
+                }
+            }
+        },
+        {
+            "name": "vmd_backlinks",
+            "description": "Discover all workspace Markdown files that link to a target note via Obsidian [[wikilinks]], ![[embeds]], or standard relative Markdown links.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Target Markdown file path." },
+                    "root": { "type": "string", "description": "Optional workspace/vault root directory to scan (defaults to target's parent directory)." }
                 }
             }
         },
@@ -888,6 +924,6 @@ mod tests {
         });
         let list_resp = handle_rpc_value(&list_req).unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
     }
 }

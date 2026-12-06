@@ -97,9 +97,9 @@ impl VmdPalette {
             title_bar_bg: rgb(0xdddddd).into(),
             editor_bg: rgb(0xffffff).into(),
             sidebar_bg: rgb(0xf3f3f3).into(),
-            activity_bar_bg: rgb(0x2c2c2c).into(),
-            activity_bar_fg: rgb(0xa0a0a0).into(),
-            activity_bar_active: rgb(0xffffff).into(),
+            activity_bar_bg: rgb(0xececec).into(),
+            activity_bar_fg: rgb(0x636c76).into(),
+            activity_bar_active: rgb(0x0d1117).into(),
             tab_bar_bg: rgb(0xededed).into(),
             tab_inactive_bg: rgb(0xececec).into(),
             tab_active_bg: rgb(0xffffff).into(),
@@ -132,23 +132,47 @@ impl VmdPalette {
         }
     }
 
-    /// Returns `(accent_color, soft_background)` for GitHub Alert callouts.
+    /// Returns `(accent_color, soft_background)` for GitHub Alerts & Obsidian Callouts.
     pub fn alert_colors(&self, kind: AlertKind) -> (Hsla, Hsla) {
         if self.dark {
             match kind {
-                AlertKind::Note => (rgb(0x4493f8).into(), rgba(0x4493f818).into()),
-                AlertKind::Tip => (rgb(0x3fb950).into(), rgba(0x3fb95018).into()),
-                AlertKind::Important => (rgb(0xab7df8).into(), rgba(0xab7df818).into()),
-                AlertKind::Warning => (rgb(0xd29922).into(), rgba(0xd299221a).into()),
-                AlertKind::Caution => (rgb(0xf85149).into(), rgba(0xf851491a).into()),
+                AlertKind::Note | AlertKind::Info | AlertKind::Todo => {
+                    (rgb(0x4493f8).into(), rgba(0x4493f818).into())
+                }
+                AlertKind::Abstract => (rgb(0x38bdf8).into(), rgba(0x38bdf818).into()),
+                AlertKind::Tip | AlertKind::Success => {
+                    (rgb(0x3fb950).into(), rgba(0x3fb95018).into())
+                }
+                AlertKind::Important | AlertKind::Example => {
+                    (rgb(0xab7df8).into(), rgba(0xab7df818).into())
+                }
+                AlertKind::Warning | AlertKind::Question => {
+                    (rgb(0xd29922).into(), rgba(0xd299221a).into())
+                }
+                AlertKind::Caution | AlertKind::Failure | AlertKind::Danger | AlertKind::Bug => {
+                    (rgb(0xf85149).into(), rgba(0xf851491a).into())
+                }
+                AlertKind::Quote => (rgb(0x9ca3af).into(), rgba(0x9ca3af16).into()),
             }
         } else {
             match kind {
-                AlertKind::Note => (rgb(0x0969da).into(), rgba(0x0969da12).into()),
-                AlertKind::Tip => (rgb(0x1a7f37).into(), rgba(0x1a7f3712).into()),
-                AlertKind::Important => (rgb(0x8250df).into(), rgba(0x8250df12).into()),
-                AlertKind::Warning => (rgb(0x9a6700).into(), rgba(0x9a670014).into()),
-                AlertKind::Caution => (rgb(0xcf222e).into(), rgba(0xcf222e12).into()),
+                AlertKind::Note | AlertKind::Info | AlertKind::Todo => {
+                    (rgb(0x0969da).into(), rgba(0x0969da12).into())
+                }
+                AlertKind::Abstract => (rgb(0x0284c7).into(), rgba(0x0284c712).into()),
+                AlertKind::Tip | AlertKind::Success => {
+                    (rgb(0x1a7f37).into(), rgba(0x1a7f3712).into())
+                }
+                AlertKind::Important | AlertKind::Example => {
+                    (rgb(0x8250df).into(), rgba(0x8250df12).into())
+                }
+                AlertKind::Warning | AlertKind::Question => {
+                    (rgb(0x9a6700).into(), rgba(0x9a670014).into())
+                }
+                AlertKind::Caution | AlertKind::Failure | AlertKind::Danger | AlertKind::Bug => {
+                    (rgb(0xcf222e).into(), rgba(0xcf222e12).into())
+                }
+                AlertKind::Quote => (rgb(0x6b7280).into(), rgba(0x6b728012).into()),
             }
         }
     }

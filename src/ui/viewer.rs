@@ -14,8 +14,8 @@ use crate::app::{
 use crate::cli::heading_slug;
 use crate::diagrams::{DiagramCacheKey, DiagramEntry};
 use crate::markdown::{
-    AlertKind, Block, BlockKind, ColumnAlign, FootnoteDef, Frontmatter, Inline, ListItem, Table,
-    build_code_runs, highlight_code_block, language_label,
+    AlertKind, Block, BlockKind, ColumnAlign, DiagramDialect, FootnoteDef, Frontmatter, Inline,
+    ListItem, Table, build_code_runs, highlight_code_block, language_label,
 };
 use crate::state::{BlockChangeKind, DocumentTab, ReviewComment};
 use crate::ui::palette::PaletteMode;
@@ -304,7 +304,94 @@ pub fn render_find_bar(
         )
 }
 
-/// Full-window Zoom Lightbox for inspecting complex Mermaid diagrams or embedded images.
+/// Non-intrusive confirmation banner shown when the user clicks an unresolved Obsidian `[[New Note]]`.
+pub fn render_create_note_banner(
+    app: &VmdApp,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let Some((target, path)) = &app.pending_create_note else {
+        return div().into_any_element();
+    };
+    let display_path = path.to_string_lossy().to_string();
+
+    div()
+        .id("create-note-banner")
+        .w_full()
+        .px(px(14.))
+        .py(px(7.))
+        .bg(palette.accent_soft)
+        .border_b_1()
+        .border_color(palette.accent)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    Icon::new(IconName::FileText)
+                        .size(px(14.))
+                        .text_color(palette.accent),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.fg)
+                        .truncate()
+                        .child(format!(
+                            "Note `[[{target}]]` doesn't exist yet ({display_path})"
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id("create-note-confirm-btn")
+                        .px(px(9.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .bg(palette.accent)
+                        .text_color(rgb(0xffffff))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_create_pending_note(window, cx);
+                        }))
+                        .child("Create & Open"),
+                )
+                .child(
+                    div()
+                        .id("create-note-dismiss-btn")
+                        .px(px(7.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .text_xs()
+                        .text_color(palette.fg_muted)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismiss_pending_note(cx);
+                        }))
+                        .child("Dismiss"),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Full-window Zoom Lightbox for inspecting complex Mermaid/Graphviz/LaTeX visuals or embedded images.
 pub fn render_lightbox_modal(
     app: &VmdApp,
     palette: &VmdPalette,
@@ -320,12 +407,13 @@ pub fn render_lightbox_modal(
             source,
             content_hash,
         } => {
-            let key = DiagramCacheKey {
+            let key = DiagramCacheKey::new(
+                &dialect,
                 content_hash,
-                dark_mode: palette.dark,
-                preset: app.settings.mermaid_preset,
-                scale_tenths: app.settings.mermaid_scale_tenths,
-            };
+                palette.dark,
+                app.settings.mermaid_preset,
+                app.settings.mermaid_scale_tenths,
+            );
             let entry = app.diagram_cache.get(key).cloned();
             let el = match entry {
                 Some(DiagramEntry::Ready(rendered)) => img(ImageSource::Image(rendered.image))
@@ -339,7 +427,13 @@ pub fn render_lightbox_modal(
                     .child(source)
                     .into_any_element(),
             };
-            (format!("{dialect} diagram · Full-Window Inspection (Esc to close)"), el)
+            (
+                format!(
+                    "{} · Full-Window Inspection (Esc to close)",
+                    dialect.display_name()
+                ),
+                el,
+            )
         }
         LightboxContent::Image { alt, path } => {
             let label = if alt.is_empty() {
@@ -731,6 +825,7 @@ fn render_block(
 
             let heading_plain = Inline::plain_text(inlines);
             let text_el = render_interactive_inlines(
+                app,
                 ("h-text", block_idx),
                 inlines,
                 &heading_font,
@@ -828,13 +923,32 @@ fn render_block(
         }
 
         BlockKind::Paragraph(inlines) => {
-            // If this paragraph consists solely of local image(s), render crisp GPU image cards!
+            // 1. Standalone Obsidian embed `![[image.png|480]]` or `![[Note#Heading]]`
+            if let Some((target, anchor, alias_or_width)) = extract_standalone_embed(inlines) {
+                return render_obsidian_embed_card(
+                    app,
+                    block_idx,
+                    depth,
+                    &target,
+                    anchor.as_deref(),
+                    alias_or_width.as_deref(),
+                    palette,
+                    base_font,
+                    code_font,
+                    cx,
+                )
+                .into_any_element();
+            }
+
+            // 2. Standalone local Markdown image `![alt](./img.png)`
             if let Some((alt, img_path)) = extract_standalone_local_image(app, tab, inlines) {
-                return render_local_image_card(block_idx, &alt, img_path, palette, cx)
+                return render_local_image_card(block_idx, &alt, img_path, None, palette, cx)
                     .into_any_element();
             }
 
-            let text_el = render_interactive_inlines(
+            // 3. Hybrid rich paragraph (with crisp STIX Two Math chips for complex inline `$...$`)
+            let text_el = render_paragraph_inlines(
+                app,
                 ("p-text", block_idx),
                 inlines,
                 base_font,
@@ -884,9 +998,102 @@ fn render_block(
             }))
             .into_any_element(),
 
-        BlockKind::Alert { kind, blocks } => {
+        BlockKind::Alert {
+            kind,
+            title,
+            foldable,
+            blocks,
+        } => {
             let (accent, bg) = palette.alert_colors(*kind);
             let icon = alert_icon(*kind);
+            let fold_key = block.source_range.start;
+            let is_collapsed = foldable.is_some_and(|default_collapsed| {
+                tab.folded_callouts
+                    .get(&fold_key)
+                    .copied()
+                    .unwrap_or(default_collapsed)
+            });
+            let header_label = title
+                .clone()
+                .unwrap_or_else(|| kind.label().to_string());
+
+            let header = if let Some(default_collapsed) = *foldable {
+                div()
+                    .id(("callout-fold", block_idx))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .tooltip(tip(if is_collapsed {
+                        "Expand callout"
+                    } else {
+                        "Collapse callout"
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_callout_fold(fold_key, default_collapsed, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(accent)
+                            .child(Icon::new(icon).size(px(15.)).text_color(accent))
+                            .child(header_label),
+                    )
+                    .child(
+                        Icon::new(if is_collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(px(14.))
+                        .text_color(accent),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(accent)
+                    .child(Icon::new(icon).size(px(15.)).text_color(accent))
+                    .child(header_label)
+                    .into_any_element()
+            };
+
+            let body_els: Vec<AnyElement> = if is_collapsed {
+                Vec::new()
+            } else {
+                blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(ci, child)| {
+                        render_block(
+                            app,
+                            tab,
+                            child,
+                            block_idx * 100 + ci + 30_000,
+                            depth + 1,
+                            enclosing_heading,
+                            start_line,
+                            end_line,
+                            palette,
+                            base_font,
+                            code_font,
+                            highlight_theme,
+                            window,
+                            cx,
+                        )
+                    })
+                    .collect()
+            };
+
             div()
                 .w_full()
                 .pl(px(14.))
@@ -899,35 +1106,8 @@ fn render_block(
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(accent)
-                        .child(Icon::new(icon).size(px(15.)).text_color(accent))
-                        .child(kind.label()),
-                )
-                .children(blocks.iter().enumerate().map(|(ci, child)| {
-                    render_block(
-                        app,
-                        tab,
-                        child,
-                        block_idx * 100 + ci + 30_000,
-                        depth + 1,
-                        enclosing_heading,
-                        start_line,
-                        end_line,
-                        palette,
-                        base_font,
-                        code_font,
-                        highlight_theme,
-                        window,
-                        cx,
-                    )
-                }))
+                .child(header)
+                .children(body_els)
                 .into_any_element()
         }
 
@@ -978,7 +1158,7 @@ fn render_block(
             app,
             tab,
             block_idx,
-            dialect.display_name(),
+            dialect,
             source,
             *content_hash,
             enclosing_heading,
@@ -991,7 +1171,8 @@ fn render_block(
         .into_any_element(),
 
         BlockKind::Table(table) => {
-            render_table(block_idx, table, palette, base_font, code_font, cx).into_any_element()
+            render_table(app, block_idx, table, palette, base_font, code_font, cx)
+                .into_any_element()
         }
 
         BlockKind::ThematicBreak => div()
@@ -1081,10 +1262,226 @@ fn extract_standalone_local_image(
     candidate.is_file().then_some((alt, candidate))
 }
 
+fn extract_standalone_embed(
+    inlines: &[Inline],
+) -> Option<(String, Option<String>, Option<String>)> {
+    let mut found = None;
+    for inline in inlines {
+        match inline {
+            Inline::Embed {
+                target,
+                anchor,
+                alias_or_width,
+            } => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((target.clone(), anchor.clone(), alias_or_width.clone()));
+            }
+            Inline::Text(s) if s.trim().is_empty() => {}
+            Inline::SoftBreak | Inline::HardBreak => {}
+            _ => return None,
+        }
+    }
+    found
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_obsidian_embed_card(
+    app: &VmdApp,
+    block_idx: usize,
+    depth: usize,
+    target: &str,
+    anchor: Option<&str>,
+    alias_or_width: Option<&str>,
+    palette: &VmdPalette,
+    base_font: &Font,
+    code_font: &Font,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let resolved = app.resolve_wikilink_in_vault(target);
+
+    // 1. Embedded local image `![[diagram.png|480]]`
+    if let Some(path) = &resolved {
+        let is_img = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg"
+                )
+            });
+        if is_img {
+            let max_w = alias_or_width
+                .and_then(|w| w.trim().trim_end_matches("px").parse::<f32>().ok())
+                .map(|w| w.clamp(80.0, 1200.0));
+            return render_local_image_card(
+                block_idx,
+                target,
+                path.clone(),
+                max_w,
+                palette,
+                cx,
+            )
+            .into_any_element();
+        }
+    }
+
+    // 2. Transcluded Markdown note `![[Note]]` or `![[Note#Section]]` (cycle-safe depth <= 1)
+    let open_target = target.to_string();
+    let open_anchor = anchor.map(ToString::to_string);
+    let title_label = match (anchor, alias_or_width) {
+        (_, Some(alias)) => alias.to_string(),
+        (Some(h), None) => format!("{target} › {h}"),
+        (None, None) => target.to_string(),
+    };
+
+    let preview_text: Option<String> = if depth == 0
+        && let Some(path) = &resolved
+        && crate::state::explorer::is_markdown_path(path)
+        && let Ok(raw) = std::fs::read_to_string(path)
+    {
+        let excerpt_src = if let Some(h) = anchor {
+            crate::cli::extract_section(&raw, h)
+                .map(|s| s.markdown)
+                .unwrap_or(raw)
+        } else {
+            raw
+        };
+        let snippet: String = excerpt_src
+            .lines()
+            .take(12)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string();
+        if snippet.is_empty() {
+            None
+        } else {
+            Some(snippet)
+        }
+    } else {
+        None
+    };
+
+    let is_resolved = resolved.is_some();
+    let preview_doc = preview_text.as_deref().map(|txt| {
+        crate::markdown::parse_markdown_with_options(txt, app.settings.dialect_options())
+    });
+
+    div()
+        .w_full()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(if is_resolved {
+            palette.border
+        } else {
+            palette.warning
+        })
+        .border_l_4()
+        .border_color(if is_resolved {
+            palette.accent
+        } else {
+            palette.warning
+        })
+        .bg(palette.blockquote_bg)
+        .overflow_hidden()
+        .child(
+            div()
+                .id(("embed-header", block_idx))
+                .h(px(30.))
+                .px(px(12.))
+                .bg(palette.code_header_bg)
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.hover_bg))
+                .tooltip(tip(if is_resolved {
+                    format!("Open transcluded note: {target}")
+                } else {
+                    format!("Create missing note: {target}")
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.activate_wikilink(&open_target, open_anchor.as_deref(), window, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if is_resolved {
+                            palette.link
+                        } else {
+                            palette.warning
+                        })
+                        .child(Icon::new(IconName::FileText).size(px(12.)))
+                        .child(title_label),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(palette.fg_muted)
+                        .child(if is_resolved { "Embedded Note" } else { "Unresolved Embed" }),
+                ),
+        )
+        .child(if let Some(doc) = preview_doc {
+            div()
+                .px(px(14.))
+                .py(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .text_size(px((app.settings.viewer_font_size.saturating_sub(1)) as f32))
+                .children(doc.blocks.iter().take(4).enumerate().map(|(pi, b)| {
+                    let preview_line = match &b.kind {
+                        BlockKind::Heading { inlines, .. } | BlockKind::Paragraph(inlines) => {
+                            render_interactive_inlines(
+                                app,
+                                ("embed-p", block_idx * 10 + pi),
+                                inlines,
+                                base_font,
+                                code_font,
+                                palette.fg,
+                                palette,
+                                cx,
+                            )
+                        }
+                        _ => div()
+                            .text_xs()
+                            .text_color(palette.fg_muted)
+                            .child("…")
+                            .into_any_element(),
+                    };
+                    div().w_full().child(preview_line)
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .px(px(14.))
+                .py(px(8.))
+                .text_xs()
+                .text_color(palette.fg_muted)
+                .child(if is_resolved {
+                    "Click header to open embedded file."
+                } else {
+                    "Target note not found in workspace — click header to create it."
+                })
+                .into_any_element()
+        })
+        .into_any_element()
+}
+
 fn render_local_image_card(
     block_idx: usize,
     alt: &str,
     path: PathBuf,
+    max_width: Option<f32>,
     palette: &VmdPalette,
     cx: &mut Context<VmdApp>,
 ) -> impl IntoElement {
@@ -1114,6 +1511,7 @@ fn render_local_image_card(
                 .items_center()
                 .child(
                     img(path)
+                        .when_some(max_width, |el, w| el.w(px(w)))
                         .max_w_full()
                         .max_h(px(480.))
                         .rounded(px(4.))
@@ -1378,7 +1776,7 @@ fn render_diagram_block(
     app: &VmdApp,
     tab: &DocumentTab,
     block_idx: usize,
-    dialect_name: &str,
+    dialect: &DiagramDialect,
     source: &str,
     content_hash: u64,
     enclosing_heading: Option<&str>,
@@ -1388,19 +1786,25 @@ fn render_diagram_block(
     code_font: &Font,
     cx: &mut Context<VmdApp>,
 ) -> impl IntoElement {
-    let key = DiagramCacheKey {
+    let key = DiagramCacheKey::new(
+        dialect,
         content_hash,
-        dark_mode: palette.dark,
-        preset: app.settings.mermaid_preset,
-        scale_tenths: app.settings.mermaid_scale_tenths,
-    };
+        palette.dark,
+        app.settings.mermaid_preset,
+        app.settings.mermaid_scale_tenths,
+    );
     let entry = app.diagram_cache.get(key).cloned();
     let show_source = tab.show_diagram_source.contains(&content_hash);
+    let is_math = matches!(dialect, DiagramDialect::LatexMath);
+    let dialect_label = dialect.display_name();
     let source_to_copy = source.to_string();
     let source_for_svg = source.to_string();
     let source_for_png = source.to_string();
     let source_for_zoom = source.to_string();
-    let dialect_for_zoom = dialect_name.to_string();
+    let dialect_for_svg = dialect.clone();
+    let dialect_for_png = dialect.clone();
+    let dialect_for_zoom = dialect.clone();
+    let dialect_for_copy_msg = dialect_label.clone();
     let rev_heading = enclosing_heading.map(ToString::to_string);
     let rev_excerpt = crate::state::review::compact_excerpt(source, 120);
 
@@ -1418,12 +1822,20 @@ fn render_diagram_block(
         .w_full()
         .rounded(px(8.))
         .border_1()
-        .border_color(palette.border)
-        .bg(palette.diagram_bg)
+        .border_color(if is_math {
+            palette.border_subtle
+        } else {
+            palette.border
+        })
+        .bg(if is_math {
+            palette.blockquote_bg
+        } else {
+            palette.diagram_bg
+        })
         .overflow_hidden()
         .child(
             div()
-                .h(px(32.))
+                .h(px(if is_math { 26. } else { 32. }))
                 .px(px(12.))
                 .flex()
                 .items_center()
@@ -1437,16 +1849,20 @@ fn render_diagram_block(
                         .items_center()
                         .gap(px(8.))
                         .child(
-                            Icon::new(IconName::Network)
-                                .size(px(13.))
-                                .text_color(palette.accent),
+                            Icon::new(if is_math {
+                                IconName::BookOpen
+                            } else {
+                                IconName::Network
+                            })
+                            .size(px(13.))
+                            .text_color(palette.accent),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette.fg)
-                                .child(dialect_name.to_string()),
+                                .child(dialect_label.clone()),
                         )
                         .child(
                             div()
@@ -1473,7 +1889,7 @@ fn render_diagram_block(
                                 .text_xs()
                                 .text_color(palette.fg_muted)
                                 .cursor_pointer()
-                                .tooltip(tip("Add review note on this diagram for AI agent"))
+                                .tooltip(tip("Add review note on this visual block for AI agent"))
                                 .hover(|s| {
                                     s.bg(palette.review_bg).text_color(palette.review_accent)
                                 })
@@ -1502,7 +1918,7 @@ fn render_diagram_block(
                                 .text_xs()
                                 .text_color(palette.fg_muted)
                                 .cursor_pointer()
-                                .tooltip(tip("Inspect diagram in full-window Lightbox"))
+                                .tooltip(tip("Inspect in full-window Lightbox"))
                                 .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_diagram_lightbox(
@@ -1526,7 +1942,7 @@ fn render_diagram_block(
                                 .tooltip(tip("Copy rendered vector SVG to clipboard"))
                                 .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.copy_diagram_svg(&source_for_svg, cx);
+                                    this.copy_diagram_svg(&dialect_for_svg, &source_for_svg, cx);
                                 }))
                                 .child("SVG"),
                         )
@@ -1539,11 +1955,12 @@ fn render_diagram_block(
                                 .text_xs()
                                 .text_color(palette.fg_muted)
                                 .cursor_pointer()
-                                .tooltip(tip("Export diagram to crisp PNG or SVG file"))
+                                .tooltip(tip("Export to crisp PNG or SVG file"))
                                 .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.save_diagram_as_png(
                                         block_idx,
+                                        dialect_for_png.clone(),
                                         source_for_png.clone(),
                                         window,
                                         cx,
@@ -1570,9 +1987,9 @@ fn render_diagram_block(
                                     palette.fg_muted
                                 })
                                 .tooltip(tip(if show_source {
-                                    "Switch back to rendered diagram"
+                                    "Switch back to rendered output"
                                 } else {
-                                    "Inspect raw Mermaid source"
+                                    "Inspect raw source"
                                 }))
                                 .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1581,7 +1998,11 @@ fn render_diagram_block(
                                         cx.notify();
                                     }
                                 }))
-                                .child(if show_source { "Diagram" } else { "Source" }),
+                                .child(if show_source {
+                                    if is_math { "Equation" } else { "Diagram" }
+                                } else {
+                                    "Source"
+                                }),
                         )
                         .child(
                             div()
@@ -1595,13 +2016,16 @@ fn render_diagram_block(
                                 .text_xs()
                                 .text_color(palette.fg_muted)
                                 .cursor_pointer()
-                                .tooltip(tip("Copy Mermaid diagram source"))
+                                .tooltip(tip("Copy raw source"))
                                 .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         source_to_copy.clone(),
                                     ));
-                                    this.set_status("Copied Mermaid source", cx);
+                                    this.set_status(
+                                        format!("Copied {dialect_for_copy_msg} source"),
+                                        cx,
+                                    );
                                 }))
                                 .child(Icon::new(IconName::Copy).size(px(12.)))
                                 .child("Copy"),
@@ -1626,22 +2050,22 @@ fn render_diagram_block(
                     let max_w = (app.settings.reader_max_width as f32 - 60.0).max(320.0);
                     let (disp_w, disp_h) = if rendered.logical_width > max_w {
                         let ratio = max_w / rendered.logical_width;
-                        (max_w, (rendered.logical_height * ratio).max(40.0))
+                        (max_w, (rendered.logical_height * ratio).max(24.0))
                     } else {
                         (rendered.logical_width, rendered.logical_height)
                     };
                     let click_src = source.to_string();
-                    let click_dialect = dialect_name.to_string();
+                    let click_dialect = dialect.clone();
 
                     div()
                         .id(("diagram-canvas", block_idx))
                         .w_full()
-                        .p(px(16.))
+                        .p(px(if is_math { 14. } else { 16. }))
                         .flex()
                         .justify_center()
                         .items_center()
                         .cursor_pointer()
-                        .tooltip(tip("Click diagram to zoom in full-window Lightbox"))
+                        .tooltip(tip("Click to inspect in full-window Lightbox"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_diagram_lightbox(
                                 click_dialect.clone(),
@@ -1673,7 +2097,7 @@ fn render_diagram_block(
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.danger)
                             .child(Icon::new(IconName::CircleAlert).size(px(14.)))
-                            .child(format!("Mermaid render error: {err}")),
+                            .child(format!("{dialect_label} render error: {err}")),
                     )
                     .child(
                         div()
@@ -1688,7 +2112,7 @@ fn render_diagram_block(
                     .into_any_element(),
                 Some(DiagramEntry::Loading) | None => div()
                     .w_full()
-                    .h(px(120.))
+                    .h(px(if is_math { 72. } else { 120. }))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1696,13 +2120,14 @@ fn render_diagram_block(
                     .text_xs()
                     .text_color(palette.fg_muted)
                     .child(Icon::new(IconName::LoaderCircle).size(px(14.)))
-                    .child("Rendering Mermaid diagram in pure Rust…")
+                    .child(format!("Rendering {dialect_label} in pure Rust…"))
                     .into_any_element(),
             }
         })
 }
 
 fn render_table(
+    app: &VmdApp,
     block_idx: usize,
     table: &Table,
     palette: &VmdPalette,
@@ -1747,6 +2172,7 @@ fn render_table(
                     .children((0..col_count).map(|c| {
                         let cell = table.headers.get(c).map(Vec::as_slice).unwrap_or(&[]);
                         let text_el = render_interactive_inlines(
+                            app,
                             ("th", block_idx * 50 + c),
                             cell,
                             &bold_font,
@@ -1773,6 +2199,7 @@ fn render_table(
                 .children((0..col_count).map(|c| {
                     let cell = row.get(c).map(Vec::as_slice).unwrap_or(&[]);
                     let text_el = render_interactive_inlines(
+                        app,
                         ("td", block_idx * 1000 + r_idx * 30 + c),
                         cell,
                         base_font,
@@ -1878,17 +2305,147 @@ fn render_footnotes(
 
 fn alert_icon(kind: AlertKind) -> IconName {
     match kind {
-        AlertKind::Note => IconName::Info,
-        AlertKind::Tip => IconName::CircleCheck,
-        AlertKind::Important => IconName::Bell,
+        AlertKind::Note | AlertKind::Info | AlertKind::Abstract => IconName::Info,
+        AlertKind::Tip | AlertKind::Success | AlertKind::Todo => IconName::CircleCheck,
+        AlertKind::Important | AlertKind::Question => IconName::Bell,
         AlertKind::Warning => IconName::TriangleAlert,
-        AlertKind::Caution => IconName::CircleAlert,
+        AlertKind::Caution | AlertKind::Failure | AlertKind::Danger | AlertKind::Bug => {
+            IconName::CircleAlert
+        }
+        AlertKind::Example => IconName::BookOpen,
+        AlertKind::Quote => IconName::FileText,
     }
 }
 
+#[derive(Debug, Clone)]
+enum InlineLinkTarget {
+    MarkdownUrl(String),
+    Wikilink {
+        target: String,
+        anchor: Option<String>,
+        resolved: bool,
+    },
+    Tag(String),
+}
+
+/// Renders a paragraph with hybrid inline LaTeX math support:
+/// - Simple `$...$` (`$E=mc^2$`, `$\alpha+\beta$`) stays inline in crisp Unicode typography.
+/// - Complex `$...$` (`$\frac{a}{b}$`, `$\sum_{i=1}^n$`, `$\sqrt{x}$`) renders as crisp
+///   inline STIX Two Math PNG chips when cached, wrapped naturally with surrounding text!
+#[allow(clippy::too_many_arguments)]
+fn render_paragraph_inlines(
+    app: &VmdApp,
+    id: (&'static str, usize),
+    inlines: &[Inline],
+    base_font: &Font,
+    code_font: &Font,
+    base_color: Hsla,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> AnyElement {
+    let has_ready_complex_math = inlines.iter().any(|inl| {
+        if let Inline::Math(tex) = inl
+            && crate::dialects::latex::is_complex_inline_math(tex)
+        {
+            let key = DiagramCacheKey::for_inline_math(
+                tex,
+                palette.dark,
+                app.settings.viewer_font_size,
+                app.settings.mermaid_scale_tenths,
+            );
+            matches!(app.diagram_cache.get(key), Some(DiagramEntry::Ready(_)))
+        } else {
+            false
+        }
+    });
+
+    if !has_ready_complex_math {
+        return render_interactive_inlines(app, id, inlines, base_font, code_font, base_color, palette, cx);
+    }
+
+    // Split top-level paragraph inlines around complex inline math expressions so each complex
+    // equation renders as a crisp STIX Two Math GPU texture seamlessly inline with text runs.
+    let mut parts: Vec<AnyElement> = Vec::new();
+    let mut chunk_start = 0usize;
+    let mut part_idx = 0usize;
+
+    for (i, inl) in inlines.iter().enumerate() {
+        if let Inline::Math(tex) = inl
+            && crate::dialects::latex::is_complex_inline_math(tex)
+        {
+            let key = DiagramCacheKey::for_inline_math(
+                tex,
+                palette.dark,
+                app.settings.viewer_font_size,
+                app.settings.mermaid_scale_tenths,
+            );
+            if let Some(DiagramEntry::Ready(rendered)) = app.diagram_cache.get(key).cloned() {
+                if i > chunk_start {
+                    let el = render_interactive_inlines(
+                        app,
+                        (id.0, id.1 * 100 + part_idx),
+                        &inlines[chunk_start..i],
+                        base_font,
+                        code_font,
+                        base_color,
+                        palette,
+                        cx,
+                    );
+                    parts.push(el);
+                    part_idx += 1;
+                }
+                parts.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .px(px(3.))
+                        .py(px(1.))
+                        .rounded(px(3.))
+                        .bg(palette.blockquote_bg)
+                        .child(
+                            img(ImageSource::Image(rendered.image))
+                                .w(px(rendered.logical_width))
+                                .h(px(rendered.logical_height))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .into_any_element(),
+                );
+                part_idx += 1;
+                chunk_start = i + 1;
+            }
+        }
+    }
+
+    if chunk_start < inlines.len() {
+        let el = render_interactive_inlines(
+            app,
+            (id.0, id.1 * 100 + part_idx),
+            &inlines[chunk_start..],
+            base_font,
+            code_font,
+            base_color,
+            palette,
+            cx,
+        );
+        parts.push(el);
+    }
+
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(4.))
+        .gap_y(px(2.))
+        .children(parts)
+        .into_any_element()
+}
+
 /// Renders rich inline Markdown (`StyledText`), automatically upgrading to `InteractiveText`
-/// with clickable link spans and hover target tooltips whenever links are present.
+/// with clickable Markdown links, Obsidian `[[wikilinks]]`, and `#tag` pills.
+#[allow(clippy::too_many_arguments)]
 fn render_interactive_inlines(
+    app: &VmdApp,
     id: impl Into<ElementId>,
     inlines: &[Inline],
     base_font: &Font,
@@ -1898,30 +2455,58 @@ fn render_interactive_inlines(
     cx: &mut Context<VmdApp>,
 ) -> AnyElement {
     let (styled, links) =
-        build_inline_styled_text(inlines, base_font, code_font, base_color, palette);
+        build_inline_styled_text(app, inlines, base_font, code_font, base_color, palette);
     if links.is_empty() {
         return styled.into_any_element();
     }
 
     let ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
-    let urls_for_click: Vec<String> = links.iter().map(|(_, u)| u.clone()).collect();
+    let targets_for_click: Vec<InlineLinkTarget> = links.iter().map(|(_, t)| t.clone()).collect();
     let links_for_tip = links;
     let entity = cx.entity().downgrade();
 
     InteractiveText::new(id, styled)
         .on_click(ranges, move |range_ix, window, app_cx| {
-            if let Some(url) = urls_for_click.get(range_ix).cloned()
+            if let Some(target) = targets_for_click.get(range_ix).cloned()
                 && let Some(ent) = entity.upgrade()
             {
-                ent.update(app_cx, |this, cx| {
-                    this.activate_markdown_link(&url, window, cx);
+                ent.update(app_cx, |this, cx| match target {
+                    InlineLinkTarget::MarkdownUrl(url) => {
+                        this.activate_markdown_link(&url, window, cx);
+                    }
+                    InlineLinkTarget::Wikilink { target, anchor, .. } => {
+                        this.activate_wikilink(&target, anchor.as_deref(), window, cx);
+                    }
+                    InlineLinkTarget::Tag(tag) => {
+                        this.search_for_tag(&tag, window, cx);
+                    }
                 });
             }
         })
         .tooltip(move |char_ix, window, app_cx| {
-            for (range, url) in &links_for_tip {
+            for (range, target) in &links_for_tip {
                 if range.contains(&char_ix) {
-                    return Some(tip(format!("Open link: {url}"))(window, app_cx));
+                    let msg = match target {
+                        InlineLinkTarget::MarkdownUrl(url) => format!("Open link: {url}"),
+                        InlineLinkTarget::Wikilink {
+                            target,
+                            anchor,
+                            resolved,
+                        } => {
+                            let display = match anchor {
+                                Some(h) if !target.is_empty() => format!("{target}#{h}"),
+                                Some(h) => format!("#{h}"),
+                                None => target.clone(),
+                            };
+                            if *resolved {
+                                format!("Open note: [[{display}]]")
+                            } else {
+                                format!("Create note: [[{display}]]")
+                            }
+                        }
+                        InlineLinkTarget::Tag(tag) => format!("Search workspace for #{tag}"),
+                    };
+                    return Some(tip(msg)(window, app_cx));
                 }
             }
             None
@@ -1930,12 +2515,13 @@ fn render_interactive_inlines(
 }
 
 fn build_inline_styled_text(
+    app: &VmdApp,
     inlines: &[Inline],
     base_font: &Font,
     code_font: &Font,
     base_color: Hsla,
     palette: &VmdPalette,
-) -> (StyledText, Vec<(Range<usize>, String)>) {
+) -> (StyledText, Vec<(Range<usize>, InlineLinkTarget)>) {
     let mut text = String::new();
     let mut runs = Vec::new();
     let mut links = Vec::new();
@@ -1946,6 +2532,7 @@ fn build_inline_styled_text(
         link: false,
     };
     emit_inlines(
+        app,
         inlines,
         state,
         base_font,
@@ -1975,6 +2562,7 @@ struct InlineStyleState {
 
 #[allow(clippy::too_many_arguments)]
 fn emit_inlines(
+    app: &VmdApp,
     inlines: &[Inline],
     state: InlineStyleState,
     base_font: &Font,
@@ -1983,7 +2571,7 @@ fn emit_inlines(
     palette: &VmdPalette,
     out_text: &mut String,
     out_runs: &mut Vec<TextRun>,
-    out_links: &mut Vec<(Range<usize>, String)>,
+    out_links: &mut Vec<(Range<usize>, InlineLinkTarget)>,
 ) {
     for inline in inlines {
         match inline {
@@ -2031,28 +2619,43 @@ fn emit_inlines(
                     }),
                 });
             }
+            Inline::Math(tex) => {
+                let pretty = crate::dialects::latex::latex_to_unicode_text(tex);
+                let padded = format!(" {pretty} ");
+                let mut math_font = base_font.clone();
+                math_font.style = FontStyle::Italic;
+                out_text.push_str(&padded);
+                out_runs.push(TextRun {
+                    len: padded.len(),
+                    font: math_font,
+                    color: palette.fg_heading,
+                    background_color: Some(palette.blockquote_bg),
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
             Inline::Strong(children) => {
                 let mut next = state;
                 next.bold = true;
                 emit_inlines(
-                    children, next, base_font, code_font, base_color, palette, out_text, out_runs,
-                    out_links,
+                    app, children, next, base_font, code_font, base_color, palette, out_text,
+                    out_runs, out_links,
                 );
             }
             Inline::Emphasis(children) => {
                 let mut next = state;
                 next.italic = true;
                 emit_inlines(
-                    children, next, base_font, code_font, base_color, palette, out_text, out_runs,
-                    out_links,
+                    app, children, next, base_font, code_font, base_color, palette, out_text,
+                    out_runs, out_links,
                 );
             }
             Inline::Strikethrough(children) => {
                 let mut next = state;
                 next.strikethrough = true;
                 emit_inlines(
-                    children, next, base_font, code_font, base_color, palette, out_text, out_runs,
-                    out_links,
+                    app, children, next, base_font, code_font, base_color, palette, out_text,
+                    out_runs, out_links,
                 );
             }
             Inline::Link { children, url, .. } => {
@@ -2061,6 +2664,7 @@ fn emit_inlines(
                 let start_byte = out_text.len();
                 if children.is_empty() {
                     emit_inlines(
+                        app,
                         &[Inline::Text(url.clone())],
                         next,
                         base_font,
@@ -2073,14 +2677,117 @@ fn emit_inlines(
                     );
                 } else {
                     emit_inlines(
-                        children, next, base_font, code_font, base_color, palette, out_text,
+                        app, children, next, base_font, code_font, base_color, palette, out_text,
                         out_runs, out_links,
                     );
                 }
                 let end_byte = out_text.len();
                 if end_byte > start_byte && !url.is_empty() {
-                    out_links.push((start_byte..end_byte, url.clone()));
+                    out_links.push((start_byte..end_byte, InlineLinkTarget::MarkdownUrl(url.clone())));
                 }
+            }
+            Inline::Wikilink {
+                target,
+                anchor,
+                alias,
+            } => {
+                let label = if let Some(a) = alias {
+                    a.clone()
+                } else if let Some(h) = anchor {
+                    if target.is_empty() {
+                        format!("#{h}")
+                    } else {
+                        format!("{target} › {h}")
+                    }
+                } else {
+                    target.clone()
+                };
+                let resolved = target.is_empty() || app.resolve_wikilink_in_vault(target).is_some();
+                let color = if resolved {
+                    palette.review_accent
+                } else {
+                    palette.fg_muted
+                };
+                let start_byte = out_text.len();
+                let mut font = base_font.clone();
+                if state.bold {
+                    font.weight = FontWeight::BOLD;
+                }
+                if !resolved {
+                    font.style = FontStyle::Italic;
+                }
+                out_text.push_str(&label);
+                out_runs.push(TextRun {
+                    len: label.len(),
+                    font,
+                    color,
+                    background_color: Some(if resolved {
+                        palette.review_bg
+                    } else {
+                        palette.blockquote_bg
+                    }),
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(color),
+                        wavy: !resolved,
+                    }),
+                    strikethrough: None,
+                });
+                let end_byte = out_text.len();
+                if end_byte > start_byte {
+                    out_links.push((
+                        start_byte..end_byte,
+                        InlineLinkTarget::Wikilink {
+                            target: target.clone(),
+                            anchor: anchor.clone(),
+                            resolved,
+                        },
+                    ));
+                }
+            }
+            Inline::Embed {
+                target,
+                anchor,
+                alias_or_width,
+            } => {
+                let label = format!(" ↗ {} ", alias_or_width.as_deref().unwrap_or(target));
+                let resolved = target.is_empty() || app.resolve_wikilink_in_vault(target).is_some();
+                let start_byte = out_text.len();
+                out_text.push_str(&label);
+                out_runs.push(TextRun {
+                    len: label.len(),
+                    font: base_font.clone(),
+                    color: if resolved { palette.accent } else { palette.warning },
+                    background_color: Some(palette.accent_soft),
+                    underline: None,
+                    strikethrough: None,
+                });
+                let end_byte = out_text.len();
+                out_links.push((
+                    start_byte..end_byte,
+                    InlineLinkTarget::Wikilink {
+                        target: target.clone(),
+                        anchor: anchor.clone(),
+                        resolved,
+                    },
+                ));
+            }
+            Inline::Tag(tag) => {
+                let pill = format!(" #{tag} ");
+                let start_byte = out_text.len();
+                let mut font = base_font.clone();
+                font.weight = FontWeight::MEDIUM;
+                out_text.push_str(&pill);
+                out_runs.push(TextRun {
+                    len: pill.len(),
+                    font,
+                    color: palette.accent,
+                    background_color: Some(palette.accent_soft),
+                    underline: None,
+                    strikethrough: None,
+                });
+                let end_byte = out_text.len();
+                out_links.push((start_byte..end_byte, InlineLinkTarget::Tag(tag.clone())));
             }
             Inline::Image { alt, url } => {
                 let label = if alt.is_empty() {

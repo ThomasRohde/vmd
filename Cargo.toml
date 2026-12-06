@@ -1,6 +1,6 @@
 [package]
 name = "vmd"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ThomasRohde/vmd"
@@ -39,6 +39,11 @@ gpui-kit = { version = "0.12.0", features = [
     "tree-sitter-diff",
 ] }
 merman = { version = "0.12.0", features = ["png", "bundled-fonts"] }
+graphviz-pure = "1"
+latex-rust = "3"
+resvg = "0.49"
+usvg = "0.49"
+tiny-skia = "0.12"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["simd"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

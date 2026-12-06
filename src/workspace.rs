@@ -810,8 +810,54 @@ pub fn build_markdown_graph(root: &Path) -> WorkspaceGraphReport {
     let mut edges = Vec::new();
     let mut inbound_counts: HashMap<String, usize> = HashMap::new();
     let mut outbound_counts: HashMap<String, usize> = HashMap::new();
+    let vault_index = crate::dialects::obsidian::VaultIndex::build(base);
 
     for (from_rel, from_abs, links) in raw_links_per_file {
+        // Also incorporate Obsidian [[wikilinks]] & ![[embeds]] into the workspace knowledge graph
+        if let Ok(content) = std::fs::read_to_string(&from_abs) {
+            let doc = parse_markdown(&content);
+            let (obs_refs, _) = crate::dialects::obsidian::collect_obsidian_metadata(&doc, &content);
+            for r in obs_refs {
+                if r.target.is_empty() {
+                    continue;
+                }
+                if let Some(resolved) = vault_index.resolve(&r.target, Some(&from_abs)) {
+                    if !crate::state::explorer::is_markdown_path(&resolved) {
+                        continue;
+                    }
+                    let to_rel = path_to_rel
+                        .get(&resolved)
+                        .cloned()
+                        .unwrap_or_else(|| relative_display(&resolved, Some(base)));
+                    *outbound_counts.entry(from_rel.clone()).or_insert(0) += 1;
+                    *inbound_counts.entry(to_rel.clone()).or_insert(0) += 1;
+                    edges.push(GraphEdge {
+                        from: from_rel.clone(),
+                        to: to_rel,
+                        anchor: r.anchor,
+                        broken: false,
+                        line: r.line,
+                    });
+                } else {
+                    // Only count broken wikilink edge if it looks like a note (no non-md asset extension)
+                    let ext = Path::new(&r.target)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase());
+                    if ext.is_none() || matches!(ext.as_deref(), Some("md" | "markdown" | "mdx")) {
+                        *outbound_counts.entry(from_rel.clone()).or_insert(0) += 1;
+                        edges.push(GraphEdge {
+                            from: from_rel.clone(),
+                            to: r.target,
+                            anchor: r.anchor,
+                            broken: true,
+                            line: r.line,
+                        });
+                    }
+                }
+            }
+        }
+
         let parent = from_abs.parent().unwrap_or(base);
         for (url, line) in links {
             let trimmed = url.trim();

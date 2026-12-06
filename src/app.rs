@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::input::{Editor, Escape as InputEscape, InputEvent, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
@@ -11,11 +11,14 @@ use gpui_kit::*;
 
 use crate::cli::{extract_section, heading_slug, validate_document};
 use crate::diagrams::mermaid::MermaidBackend;
-use crate::diagrams::{DiagramCache, DiagramCacheKey, render_diagram_blocking};
+use crate::diagrams::{
+    DiagramCache, DiagramCacheKey, render_diagram_blocking, render_diagram_svg_blocking,
+};
+use crate::dialects::obsidian::{BacklinkEntry, VaultIndex, collect_backlinks};
 use crate::ipc::{
     IncomingIpcCommand, IpcRequest, IpcResponse, LiveSidecarStatus, LiveTabInfo,
 };
-use crate::markdown::{Block, BlockKind, DiagramDialect, toggle_task_checkbox};
+use crate::markdown::{Block, BlockKind, DiagramDialect, Inline, toggle_task_checkbox};
 use crate::state::document::DiskStamp;
 use crate::state::{
     DocumentTab, ExplorerTree, HistoryCache, ReviewStore, SavedSidebarTab, SavedWindowBounds,
@@ -31,7 +34,8 @@ use crate::ui::sidebar::{render_activity_bar, render_sidebar};
 use crate::ui::status_bar::render_status_bar;
 use crate::ui::tabs::{render_breadcrumb_bar, render_conflict_banner, render_tab_bar};
 use crate::ui::viewer::{
-    render_find_bar, render_lightbox_modal, render_markdown_viewer, render_welcome_surface,
+    render_create_note_banner, render_find_bar, render_lightbox_modal, render_markdown_viewer,
+    render_welcome_surface,
 };
 use crate::ui::{SettingsCategory, VmdPalette, tip_action};
 use crate::workspace::{
@@ -106,7 +110,7 @@ pub struct ReviewDraftTarget {
 #[derive(Debug, Clone)]
 pub enum LightboxContent {
     Diagram {
-        dialect: String,
+        dialect: DiagramDialect,
         source: String,
         content_hash: u64,
     },
@@ -172,6 +176,11 @@ pub struct VmdApp {
     // Full-window Diagram / Image Lightbox
     pub lightbox: Option<LightboxContent>,
 
+    // Obsidian Vault Index, Backlinks & Unresolved Wikilink Confirmation
+    pub vault_index: Option<VaultIndex>,
+    pub active_backlinks: Vec<BacklinkEntry>,
+    pub pending_create_note: Option<(String, PathBuf)>,
+
     // VS Code-style Auto-Updater State
     pub update_state: UpdateState,
     _update_scheduler_task: Option<Task<()>>,
@@ -185,7 +194,6 @@ pub struct VmdApp {
     autosave_task: Option<Task<()>>,
     _disk_watch_task: Option<Task<()>>,
     _ipc_poll_task: Option<Task<()>>,
-    pub cold_open_ms: Option<f64>,
     pub status_message: Option<String>,
     last_synced_editor_scroll_y: Option<f32>,
 }
@@ -199,7 +207,6 @@ impl VmdApp {
         mut settings: VmdSettings,
         session: SessionState,
         ipc_rx: Option<Receiver<IncomingIpcCommand>>,
-        startup_instant: Instant,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -275,6 +282,9 @@ impl VmdApp {
             review_input: None,
             review_input_sub: None,
             lightbox: None,
+            vault_index: None,
+            active_backlinks: Vec::new(),
+            pending_create_note: None,
             update_state: UpdateState::Idle,
             _update_scheduler_task: None,
             dark_mode: effective_dark,
@@ -285,7 +295,6 @@ impl VmdApp {
             autosave_task: None,
             _disk_watch_task: None,
             _ipc_poll_task: None,
-            cold_open_ms: None,
             status_message: None,
             last_synced_editor_scroll_y: None,
         };
@@ -312,7 +321,6 @@ impl VmdApp {
                 if matches!(initial_file_mode, ViewMode::Edit | ViewMode::Split) {
                     app.ensure_active_editor_subscribed(window, cx);
                 }
-                app.cold_open_ms = Some(startup_instant.elapsed().as_secs_f64() * 1000.0);
                 app.persist_history_async(cx);
                 app.persist_session_async(Some(window), cx);
             }
@@ -332,7 +340,6 @@ impl VmdApp {
                         break;
                     }
                 }
-                app.cold_open_ms = Some(startup_instant.elapsed().as_secs_f64() * 1000.0);
                 app.persist_history_async(cx);
                 app.persist_session_async(Some(window), cx);
             }
@@ -378,7 +385,6 @@ impl VmdApp {
                     {
                         app.ensure_active_editor_subscribed(window, cx);
                     }
-                    app.cold_open_ms = Some(startup_instant.elapsed().as_secs_f64() * 1000.0);
                 }
             }
         }
@@ -691,7 +697,12 @@ impl VmdApp {
                     any_ui_change = true;
                 }
             } else {
-                self.tabs[idx].apply_external_disk_content(disk_content, Some(new_stamp));
+                let opts = self.settings.dialect_options();
+                self.tabs[idx].apply_external_disk_content_with_options(
+                    disk_content,
+                    Some(new_stamp),
+                    opts,
+                );
                 self.tabs[idx].sync_editor_value(window, cx);
                 any_ui_change = true;
 
@@ -997,7 +1008,14 @@ impl VmdApp {
 
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let mut tab = DocumentTab::from_content(id, Some(path.clone()), content, mode);
+        let opts = self.settings.dialect_options();
+        let mut tab = DocumentTab::from_content_with_options(
+            id,
+            Some(path.clone()),
+            content,
+            mode,
+            opts,
+        );
         tab.frontmatter_expanded = self.settings.frontmatter_expanded;
         self.tabs.push(tab);
         self.active_tab_index = Some(self.tabs.len() - 1);
@@ -1027,6 +1045,7 @@ impl VmdApp {
         self.persist_history_async(cx);
         self.persist_session_async(Some(window), cx);
         self.queue_diagrams_for_active_tab(cx);
+        self.refresh_vault_and_backlinks(cx);
         self.status_message = None;
         cx.notify();
     }
@@ -1046,11 +1065,13 @@ impl VmdApp {
     pub fn open_builtin_showcase(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let mut tab = DocumentTab::from_content(
+        let opts = self.settings.dialect_options();
+        let mut tab = DocumentTab::from_content_with_options(
             id,
             None,
             BUILTIN_SHOWCASE.to_string(),
             ViewMode::View,
+            opts,
         );
         tab.title = "VMD-Showcase.md".to_string();
         self.tabs.push(tab);
@@ -1063,7 +1084,8 @@ impl VmdApp {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let starter = "# Untitled\n\nStart writing Markdown here...\n".to_string();
-        let tab = DocumentTab::from_content(id, None, starter, ViewMode::Split);
+        let opts = self.settings.dialect_options();
+        let tab = DocumentTab::from_content_with_options(id, None, starter, ViewMode::Split, opts);
         self.tabs.push(tab);
         let idx = self.tabs.len() - 1;
         self.active_tab_index = Some(idx);
@@ -1169,7 +1191,8 @@ impl VmdApp {
                     }
                     let new_text = editor.read(cx).value().to_string();
                     if this.tabs[pos].content != new_text {
-                        this.tabs[pos].update_content_and_reparse(new_text);
+                        let opts = this.settings.dialect_options();
+                        this.tabs[pos].update_content_and_reparse_with_options(new_text, opts);
                         if this.active_tab_index == Some(pos)
                             && matches!(this.tabs[pos].mode, ViewMode::View | ViewMode::Split)
                         {
@@ -1604,12 +1627,23 @@ impl VmdApp {
         }
     }
 
-    pub fn copy_diagram_svg(&mut self, source: &str, cx: &mut Context<Self>) {
-        let backend = MermaidBackend;
-        match backend.render_svg(source, self.dark_mode) {
+    pub fn copy_diagram_svg(
+        &mut self,
+        dialect: &DiagramDialect,
+        source: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let label = dialect.display_name();
+        match render_diagram_svg_blocking(
+            dialect,
+            source,
+            self.settings.mermaid_preset,
+            self.dark_mode,
+            self.settings.dialect_external_plugins,
+        ) {
             Ok(svg) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(svg));
-                self.set_status("Copied rendered Mermaid SVG to clipboard", cx);
+                self.set_status(format!("Copied rendered {label} SVG to clipboard"), cx);
             }
             Err(e) => {
                 self.set_status(format!("SVG render failed: {e}"), cx);
@@ -1620,6 +1654,7 @@ impl VmdApp {
     pub fn save_diagram_as_png(
         &mut self,
         block_idx: usize,
+        dialect: DiagramDialect,
         source: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1632,25 +1667,24 @@ impl VmdApp {
             .or_else(|| self.explorer.root.clone())
             .or_else(dirs::download_dir)
             .unwrap_or_else(|| PathBuf::from("."));
-        let suggested = format!("diagram-{}.png", block_idx + 1);
+        let suggested = format!("{}-{}.png", dialect.cli_name(), block_idx + 1);
         let dark = self.dark_mode;
+        let preset = self.settings.mermaid_preset;
         let scale = self.settings.mermaid_scale().max(2.0);
+        let ext_plugins = self.settings.dialect_external_plugins;
         let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
 
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(chosen))) = rx.await {
-                let backend = MermaidBackend;
                 let res = if chosen
                     .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
                 {
-                    backend
-                        .render_svg(&source, dark)
+                    render_diagram_svg_blocking(&dialect, &source, preset, dark, ext_plugins)
                         .and_then(|svg| std::fs::write(&chosen, svg).map_err(|e| e.to_string()))
                 } else {
-                    backend
-                        .render_png_with_scale(&source, dark, scale)
+                    render_diagram_blocking(&dialect, &source, preset, dark, scale, ext_plugins)
                         .and_then(|png| {
                             std::fs::write(&chosen, png.png_bytes).map_err(|e| e.to_string())
                         })
@@ -1668,7 +1702,7 @@ impl VmdApp {
 
     pub fn open_diagram_lightbox(
         &mut self,
-        dialect: String,
+        dialect: DiagramDialect,
         source: String,
         content_hash: u64,
         cx: &mut Context<Self>,
@@ -1678,6 +1712,170 @@ impl VmdApp {
             source,
             content_hash,
         });
+        cx.notify();
+    }
+
+    pub fn resolve_wikilink_in_vault(&self, target: &str) -> Option<PathBuf> {
+        let current = self.active_tab().and_then(|t| t.path.as_deref());
+        if let Some(idx) = &self.vault_index
+            && let Some(found) = idx.resolve(target, current)
+        {
+            return Some(found);
+        }
+        // Lightweight fallback if vault index hasn't built yet
+        let root = self
+            .explorer
+            .root
+            .clone()
+            .or_else(|| current.and_then(|p| p.parent()).map(Path::to_path_buf))?;
+        VaultIndex::build(&root).resolve(target, current)
+    }
+
+    pub fn activate_wikilink(
+        &mut self,
+        target: &str,
+        anchor: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            if let Some(heading) = anchor {
+                self.scroll_to_heading_query(heading, cx);
+            }
+            return;
+        }
+
+        if let Some(resolved) = self.resolve_wikilink_in_vault(trimmed) {
+            self.pending_create_note = None;
+            if crate::state::explorer::is_markdown_path(&resolved) {
+                self.open_file_path(resolved, window, cx);
+                if let Some(heading) = anchor {
+                    self.scroll_to_heading_query(heading, cx);
+                    self.schedule_deferred_jump(Some(heading.to_string()), None, cx);
+                }
+            } else {
+                open_external_uri(&resolved.to_string_lossy());
+                self.set_status(format!("Opened {}", resolved.display()), cx);
+            }
+            return;
+        }
+
+        // Unresolved wikilink -> show non-intrusive confirmation banner before creating file!
+        let current = self.active_tab().and_then(|t| t.path.as_deref());
+        let root = self
+            .explorer
+            .root
+            .clone()
+            .or_else(|| current.and_then(|p| p.parent()).map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let planned = if let Some(idx) = &self.vault_index {
+            idx.planned_create_path(trimmed, current)
+        } else {
+            VaultIndex::build(&root).planned_create_path(trimmed, current)
+        };
+        self.pending_create_note = Some((trimmed.to_string(), planned));
+        cx.notify();
+    }
+
+    pub fn confirm_create_pending_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((title, path)) = self.pending_create_note.take() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if !path.exists() {
+            let heading = title
+                .rsplit('/')
+                .next()
+                .unwrap_or(&title)
+                .trim_end_matches(".md");
+            let initial = format!("# {heading}\n\n");
+            if let Err(err) = std::fs::write(&path, initial) {
+                self.set_status(format!("Failed to create note: {err}"), cx);
+                return;
+            }
+        }
+        self.explorer.refresh();
+        self.open_file_path(path, window, cx);
+        self.refresh_vault_and_backlinks(cx);
+        self.set_status(format!("Created & opened note `{title}`"), cx);
+    }
+
+    pub fn dismiss_pending_note(&mut self, cx: &mut Context<Self>) {
+        self.pending_create_note = None;
+        cx.notify();
+    }
+
+    pub fn search_for_tag(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let query = format!("#{tag}");
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Search;
+        self.ensure_workspace_search_input(window, cx);
+        if let Some(inp) = &self.workspace_search_input {
+            inp.update(cx, |st, cx| {
+                st.set_value(query.clone(), window, cx);
+                st.focus(window, cx);
+            });
+        }
+        self.run_workspace_search(cx);
+        self.set_status(format!("Searching workspace for {query}"), cx);
+        cx.notify();
+    }
+
+    pub fn toggle_callout_fold(&mut self, key: usize, default_collapsed: bool, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut() {
+            let current = tab
+                .folded_callouts
+                .get(&key)
+                .copied()
+                .unwrap_or(default_collapsed);
+            tab.folded_callouts.insert(key, !current);
+            cx.notify();
+        }
+    }
+
+    pub fn refresh_vault_and_backlinks(&mut self, cx: &mut Context<Self>) {
+        let active_path = self.active_tab().and_then(|t| t.path.clone());
+        let root = self
+            .explorer
+            .root
+            .clone()
+            .or_else(|| active_path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf));
+        let Some(root) = root else {
+            self.active_backlinks.clear();
+            return;
+        };
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let (vault_index, backlinks) = bg
+                .spawn(async move {
+                    let index = VaultIndex::build(&root);
+                    let links = active_path
+                        .as_deref()
+                        .map(|target| collect_backlinks(&root, target))
+                        .unwrap_or_default();
+                    (index, links)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.vault_index = Some(vault_index);
+                this.active_backlinks = backlinks;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn reparse_all_tabs_with_current_dialects(&mut self, cx: &mut Context<Self>) {
+        let opts = self.settings.dialect_options();
+        for tab in &mut self.tabs {
+            tab.reparse_with_options(opts);
+        }
+        self.queue_diagrams_for_active_tab(cx);
+        self.persist_settings_async(cx);
         cx.notify();
     }
 
@@ -2080,7 +2278,9 @@ impl VmdApp {
             }
         }
 
-        if self.settings.dark_mode != prev.dark_mode
+        if self.settings.dialect_options() != prev.dialect_options() {
+            self.reparse_all_tabs_with_current_dialects(cx);
+        } else if self.settings.dark_mode != prev.dark_mode
             || self.settings.mermaid_preset != prev.mermaid_preset
             || self.settings.mermaid_scale_tenths != prev.mermaid_scale_tenths
         {
@@ -2265,6 +2465,8 @@ impl VmdApp {
             self.sidebar_tab = tab;
             if tab == SidebarTab::Explorer {
                 self.ensure_explorer_loaded();
+            } else if tab == SidebarTab::Outline {
+                self.refresh_vault_and_backlinks(cx);
             } else if tab == SidebarTab::Search {
                 self.ensure_workspace_search_input(window, cx);
                 if let Some(inp) = &self.workspace_search_input {
@@ -2468,22 +2670,29 @@ impl VmdApp {
             return;
         };
         let mut jobs: Vec<(DiagramDialect, String, u64)> = Vec::new();
+        let mut inline_math_jobs: Vec<String> = Vec::new();
         collect_diagrams(&tab.parsed.blocks, &mut jobs);
+        collect_complex_inline_math(&tab.parsed.blocks, &mut inline_math_jobs);
         for footnote in &tab.parsed.footnotes {
             collect_diagrams(&footnote.blocks, &mut jobs);
+            collect_complex_inline_math(&footnote.blocks, &mut inline_math_jobs);
         }
 
         let dark_mode = self.dark_mode;
         let preset = self.settings.mermaid_preset;
         let scale_tenths = self.settings.mermaid_scale_tenths;
         let scale = self.settings.mermaid_scale();
+        let ext_plugins = self.settings.dialect_external_plugins;
+        let viewer_font_size = self.settings.viewer_font_size;
+
         for (dialect, source, content_hash) in jobs {
-            let key = DiagramCacheKey {
+            let key = DiagramCacheKey::new(
+                &dialect,
                 content_hash,
                 dark_mode,
                 preset,
                 scale_tenths,
-            };
+            );
             if !self.diagram_cache.begin_render(key) {
                 continue;
             }
@@ -2492,7 +2701,36 @@ impl VmdApp {
             cx.spawn(async move |this, cx| {
                 let result = bg
                     .spawn(async move {
-                        render_diagram_blocking(&dialect, &source, preset, dark_mode, scale)
+                        render_diagram_blocking(
+                            &dialect,
+                            &source,
+                            preset,
+                            dark_mode,
+                            scale,
+                            ext_plugins,
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.diagram_cache.finish_render(key, result);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+
+        // Render complex inline LaTeX math (`$\frac{a}{b}$`, `$\sum$`, etc.) to crisp STIX Two Math PNG chips
+        for tex in inline_math_jobs {
+            let key = DiagramCacheKey::for_inline_math(&tex, dark_mode, viewer_font_size, scale_tenths);
+            if !self.diagram_cache.begin_render(key) {
+                continue;
+            }
+            let bg = cx.background_executor().clone();
+            let font_pt = viewer_font_size as i64;
+            cx.spawn(async move |this, cx| {
+                let result = bg
+                    .spawn(async move {
+                        crate::dialects::latex::render_inline_png(&tex, dark_mode, font_pt, scale)
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
@@ -2853,6 +3091,49 @@ fn collect_diagrams(blocks: &[Block], out: &mut Vec<(DiagramDialect, String, u64
     }
 }
 
+fn collect_complex_inline_math(blocks: &[Block], out: &mut Vec<String>) {
+    fn walk_inlines(inlines: &[Inline], out: &mut Vec<String>) {
+        for inline in inlines {
+            match inline {
+                Inline::Math(tex) if crate::dialects::latex::is_complex_inline_math(tex) => {
+                    out.push(tex.clone());
+                }
+                Inline::Strong(c)
+                | Inline::Emphasis(c)
+                | Inline::Strikethrough(c)
+                | Inline::Link { children: c, .. } => walk_inlines(c, out),
+                _ => {}
+            }
+        }
+    }
+    for block in blocks {
+        match &block.kind {
+            BlockKind::Heading { inlines, .. } | BlockKind::Paragraph(inlines) => {
+                walk_inlines(inlines, out);
+            }
+            BlockKind::BlockQuote(children) | BlockKind::Alert { blocks: children, .. } => {
+                collect_complex_inline_math(children, out);
+            }
+            BlockKind::List { items, .. } => {
+                for item in items {
+                    collect_complex_inline_math(&item.blocks, out);
+                }
+            }
+            BlockKind::Table(table) => {
+                for cell in &table.headers {
+                    walk_inlines(cell, out);
+                }
+                for row in &table.rows {
+                    for cell in row {
+                        walk_inlines(cell, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Render for VmdApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_split_scroll(cx);
@@ -2860,6 +3141,7 @@ impl Render for VmdApp {
 
         let show_conflict = !self.settings_open
             && self.active_tab().is_some_and(|t| t.disk_conflict);
+        let show_create_note = !self.settings_open && self.pending_create_note.is_some();
         let show_breadcrumbs = !self.settings_open
             && self.settings.show_breadcrumbs
             && self.active_tab().is_some();
@@ -2942,6 +3224,9 @@ impl Render for VmdApp {
             })
             .when(show_conflict, |el| {
                 el.child(render_conflict_banner(self, &palette, cx))
+            })
+            .when(show_create_note, |el| {
+                el.child(render_create_note_banner(self, &palette, cx))
             })
             .child(
                 div()

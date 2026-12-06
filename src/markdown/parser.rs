@@ -7,9 +7,16 @@ use pulldown_cmark::{
 };
 
 use super::ast::*;
+use crate::dialects::DialectOptions;
 
-/// Parses CommonMark + GFM + YAML Frontmatter + GitHub Alerts + Mermaid fences in a single fast pass.
+/// Parses CommonMark + GFM + YAML Frontmatter + GitHub/Obsidian Alerts + LaTeX Math +
+/// Mermaid/Graphviz fences + Obsidian wikilinks with default first-party dialect options.
 pub fn parse_markdown(input: &str) -> MarkdownDocument {
+    parse_markdown_with_options(input, DialectOptions::default())
+}
+
+/// Parses Markdown with explicit dialect toggles (`VmdSettings::dialect_options()`).
+pub fn parse_markdown_with_options(input: &str, dialect_opts: DialectOptions) -> MarkdownDocument {
     let (frontmatter, body_offset) = extract_yaml_frontmatter(input);
     let body = &input[body_offset..];
 
@@ -21,21 +28,42 @@ pub fn parse_markdown(input: &str) -> MarkdownDocument {
     options.insert(Options::ENABLE_GFM);
     options.insert(Options::ENABLE_SMART_PUNCTUATION);
     options.insert(Options::ENABLE_HEADING_ATTRIBUTES);
+    if dialect_opts.latex_math {
+        options.insert(Options::ENABLE_MATH);
+    }
 
     let parser = Parser::new_ext(body, options).into_offset_iter();
 
-    let mut builder = DocBuilder::new(body_offset);
+    let mut builder = DocBuilder::new(body_offset, dialect_opts);
     for (event, range) in parser {
         let abs_range = (range.start + body_offset)..(range.end + body_offset);
         builder.handle_event(event, abs_range);
     }
 
-    let (blocks, footnotes) = builder.finish();
+    let (mut blocks, mut footnotes) = builder.finish();
+    if dialect_opts.obsidian_wikilinks {
+        expand_obsidian_in_blocks(&mut blocks);
+        for fn_def in &mut footnotes {
+            expand_obsidian_in_blocks(&mut fn_def.blocks);
+        }
+    }
+
     let mut headings = Vec::new();
     let mut diagram_count = 0usize;
+    let mut math_count = 0usize;
+    let mut wikilink_count = 0usize;
+    let mut tag_count = 0usize;
 
     for (idx, block) in blocks.iter().enumerate() {
-        collect_metadata(block, idx, &mut headings, &mut diagram_count);
+        collect_metadata(
+            block,
+            idx,
+            &mut headings,
+            &mut diagram_count,
+            &mut math_count,
+            &mut wikilink_count,
+            &mut tag_count,
+        );
     }
 
     let words = count_words(body);
@@ -53,8 +81,43 @@ pub fn parse_markdown(input: &str) -> MarkdownDocument {
             lines,
             chars,
             diagram_count,
+            math_count,
+            wikilink_count,
+            tag_count,
             reading_time_mins,
         },
+    }
+}
+
+fn expand_obsidian_in_blocks(blocks: &mut [Block]) {
+    for block in blocks {
+        match &mut block.kind {
+            BlockKind::Heading { inlines, .. } | BlockKind::Paragraph(inlines) => {
+                let taken = std::mem::take(inlines);
+                *inlines = crate::dialects::obsidian::expand_obsidian_inlines(taken);
+            }
+            BlockKind::BlockQuote(children) | BlockKind::Alert { blocks: children, .. } => {
+                expand_obsidian_in_blocks(children);
+            }
+            BlockKind::List { items, .. } => {
+                for item in items {
+                    expand_obsidian_in_blocks(&mut item.blocks);
+                }
+            }
+            BlockKind::Table(table) => {
+                for cell in &mut table.headers {
+                    let taken = std::mem::take(cell);
+                    *cell = crate::dialects::obsidian::expand_obsidian_inlines(taken);
+                }
+                for row in &mut table.rows {
+                    for cell in row {
+                        let taken = std::mem::take(cell);
+                        *cell = crate::dialects::obsidian::expand_obsidian_inlines(taken);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -63,6 +126,9 @@ fn collect_metadata(
     top_idx: usize,
     headings: &mut Vec<HeadingOutline>,
     diagram_count: &mut usize,
+    math_count: &mut usize,
+    wikilink_count: &mut usize,
+    tag_count: &mut usize,
 ) {
     match &block.kind {
         BlockKind::Heading { level, inlines } => {
@@ -72,23 +138,79 @@ fn collect_metadata(
                 block_index: top_idx,
                 source_range: block.source_range.clone(),
             });
+            collect_inline_metadata(inlines, math_count, wikilink_count, tag_count);
         }
-        BlockKind::Diagram { .. } => {
-            *diagram_count += 1;
+        BlockKind::Paragraph(inlines) => {
+            collect_inline_metadata(inlines, math_count, wikilink_count, tag_count);
+        }
+        BlockKind::Diagram { dialect, .. } => {
+            if matches!(dialect, DiagramDialect::LatexMath) {
+                *math_count += 1;
+            } else {
+                *diagram_count += 1;
+            }
         }
         BlockKind::BlockQuote(children) | BlockKind::Alert { blocks: children, .. } => {
             for child in children {
-                collect_metadata(child, top_idx, headings, diagram_count);
+                collect_metadata(
+                    child,
+                    top_idx,
+                    headings,
+                    diagram_count,
+                    math_count,
+                    wikilink_count,
+                    tag_count,
+                );
             }
         }
         BlockKind::List { items, .. } => {
             for item in items {
                 for child in &item.blocks {
-                    collect_metadata(child, top_idx, headings, diagram_count);
+                    collect_metadata(
+                        child,
+                        top_idx,
+                        headings,
+                        diagram_count,
+                        math_count,
+                        wikilink_count,
+                        tag_count,
+                    );
+                }
+            }
+        }
+        BlockKind::Table(table) => {
+            for cell in &table.headers {
+                collect_inline_metadata(cell, math_count, wikilink_count, tag_count);
+            }
+            for row in &table.rows {
+                for cell in row {
+                    collect_inline_metadata(cell, math_count, wikilink_count, tag_count);
                 }
             }
         }
         _ => {}
+    }
+}
+
+fn collect_inline_metadata(
+    inlines: &[Inline],
+    math_count: &mut usize,
+    wikilink_count: &mut usize,
+    tag_count: &mut usize,
+) {
+    for inline in inlines {
+        match inline {
+            Inline::Math(_) => *math_count += 1,
+            Inline::Wikilink { .. } | Inline::Embed { .. } => *wikilink_count += 1,
+            Inline::Tag(_) => *tag_count += 1,
+            Inline::Strong(c)
+            | Inline::Emphasis(c)
+            | Inline::Strikethrough(c)
+            | Inline::Link { children: c, .. } => {
+                collect_inline_metadata(c, math_count, wikilink_count, tag_count);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -233,14 +355,16 @@ struct DocBuilder {
     stack: Vec<Container>,
     footnotes: Vec<FootnoteDef>,
     _offset: usize,
+    dialect_opts: DialectOptions,
 }
 
 impl DocBuilder {
-    fn new(offset: usize) -> Self {
+    fn new(offset: usize, dialect_opts: DialectOptions) -> Self {
         Self {
             stack: vec![Container::Root(Vec::new())],
             footnotes: Vec::new(),
             _offset: offset,
+            dialect_opts,
         }
     }
 
@@ -296,16 +420,58 @@ impl DocBuilder {
                 }
             }
             Event::InlineMath(m) => {
-                self.push_inline(Inline::Code(format!("${}$", m)));
+                if self.dialect_opts.latex_math {
+                    self.push_inline(Inline::Math(m.into_string()));
+                } else {
+                    self.push_inline(Inline::Code(format!("${}$", m)));
+                }
             }
             Event::DisplayMath(m) => {
-                self.push_block(Block {
-                    kind: BlockKind::CodeBlock {
-                        language: Some("math".to_string()),
-                        code: m.into_string(),
-                    },
-                    source_range: range,
-                });
+                let tex = m.into_string().trim().to_string();
+                let math_block = if self.dialect_opts.latex_math {
+                    let dialect = DiagramDialect::LatexMath;
+                    let content_hash = hash_diagram_source(&dialect, &tex);
+                    Block {
+                        kind: BlockKind::Diagram {
+                            dialect,
+                            source: tex,
+                            content_hash,
+                        },
+                        source_range: range.clone(),
+                    }
+                } else {
+                    Block {
+                        kind: BlockKind::CodeBlock {
+                            language: Some("math".to_string()),
+                            code: tex,
+                        },
+                        source_range: range.clone(),
+                    }
+                };
+
+                // pulldown-cmark emits `DisplayMath` inside `Tag::Paragraph`; lift it to a
+                // real top-level block while keeping the enclosing Paragraph tag balanced.
+                if matches!(self.stack.last(), Some(Container::Paragraph { .. })) {
+                    if let Some(Container::Paragraph {
+                        mut inlines,
+                        range: p_range,
+                    }) = self.stack.pop()
+                    {
+                        if !inlines.is_empty() {
+                            self.push_block(Block {
+                                kind: BlockKind::Paragraph(std::mem::take(&mut inlines)),
+                                source_range: p_range.clone(),
+                            });
+                        }
+                        self.push_block(math_block);
+                        self.stack.push(Container::Paragraph {
+                            inlines,
+                            range: p_range,
+                        });
+                    }
+                } else {
+                    self.push_block(math_block);
+                }
             }
         }
     }
@@ -512,24 +678,38 @@ impl DocBuilder {
                 });
             }
             Container::Paragraph { inlines, range } => {
-                self.push_block(Block {
-                    kind: BlockKind::Paragraph(inlines),
-                    source_range: range,
-                });
+                if !inlines.is_empty() {
+                    self.push_block(Block {
+                        kind: BlockKind::Paragraph(inlines),
+                        source_range: range,
+                    });
+                }
             }
             Container::BlockQuote {
                 kind,
                 mut blocks,
                 range,
             } => {
-                // Support both pulldown-cmark's GFM BlockQuoteKind and manual `[!NOTE]` detection
-                let detected = kind.or_else(|| detect_and_strip_alert_marker(&mut blocks));
-                let block_kind = match detected {
-                    Some(alert_kind) => BlockKind::Alert {
+                // Support pulldown-cmark GFM alerts + extended/foldable Obsidian callouts
+                let block_kind = if let Some(alert_kind) = kind {
+                    BlockKind::Alert {
                         kind: alert_kind,
+                        title: None,
+                        foldable: None,
                         blocks,
-                    },
-                    None => BlockKind::BlockQuote(blocks),
+                    }
+                } else if let Some(header) = detect_and_strip_callout_header(
+                    &mut blocks,
+                    self.dialect_opts.obsidian_callouts,
+                ) {
+                    BlockKind::Alert {
+                        kind: header.kind,
+                        title: header.title,
+                        foldable: header.foldable_default_collapsed,
+                        blocks,
+                    }
+                } else {
+                    BlockKind::BlockQuote(blocks)
                 };
                 self.push_block(Block {
                     kind: block_kind,
@@ -582,7 +762,7 @@ impl DocBuilder {
                 let trimmed_code = code.trim_end_matches('\n').to_string();
                 let kind = if let Some(dialect) = language
                     .as_deref()
-                    .and_then(DiagramDialect::from_fence_lang)
+                    .and_then(|lang| DiagramDialect::from_fence_lang_with_options(lang, self.dialect_opts))
                 {
                     let content_hash = hash_diagram_source(&dialect, &trimmed_code);
                     BlockKind::Diagram {
@@ -748,29 +928,39 @@ fn convert_bq_kind(kind: BlockQuoteKind) -> AlertKind {
     }
 }
 
-fn detect_and_strip_alert_marker(blocks: &mut [Block]) -> Option<AlertKind> {
+fn detect_and_strip_callout_header(
+    blocks: &mut Vec<Block>,
+    obsidian_callouts: bool,
+) -> Option<crate::dialects::obsidian::CalloutHeader> {
     let first = blocks.first_mut()?;
     let BlockKind::Paragraph(inlines) = &mut first.kind else {
         return None;
     };
-    let Some(Inline::Text(first_text)) = inlines.first_mut() else {
-        return None;
-    };
-    let trimmed = first_text.trim_start();
-    let end_bracket = trimmed.find(']')?;
-    let marker = &trimmed[..=end_bracket];
-    let kind = AlertKind::from_marker(marker)?;
 
-    let rest = trimmed[end_bracket + 1..].trim_start_matches([' ', '\t']);
-    if rest.is_empty() {
-        inlines.remove(0);
-        if matches!(inlines.first(), Some(Inline::SoftBreak | Inline::HardBreak)) {
-            inlines.remove(0);
+    // Collect everything on line 1 (up to first SoftBreak/HardBreak) as plain text to parse `[!type]- Title`.
+    let break_idx = inlines
+        .iter()
+        .position(|inl| matches!(inl, Inline::SoftBreak | Inline::HardBreak));
+    let header_slice = match break_idx {
+        Some(idx) => &inlines[..idx],
+        None => &inlines[..],
+    };
+    let line_text = Inline::plain_text(header_slice);
+    let header = crate::dialects::obsidian::parse_callout_header(&line_text, obsidian_callouts)?;
+
+    match break_idx {
+        Some(idx) => {
+            inlines.drain(..=idx);
+            if inlines.is_empty() {
+                blocks.remove(0);
+            }
         }
-    } else {
-        *first_text = rest.to_string();
+        None => {
+            blocks.remove(0);
+        }
     }
-    Some(kind)
+
+    Some(header)
 }
 
 /// Toggles a GFM task list item checkbox (`- [ ]` <-> `- [x]`) in raw Markdown source

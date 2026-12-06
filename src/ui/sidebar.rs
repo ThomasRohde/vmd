@@ -204,7 +204,11 @@ fn activity_button(
                     .top(px(6.))
                     .bottom(px(6.))
                     .w(px(2.))
-                    .bg(palette.activity_bar_active),
+                    .bg(if palette.dark {
+                        palette.activity_bar_active
+                    } else {
+                        palette.accent
+                    }),
             )
         })
         .child(Icon::new(icon).size(px(20.)))
@@ -1163,74 +1167,190 @@ fn render_outline_body(
         .active_tab()
         .map(|t| t.parsed.headings.clone())
         .unwrap_or_default();
-
-    if headings.is_empty() {
-        return div()
-            .px(px(14.))
-            .py(px(12.))
-            .text_xs()
-            .text_color(palette.fg_muted)
-            .child("No headings in active document.")
-            .into_any_element();
-    }
+    let backlinks = app.active_backlinks.clone();
+    let backlinks_count = backlinks.len();
 
     div()
         .flex()
         .flex_col()
         .w_full()
-        .py(px(6.))
-        .children(headings.into_iter().enumerate().map(|(i, h)| {
-            let indent = px(12. + ((h.level.saturating_sub(1)) as f32 * 12.));
-            let block_idx = h.block_index;
-            let level_badge = format!("H{}", h.level);
-            let h_for_copy = h.text.clone();
-
+        .pb(px(16.))
+        .child(
             div()
-                .id(("outline-h", i))
-                .h(px(26.))
-                .w_full()
                 .flex()
-                .items_center()
-                .gap(px(6.))
-                .pl(indent)
-                .pr(px(8.))
-                .text_xs()
-                .cursor_pointer()
-                .text_color(if h.level <= 2 {
-                    palette.fg
-                } else {
-                    palette.fg_muted
+                .flex_col()
+                .w_full()
+                .py(px(6.))
+                .when(headings.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .px(px(14.))
+                            .py(px(8.))
+                            .text_xs()
+                            .text_color(palette.fg_muted)
+                            .child("No headings in active document."),
+                    )
                 })
-                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg_heading))
-                .tooltip(tip(format!("Jump to {}", h.text)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.scroll_viewer_to_block(block_idx, cx);
-                }))
-                .child(
+                .children(headings.into_iter().enumerate().map(|(i, h)| {
+                    let indent = px(12. + ((h.level.saturating_sub(1)) as f32 * 12.));
+                    let block_idx = h.block_index;
+                    let level_badge = format!("H{}", h.level);
+                    let h_for_copy = h.text.clone();
+
                     div()
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.accent)
-                        .child(level_badge),
-                )
-                .child(div().flex_1().truncate().child(h.text))
-                .child(
-                    div()
-                        .id(("outline-copy-sec", i))
-                        .px(px(4.))
-                        .py(px(1.))
-                        .rounded(px(3.))
-                        .text_size(px(10.))
-                        .text_color(palette.fg_muted)
-                        .tooltip(tip("Copy section as @file#L-L context for AI agent"))
-                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.accent))
+                        .id(("outline-h", i))
+                        .h(px(26.))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .pl(indent)
+                        .pr(px(8.))
+                        .text_xs()
+                        .cursor_pointer()
+                        .text_color(if h.level <= 2 {
+                            palette.fg
+                        } else {
+                            palette.fg_muted
+                        })
+                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg_heading))
+                        .tooltip(tip(format!("Jump to {}", h.text)))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.copy_section_agent_ref(&h_for_copy, cx);
+                            this.scroll_viewer_to_block(block_idx, cx);
                         }))
-                        .child("@"),
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.accent)
+                                .child(level_badge),
+                        )
+                        .child(div().flex_1().truncate().child(h.text))
+                        .child(
+                            div()
+                                .id(("outline-copy-sec", i))
+                                .px(px(4.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .text_size(px(10.))
+                                .text_color(palette.fg_muted)
+                                .tooltip(tip("Copy section as @file#L-L context for AI agent"))
+                                .hover(|s| s.bg(palette.hover_bg).text_color(palette.accent))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.copy_section_agent_ref(&h_for_copy, cx);
+                                }))
+                                .child("@"),
+                        )
+                })),
+        )
+        // Obsidian / Markdown Backlinks section
+        .child(
+            div()
+                .w_full()
+                .mt(px(6.))
+                .pt(px(8.))
+                .border_t_1()
+                .border_color(palette.border_subtle)
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .px(px(12.))
+                        .pb(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette.fg_muted)
+                        .child(format!("BACKLINKS ({backlinks_count})"))
+                        .child(
+                            div()
+                                .id("backlinks-refresh-btn")
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::NORMAL)
+                                .cursor_pointer()
+                                .tooltip(tip("Rescan workspace for incoming [[wikilinks]] & Markdown links"))
+                                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_vault_and_backlinks(cx);
+                                }))
+                                .child("Refresh"),
+                        ),
                 )
-        }))
+                .when(backlinks.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .px(px(14.))
+                            .py(px(4.))
+                            .text_xs()
+                            .text_color(palette.fg_muted)
+                            .child("No incoming links in workspace."),
+                    )
+                })
+                .children(backlinks.into_iter().enumerate().map(|(bi, entry)| {
+                    let path = PathBuf::from(&entry.source_file);
+                    let line = entry.line;
+                    let badge = match entry.kind {
+                        crate::dialects::obsidian::BacklinkKind::Wikilink => "[[ ]]",
+                        crate::dialects::obsidian::BacklinkKind::Embed => "![[ ]]",
+                        crate::dialects::obsidian::BacklinkKind::MarkdownLink => "[md]",
+                    };
+                    div()
+                        .id(("backlink-row", bi))
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(5.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.hover_bg))
+                        .tooltip(tip(format!("Open {}:L{line}", entry.source_rel)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if path.is_file() {
+                                this.open_file_path(path.clone(), window, cx);
+                                this.scroll_to_source_line(line, cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.link)
+                                        .truncate()
+                                        .child(format!("{}:L{line}", entry.source_rel)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(palette.fg_muted)
+                                        .flex_shrink_0()
+                                        .child(badge),
+                                ),
+                        )
+                        .when(!entry.snippet.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(palette.fg_muted)
+                                    .truncate()
+                                    .child(entry.snippet),
+                            )
+                        })
+                })),
+        )
         .into_any_element()
 }
 

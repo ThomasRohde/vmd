@@ -6,9 +6,12 @@ use serde::Serialize;
 
 use crate::app::LaunchTarget;
 use crate::diagrams::mermaid::MermaidBackend;
+use crate::diagrams::{render_diagram_blocking, render_diagram_svg_blocking};
 use crate::ipc::{IpcRequest, IpcResponse, try_send_ipc};
-use crate::markdown::{Block, BlockKind, Inline, MarkdownDocument, parse_markdown};
-use crate::state::{HistoryCache, ReviewStore, ViewMode, VmdSettings, normalize_path};
+use crate::markdown::{Block, BlockKind, DiagramDialect, Inline, MarkdownDocument, parse_markdown};
+use crate::state::{
+    HistoryCache, MermaidPreset, ReviewStore, ViewMode, VmdSettings, normalize_path,
+};
 use crate::workspace::{
     SectionWriteOp, add_task_to_content, approx_tokens, build_context_pack, build_markdown_graph,
     collect_tasks_across_target, extract_file_tasks, mutate_frontmatter, mutate_section,
@@ -107,6 +110,7 @@ pub fn handle_cli_args(args: &[String]) -> CliOutcome {
             | "tasks"
             | "search"
             | "graph"
+            | "backlinks"
             | "context"
             | "query"
             | "history"
@@ -273,8 +277,16 @@ fn run_subcommand(cmd: &str, args: &[String]) -> i32 {
                     serde_json::json!({
                         "name": "vmd",
                         "version": APP_VERSION,
-                        "dialects": ["commonmark", "gfm", "mermaid"],
-                        "renderer": "pure-rust-merman",
+                        "dialects": [
+                            "commonmark",
+                            "gfm",
+                            "mermaid",
+                            "latex-math",
+                            "graphviz-dot",
+                            "obsidian-wikilinks",
+                            "obsidian-callouts"
+                        ],
+                        "renderer": "pure-rust-multi-dialect",
                         "mcp": true,
                         "live_sidecar_ipc": true
                     })
@@ -297,6 +309,7 @@ fn run_subcommand(cmd: &str, args: &[String]) -> i32 {
         "tasks" => cmd_tasks(args),
         "search" => cmd_search(args),
         "graph" => cmd_graph(args),
+        "backlinks" => cmd_backlinks(args),
         "context" => cmd_context(args),
         "query" => cmd_query(args),
         "history" => cmd_history(args),
@@ -712,6 +725,9 @@ struct InspectStats {
     block_count: usize,
     heading_count: usize,
     diagram_count: usize,
+    math_count: usize,
+    wikilink_count: usize,
+    tag_count: usize,
     code_block_count: usize,
     table_count: usize,
     link_count: usize,
@@ -864,6 +880,9 @@ fn build_inspect_output(source: String, content: &str, doc: &MarkdownDocument) -
         block_count: doc.blocks.len(),
         heading_count: headings.len(),
         diagram_count: diagrams.len(),
+        math_count: doc.stats.math_count,
+        wikilink_count: doc.stats.wikilink_count,
+        tag_count: doc.stats.tag_count,
         code_block_count: code_blocks.len(),
         table_count,
         link_count: links.len(),
@@ -1507,15 +1526,40 @@ pub fn validate_document(
     if check_diagrams {
         let mut raw_diagrams = Vec::new();
         collect_raw_diagrams(&doc.blocks, content, &mut raw_diagrams);
-        for (line, source) in raw_diagrams {
+        for (line, dialect, source) in raw_diagrams {
             diagrams_checked += 1;
-            if let Err(err) = backend.render_svg(&source, true) {
+            let res = match &dialect {
+                DiagramDialect::Mermaid => backend.render_svg(&source, true).map(|_| ()),
+                other => crate::dialects::validate_visual_dialect(other, &source),
+            };
+            if let Err(err) = res {
+                let code = match &dialect {
+                    DiagramDialect::Mermaid => "mermaid-syntax",
+                    DiagramDialect::GraphvizDot(_) => "graphviz-syntax",
+                    DiagramDialect::LatexMath => "latex-syntax",
+                    DiagramDialect::Custom(_) => "dialect-syntax",
+                };
                 issues.push(ValidationIssue {
                     file: file_label.to_string(),
                     line,
                     severity: "error",
-                    code: "mermaid-syntax",
-                    message: format!("Mermaid diagram failed to render: {err}"),
+                    code,
+                    message: format!("{} failed to render: {err}", dialect.display_name()),
+                });
+            }
+        }
+
+        // Also validate inline LaTeX `$...$` expressions in pure Rust
+        let mut inline_maths = Vec::new();
+        collect_inline_math_spans(&doc.blocks, content, &mut inline_maths);
+        for (line, tex) in inline_maths {
+            if let Err(err) = crate::dialects::latex::validate_latex(&tex) {
+                issues.push(ValidationIssue {
+                    file: file_label.to_string(),
+                    line,
+                    severity: "error",
+                    code: "latex-syntax",
+                    message: format!("Inline LaTeX math `${tex}$` parse error: {err}"),
                 });
             }
         }
@@ -1593,12 +1637,19 @@ pub fn validate_document(
     (issues, diagrams_checked)
 }
 
-fn collect_raw_diagrams(blocks: &[Block], content: &str, out: &mut Vec<(usize, String)>) {
+fn collect_raw_diagrams(
+    blocks: &[Block],
+    content: &str,
+    out: &mut Vec<(usize, DiagramDialect, String)>,
+) {
     for b in blocks {
         match &b.kind {
-            BlockKind::Diagram { source, .. } => {
+            BlockKind::Diagram {
+                dialect, source, ..
+            } => {
                 out.push((
                     byte_offset_to_line(content, b.source_range.start),
+                    dialect.clone(),
                     source.clone(),
                 ));
             }
@@ -1608,6 +1659,52 @@ fn collect_raw_diagrams(blocks: &[Block], content: &str, out: &mut Vec<(usize, S
             BlockKind::List { items, .. } => {
                 for item in items {
                     collect_raw_diagrams(&item.blocks, content, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_inline_math_spans(
+    blocks: &[Block],
+    content: &str,
+    out: &mut Vec<(usize, String)>,
+) {
+    fn walk_inlines(inlines: &[Inline], line: usize, out: &mut Vec<(usize, String)>) {
+        for inline in inlines {
+            match inline {
+                Inline::Math(tex) => out.push((line, tex.clone())),
+                Inline::Strong(c)
+                | Inline::Emphasis(c)
+                | Inline::Strikethrough(c)
+                | Inline::Link { children: c, .. } => walk_inlines(c, line, out),
+                _ => {}
+            }
+        }
+    }
+    for b in blocks {
+        let line = byte_offset_to_line(content, b.source_range.start);
+        match &b.kind {
+            BlockKind::Heading { inlines, .. } | BlockKind::Paragraph(inlines) => {
+                walk_inlines(inlines, line, out);
+            }
+            BlockKind::BlockQuote(c) | BlockKind::Alert { blocks: c, .. } => {
+                collect_inline_math_spans(c, content, out);
+            }
+            BlockKind::List { items, .. } => {
+                for item in items {
+                    collect_inline_math_spans(&item.blocks, content, out);
+                }
+            }
+            BlockKind::Table(table) => {
+                for cell in &table.headers {
+                    walk_inlines(cell, line, out);
+                }
+                for row in &table.rows {
+                    for cell in row {
+                        walk_inlines(cell, line, out);
+                    }
                 }
             }
             _ => {}
@@ -1636,17 +1733,33 @@ fn collect_markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 // ============================================================================
-// Subcommand: render-diagram (Headless Pure-Rust Mermaid -> PNG/SVG)
+// Subcommand: render-diagram (Headless Pure-Rust Multi-Dialect -> PNG/SVG)
 // ============================================================================
 
 #[derive(Serialize)]
 struct RenderedDiagramFile {
     index: usize,
+    dialect: String,
     format: String,
     output: String,
     width: Option<f32>,
     height: Option<f32>,
     bytes: usize,
+}
+
+fn parse_cli_dialect(raw: &str) -> DiagramDialect {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "mermaid" | "mmd" => DiagramDialect::Mermaid,
+        "latex" | "math" | "tex" => DiagramDialect::LatexMath,
+        other => {
+            if let Some(engine) = crate::dialects::graphviz::resolve_engine(other) {
+                DiagramDialect::GraphvizDot(engine.to_string())
+            } else {
+                DiagramDialect::Custom(other.to_string())
+            }
+        }
+    }
 }
 
 fn cmd_render_diagram(args: &[String]) -> i32 {
@@ -1658,17 +1771,25 @@ fn cmd_render_diagram(args: &[String]) -> i32 {
     let scale: f32 = flag_value(args, "--scale")
         .and_then(|v| v.parse().ok())
         .unwrap_or(2.0);
+    let dialect_override = flag_value(args, "--dialect").map(parse_cli_dialect);
     let out_arg = flag_value(args, "--out").map(PathBuf::from);
     let index_opt: Option<usize> = flag_value(args, "--index").and_then(|v| v.parse().ok());
     let render_all = has_flag(args, "--all");
 
     let pos = positional_args(
         args,
-        &["--format", "--theme", "--scale", "--out", "--index"],
+        &[
+            "--format",
+            "--theme",
+            "--scale",
+            "--out",
+            "--index",
+            "--dialect",
+        ],
     );
     let Some(target) = pos.first() else {
         eprintln!(
-            "usage: vmd render-diagram <file.md|file.mmd|-> [--index N | --all] [--out <path|dir>] [--format png|svg] [--theme dark|light] [--scale 2.0] [--json]"
+            "usage: vmd render-diagram <file.md|file.mmd|file.dot|file.tex|-> [--dialect mermaid|dot|neato|circo|latex] [--index N | --all] [--out <path|dir>] [--format png|svg] [--theme dark|light] [--scale 2.0] [--json]"
         );
         return 2;
     };
@@ -1686,29 +1807,34 @@ fn cmd_render_diagram(args: &[String]) -> i32 {
         }
     };
 
-    let is_markdown = path_opt
-        .as_deref()
-        .is_some_and(crate::state::explorer::is_markdown_path)
-        || content.contains("```mermaid");
+    let is_markdown = dialect_override.is_none()
+        && (path_opt
+            .as_deref()
+            .is_some_and(crate::state::explorer::is_markdown_path)
+            || content.contains("```mermaid")
+            || content.contains("```dot")
+            || content.contains("```graphviz")
+            || content.contains("```math")
+            || content.contains("$$"));
 
-    let sources: Vec<(usize, String)> = if is_markdown {
+    let sources: Vec<(usize, DiagramDialect, String)> = if is_markdown {
         let doc = parse_markdown(&content);
         let mut raw = Vec::new();
         collect_raw_diagrams(&doc.blocks, &content, &mut raw);
-        let all: Vec<(usize, String)> = raw
+        let all: Vec<(usize, DiagramDialect, String)> = raw
             .into_iter()
             .enumerate()
-            .map(|(i, (_, s))| (i, s))
+            .map(|(i, (_, d, s))| (i, d, s))
             .collect();
         if all.is_empty() {
-            eprintln!("error: no Mermaid diagrams found in `{target}`");
+            eprintln!("error: no visual diagrams or math blocks found in `{target}`");
             return 1;
         }
         if render_all {
             all
         } else {
             let idx = index_opt.unwrap_or(0);
-            match all.into_iter().find(|(i, _)| *i == idx) {
+            match all.into_iter().find(|(i, _, _)| *i == idx) {
                 Some(found) => vec![found],
                 None => {
                     eprintln!("error: diagram index {idx} out of range");
@@ -1717,13 +1843,25 @@ fn cmd_render_diagram(args: &[String]) -> i32 {
             }
         }
     } else {
-        vec![(0, content)]
+        let detected = dialect_override.unwrap_or_else(|| {
+            let ext = path_opt
+                .as_deref()
+                .and_then(Path::extension)
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
+            match ext.to_ascii_lowercase().as_str() {
+                "dot" | "gv" => DiagramDialect::GraphvizDot("dot".to_string()),
+                "tex" | "math" => DiagramDialect::LatexMath,
+                _ => DiagramDialect::Mermaid,
+            }
+        });
+        vec![(0, detected, content)]
     };
 
-    let backend = MermaidBackend;
+    let settings = VmdSettings::load();
     let mut results = Vec::new();
 
-    for (idx, src) in sources {
+    for (idx, dialect, src) in sources {
         let out_path: Option<PathBuf> = match &out_arg {
             Some(p) if render_all || p.is_dir() => {
                 let _ = std::fs::create_dir_all(p);
@@ -1742,7 +1880,13 @@ fn cmd_render_diagram(args: &[String]) -> i32 {
         };
 
         if format == "svg" {
-            match backend.render_svg(&src, dark_mode) {
+            match render_diagram_svg_blocking(
+                &dialect,
+                &src,
+                MermaidPreset::Studio,
+                dark_mode,
+                settings.dialect_external_plugins,
+            ) {
                 Ok(svg) => {
                     let bytes = svg.len();
                     if let Some(p) = out_path {
@@ -1752,6 +1896,7 @@ fn cmd_render_diagram(args: &[String]) -> i32 {
                         }
                         results.push(RenderedDiagramFile {
                             index: idx,
+                            dialect: dialect.display_name(),
                             format: "svg".to_string(),
                             output: p.to_string_lossy().to_string(),
                             width: None,
@@ -1761,7 +1906,7 @@ fn cmd_render_diagram(args: &[String]) -> i32 {
                     } else if json {
                         println!(
                             "{}",
-                            serde_json::json!({ "index": idx, "format": "svg", "svg": svg, "bytes": bytes })
+                            serde_json::json!({ "index": idx, "dialect": dialect.display_name(), "format": "svg", "svg": svg, "bytes": bytes })
                         );
                         return 0;
                     } else {
@@ -1770,12 +1915,19 @@ fn cmd_render_diagram(args: &[String]) -> i32 {
                     }
                 }
                 Err(err) => {
-                    eprintln!("error: failed to render diagram #{idx}: {err}");
+                    eprintln!("error: failed to render {} #{idx}: {err}", dialect.display_name());
                     return 1;
                 }
             }
         } else {
-            match backend.render_png_with_scale(&src, dark_mode, scale) {
+            match render_diagram_blocking(
+                &dialect,
+                &src,
+                MermaidPreset::Studio,
+                dark_mode,
+                scale,
+                settings.dialect_external_plugins,
+            ) {
                 Ok(rendered) => {
                     let p = out_path.expect("png always has output path");
                     let bytes = rendered.png_bytes.len();
@@ -1785,6 +1937,7 @@ fn cmd_render_diagram(args: &[String]) -> i32 {
                     }
                     results.push(RenderedDiagramFile {
                         index: idx,
+                        dialect: dialect.display_name(),
                         format: "png".to_string(),
                         output: p.to_string_lossy().to_string(),
                         width: Some(rendered.logical_width),
@@ -1793,7 +1946,7 @@ fn cmd_render_diagram(args: &[String]) -> i32 {
                     });
                 }
                 Err(err) => {
-                    eprintln!("error: failed to render diagram #{idx}: {err}");
+                    eprintln!("error: failed to render {} #{idx}: {err}", dialect.display_name());
                     return 1;
                 }
             }
@@ -1808,9 +1961,58 @@ fn cmd_render_diagram(args: &[String]) -> i32 {
     } else {
         for r in &results {
             println!(
-                "Rendered diagram #{} -> {} ({} bytes)",
-                r.index, r.output, r.bytes
+                "Rendered {} #{} -> {} ({} bytes)",
+                r.dialect, r.index, r.output, r.bytes
             );
+        }
+    }
+    0
+}
+
+// ============================================================================
+// Subcommand: backlinks (Obsidian [[wikilinks]] & Markdown incoming links)
+// ============================================================================
+
+fn cmd_backlinks(args: &[String]) -> i32 {
+    let json = has_flag(args, "--json");
+    let root_opt = flag_value(args, "--root").map(PathBuf::from);
+    let pos = positional_args(args, &["--root"]);
+    let Some(target) = pos.first() else {
+        eprintln!("usage: vmd backlinks <file.md> [--root <dir>] [--json]");
+        return 2;
+    };
+    let target_path = normalize_path(Path::new(target));
+    if !target_path.is_file() {
+        eprintln!("error: `{target}` is not an existing file");
+        return 1;
+    }
+    let root = root_opt
+        .map(|p| normalize_path(&p))
+        .unwrap_or_else(|| {
+            target_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
+        });
+
+    let entries = crate::dialects::obsidian::collect_backlinks(&root, &target_path);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "target": target_path.to_string_lossy(),
+                "root": root.to_string_lossy(),
+                "count": entries.len(),
+                "backlinks": entries
+            }))
+            .unwrap_or_else(|_| "{}".to_string())
+        );
+    } else if entries.is_empty() {
+        println!("No incoming links found for `{target}` under `{}`.", root.display());
+    } else {
+        println!("Backlinks to `{target}` ({}):", entries.len());
+        for e in &entries {
+            println!("  {}:L{}  [{:?}]  {}", e.source_rel, e.line, e.kind, e.snippet);
         }
     }
     0
@@ -2228,9 +2430,9 @@ fn cmd_query(args: &[String]) -> i32 {
         let out: Vec<QueryDiagramOut> = raw
             .into_iter()
             .enumerate()
-            .map(|(i, (line, source))| QueryDiagramOut {
+            .map(|(i, (line, dialect, source))| QueryDiagramOut {
                 index: i,
-                dialect: "mermaid".to_string(),
+                dialect: dialect.display_name(),
                 line,
                 source,
             })
@@ -2524,7 +2726,12 @@ fn print_help(json: bool) {
                 {
                     "name": "graph",
                     "usage": "vmd graph [<dir>] [--mermaid] [--json]",
-                    "description": "Analyze workspace Markdown link graph, broken cross-doc links, orphans, and emit Mermaid diagram"
+                    "description": "Analyze workspace Markdown & Obsidian wikilink graph, broken cross-doc links, orphans, and emit Mermaid diagram"
+                },
+                {
+                    "name": "backlinks",
+                    "usage": "vmd backlinks <file.md> [--root <dir>] [--json]",
+                    "description": "Discover all workspace Markdown files linking to a note via Obsidian [[wikilinks]], ![[embeds]], or relative links"
                 },
                 {
                     "name": "inspect",
@@ -2554,12 +2761,12 @@ fn print_help(json: bool) {
                 {
                     "name": "validate",
                     "usage": "vmd validate <file|dir>... [--strict] [--no-diagrams] [--no-links] [--json]",
-                    "description": "Validate Mermaid diagrams in pure Rust, local file links, anchors, and duplicate headings"
+                    "description": "Validate Mermaid, Graphviz DOT, and LaTeX Math in pure Rust, plus local file links, anchors, and duplicate headings"
                 },
                 {
                     "name": "render-diagram",
-                    "usage": "vmd render-diagram <file.md|file.mmd|-> [--index N|--all] [--out <path|dir>] [--format png|svg] [--theme dark|light] [--scale 2.0] [--json]",
-                    "description": "Headlessly render Mermaid diagrams to PNG or SVG using pure-Rust merman"
+                    "usage": "vmd render-diagram <file.md|file.mmd|file.dot|file.tex|-> [--dialect mermaid|dot|neato|circo|latex] [--index N|--all] [--out <path|dir>] [--format png|svg] [--theme dark|light] [--scale 2.0] [--json]",
+                    "description": "Headlessly render Mermaid, Graphviz DOT, or LaTeX Math to PNG or SVG in pure Rust"
                 },
                 {
                     "name": "query",

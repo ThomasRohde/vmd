@@ -36,6 +36,7 @@ fn is_headless_cli(args: &[String]) -> bool {
             | "tasks"
             | "search"
             | "graph"
+            | "backlinks"
             | "context"
             | "query"
             | "history"

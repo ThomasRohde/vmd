@@ -22,6 +22,40 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [0.3.0] - 2026-12-05
+
+Dialect Plugin Architecture release adding **100% pure-Rust LaTeX Math**, **Graphviz DOT** (all 8 layout engines), **Obsidian Flavored Markdown** (`[[wikilinks]]`, `![[embeds]]`, `#tags`, extended & foldable callouts, and **Backlinks**), plus **opt-in declarative external CLI dialect plugins** — all with zero external runtimes required for first-party dialects.
+
+### Added in 0.3.0
+
+- **Unified Dialect Plugin Architecture (`src/dialects/`)**:
+  - Shared pure-Rust SVG -> HiDPI PNG rasterizer (`usvg` + `resvg` + `tiny-skia` + bundled fonts) and unified `DiagramCacheKey` supporting Mermaid, Graphviz DOT, LaTeX Math, and external CLI plugins with 1-click **Zoom Lightbox**, **Copy SVG**, **Export PNG/SVG**, **Source** toggle, and **`+ Review`** anchoring.
+- **Pure-Rust LaTeX Math (`src/dialects/latex.rs`)**:
+  - Powered by `latex-rust` (Knuth TeX box model + embedded **STIX Two Math** font) — zero KaTeX/MathJax/Node.js required.
+  - Supports display equations (`$$...$$`, ```` ```math ````, ```` ```latex ````, ```` ```tex ````) and hybrid inline math (`$...$` renders simple expressions as sleek inline Unicode typography and complex expressions like `$\frac{a}{b}$` as crisp STIX Two Math chips).
+- **Pure-Rust Graphviz DOT (`src/dialects/graphviz.rs`)**:
+  - Powered by `graphviz-pure` across all 8 layout engines (`dot`, `graphviz`, `neato`, `fdp`, `sfdp`, `twopi`, `circo`, `osage`, `patchwork`).
+  - Automatically injects VS Code Dark+ / Light+ default graph/node/edge attributes while honoring user-specified DOT styling.
+- **Obsidian Flavored Markdown & Backlinks (`src/dialects/obsidian.rs`)**:
+  - Parses `[[Note]]`, `[[Note|Alias]]`, `[[Note#Heading]]`, `![[Image.png|width]]` image embeds, `![[Note]]` / `![[Note#Section]]` cycle-safe transclusion preview cards, and clickable `#tag` pills (launches Workspace Search for `#tag`).
+  - Workspace **Vault Index** resolver (`VaultIndex`) with non-intrusive confirmation banner (`Create & Open` / `Dismiss`) when clicking an unresolved `[[New Note]]` wikilink.
+  - Extended Obsidian callout types (`[!abstract]`, `[!info]`, `[!todo]`, `[!success]`, `[!question]`, `[!failure]`, `[!danger]`, `[!bug]`, `[!example]`, `[!quote]`), custom titles, and interactive `-`/`+` foldable callouts.
+  - Live **Backlinks** section in the Outline sidebar showing incoming `[[wikilinks]]`, `![[embeds]]`, and relative Markdown links across the workspace.
+- **Opt-in Declarative External CLI Dialect Plugins (`src/dialects/external.rs`)**:
+  - Disabled by default (`dialects.externalPlugins: false`); when opted in, loads JSON manifests from `<config_dir>/vmd/plugins/*.json` to invoke local CLI renderers (e.g., D2, PlantUML, Typst) directly with `VMD_THEME=dark|light` and configurable timeouts (zero shell interpolation).
+- **Dialects & Plugins Settings UI (`src/ui/settings.rs`)**:
+  - New **Dialects & Plugins** category in Settings (`Ctrl+,`) with 5 live-reparsing toggles (`dialects.latexMath`, `dialects.graphvizDot`, `dialects.obsidianWikilinks`, `dialects.obsidianCallouts`, `dialects.externalPlugins`).
+- **Multi-Dialect CLI & MCP Expansion**:
+  - New **`vmd backlinks <file> [--root <dir>] [--json]`** CLI subcommand and **`vmd_backlinks`** MCP tool (13 MCP tools total).
+  - **`vmd validate`** now compile-verifies Mermaid, Graphviz DOT, and LaTeX Math (display + inline) in pure Rust.
+  - **`vmd render-diagram`** now supports `--dialect mermaid|dot|neato|circo|fdp|twopi|latex` and auto-detects `.dot`/`.gv`/`.tex`/`.mmd` and multi-dialect Markdown blocks.
+  - **`vmd graph`** now includes Obsidian `[[wikilink]]` edges alongside standard Markdown links; **`vmd inspect`** reports `math_count`, `wikilink_count`, and `tag_count`.
+- **UI & Theme Polish**:
+  - Light+ Activity Bar now follows the active light theme (`#ececec` surface, dark icons, `#007acc` active indicator) instead of staying dark charcoal.
+  - Removed the `Cold: ...ms` startup timing readout from the status bar for a cleaner, distraction-free workspace.
+
+---
+
 ## [0.2.0] - 2026-12-05
 
 Major upgrade transforming **VMD** into a bidirectional **Human & Agentic Software Engineering Sidecar** with an embedded Model Context Protocol (`vmd mcp`) server, `<2ms` single-instance IPC remote control, live Follow Agent disk hot-reload & diff gutter, inline human review annotations, VS Code Command Palette, and SHA-256 verified auto-updates.
@@ -93,6 +127,7 @@ Initial public release of **VMD** — an ultra-fast native Markdown viewer, edit
   - Optional `.md`/`.markdown`/`.mdown`/`.mkd`/`.mdx` file associations, Windows Explorer right-click menu ("Open with VMD"), User `PATH` CLI launcher (`bin\vmd.exe`), Start Menu & Desktop shortcuts, and Apps & Features uninstaller.
   - Automated GitHub Actions CI & tag-triggered Release pipeline.
 
-[Unreleased]: https://github.com/ThomasRohde/vmd/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/ThomasRohde/vmd/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/ThomasRohde/vmd/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ThomasRohde/vmd/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ThomasRohde/vmd/releases/tag/v0.1.0

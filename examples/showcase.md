@@ -1,28 +1,74 @@
 ---
-title: VMD — Ultra-Fast Native Markdown Viewer & Editor
+title: VMD — Ultra-Fast Native Markdown & Multi-Dialect Sidecar
 author: VMD Showcase
-tags: [rust, gpui, gpui-kit, markdown, mermaid]
-version: 0.1.0
+tags: [rust, gpui, gpui-kit, markdown, mermaid, latex, graphviz, obsidian]
+version: 0.3.0
 ---
 
 # VMD Showcase
 
-Welcome to **VMD** — a blazingly fast, GPU-accelerated Markdown viewer and editor built with **Rust**, **GPUI**, and **GPUI Kit**, featuring pure-Rust native **Mermaid** diagram rendering.
+Welcome to **VMD** — a blazingly fast, GPU-accelerated Markdown sidecar, viewer, and editor built with **Rust**, **GPUI**, and **GPUI Kit**, featuring **100% pure-Rust** native **Mermaid**, **LaTeX Math**, **Graphviz DOT**, and **Obsidian Flavored Markdown** support.
 
 > [!NOTE]
-> VMD cold-opens single Markdown files directly into **View** mode with zero external runtimes, rendering text on frame 1 and compiling diagrams asynchronously on background threads.
+> VMD cold-opens single Markdown files directly into **View** mode with zero external runtimes, rendering text on frame 1 and compiling diagrams and equations asynchronously on background threads.
 
-> [!TIP]
-> Press `Ctrl+E` to toggle between **View** and **Edit** modes, `Ctrl+\` for **Split** mode, and `Ctrl+B` to toggle the **Explorer** sidebar.
+> [!TIP]+ Keyboard Power Shortcuts (Foldable Obsidian Callout)
+> Press `Ctrl+E` to toggle **View / Edit**, `Ctrl+\` for **Split**, `Ctrl+P` for **Quick Open**, `Ctrl+Shift+P` for the **Command Palette**, and `Ctrl+B` for the **Explorer** sidebar.
 
 > [!IMPORTANT]
 > Your previously opened files and parent folders are automatically cached in the Explorer, with one-click removal when you want to tidy up.
 
+> [!ABSTRACT]- Dialect Architecture Details (Click to Expand)
+> Every first-party dialect (**Mermaid**, **LaTeX Math**, **Graphviz DOT**, and **Obsidian Wikilinks/Callouts**) runs 100% natively in pure Rust. Opt-in external CLI dialect plugins (`<config_dir>/vmd/plugins/*.json`) are available in **Settings -> Dialects & Plugins**.
+
 > [!WARNING]
-> Diagrams with syntax errors gracefully fall back to showing both the diagnostic message and the raw source block.
+> Diagrams and equations with syntax errors gracefully fall back to showing both the diagnostic message and the raw source block.
 
 > [!CAUTION]
 > Remember to save edits with `Ctrl+S` (dirty tabs display an unsaved dot indicator).
+
+---
+
+## Pure-Rust LaTeX Math (STIX Two Math)
+
+VMD natively renders both inline math like $E = mc^2$, $\alpha_1 + \beta_2 = \gamma$, and complex inline fractions like $\frac{a + b}{c^2 + 1}$ right inside prose, as well as full display equations using Knuth's TeX box model and embedded **STIX Two Math** outlines:
+
+$$
+\int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}
+$$
+
+```math
+\nabla \times \mathbf{E} = -\frac{\partial \mathbf{B}}{\partial t}, \qquad \sum_{k=1}^{n} k^2 = \frac{n(n+1)(2n+1)}{6}
+```
+
+---
+
+## Pure-Rust Graphviz DOT Diagrams
+
+Fenced `dot`, `graphviz`, `neato`, `circo`, `fdp`, `sfdp`, `twopi`, `osage`, and `patchwork` blocks compile natively in pure Rust (`graphviz-pure`) with automatic Dark+ / Light+ theming, Lightbox Zoom, Copy SVG, and PNG/SVG export:
+
+```dot
+digraph DialectPipeline {
+    rankdir=LR;
+    Markdown [label="Markdown Source"];
+    Parser [label="pulldown-cmark\n+ Obsidian Pass"];
+    Mermaid [label="Mermaid\n(merman)"];
+    Graphviz [label="Graphviz DOT\n(graphviz-pure)"];
+    LaTeX [label="LaTeX Math\n(latex-rust)"];
+    GPU [label="GPUI 2x HiDPI\nViewer Surface"];
+
+    Markdown -> Parser;
+    Parser -> Mermaid -> GPU;
+    Parser -> Graphviz -> GPU;
+    Parser -> LaTeX -> GPU;
+}
+```
+
+---
+
+## Obsidian Flavored Markdown & Backlinks
+
+Navigate across workspace notes seamlessly with Obsidian wikilinks like [[README|VMD Documentation]], section links like [[README#Connecting VMD as an MCP Server (vmd mcp)|MCP Setup]], clickable tags like #rust/gpui and #dialect-plugins, and live **Backlinks** in the Outline sidebar or via `vmd backlinks`.
 
 ---
 
@@ -36,9 +82,9 @@ flowchart LR
     ViewSurface --> Parser[pulldown-cmark SIMD Parser]
     Parser --> Blocks[Document Block AST]
     Blocks --> TextBlocks[Headings / Prose / Tables / Code]
-    Blocks --> DiagramPool[Background Diagram Worker]
-    DiagramPool --> Merman[Pure-Rust Merman Renderer]
-    Merman --> Cache[(Content-Hash LRU Cache)]
+    Blocks --> DiagramPool[Background Dialect Workers]
+    DiagramPool --> Backends[Mermaid + Graphviz + LaTeX]
+    Backends --> Cache[(Content-Hash Cache)]
     Cache --> ViewSurface
 ```
 
@@ -49,16 +95,16 @@ sequenceDiagram
     participant User
     participant VMD as VMD Main Thread (GPUI)
     participant BG as Background Pool
-    participant Merman as Merman Engine
+    participant Engine as Pure-Rust Dialect Engine
 
     User->>VMD: Open README.md
     VMD->>VMD: Read & parse Markdown (< 2ms)
     VMD-->>User: Render first frame immediately
-    VMD->>BG: Queue Mermaid blocks (by content hash)
-    BG->>Merman: Layout + rasterize HiDPI PNG
-    Merman-->>BG: RGBA bitmap
-    BG-->>VMD: Notify entity + paint diagram
-    VMD-->>User: Crisp GPU-rendered diagram
+    VMD->>BG: Queue Mermaid / Graphviz / LaTeX blocks
+    BG->>Engine: Layout + rasterize HiDPI PNG
+    Engine-->>BG: RGBA bitmap
+    BG-->>VMD: Notify entity + paint texture
+    VMD-->>User: Crisp GPU-rendered visual
 ```
 
 ## Mode State Machine (Mermaid State Diagram)
@@ -85,7 +131,7 @@ stateDiagram-v2
 - [x] Pure-Rust Mermaid diagram rendering (no Node.js, no Chromium)
 - [x] VS Code-inspired Explorer with persistent recent files & folders
 - [x] Instant View / Edit / Split switching with synced scroll
-- [ ] Future dialect plugins (LaTeX math, Graphviz DOT, Obsidian wikilinks)
+- [x] Dialect plugins (LaTeX math, Graphviz DOT, Obsidian wikilinks & backlinks, opt-in CLI plugins)
 
 ### Tables
 
@@ -95,6 +141,8 @@ stateDiagram-v2
 | GPU Rendering | `gpui` + `gpui-kit` | Instant | None |
 | Code Editor | Tree-sitter `Editor` | Lazy-created | None |
 | Mermaid Diagrams | `merman` (Pure Rust) | Async background | None |
+| Graphviz DOT | `graphviz-pure` (Pure Rust) | Async background | None |
+| LaTeX Math | `latex-rust` + STIX Two Math | Async background | None |
 
 ### Code Blocks
 

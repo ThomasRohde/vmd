@@ -37,12 +37,7 @@ pub fn render_status_bar(
     });
 
     let diagram_count = active_tab.map(|t| t.parsed.stats.diagram_count).unwrap_or(0);
-    let cold_open_label = app
-        .settings
-        .show_cold_open_metric
-        .then_some(app.cold_open_ms)
-        .flatten()
-        .map(|ms| format!("Cold: {:.1}ms", ms));
+    let math_count = active_tab.map(|t| t.parsed.stats.math_count).unwrap_or(0);
     let status_notice = app.status_message.clone();
 
     // VS Code-style status bar update action pill
@@ -154,15 +149,6 @@ pub fn render_status_bar(
                             .child(label),
                     )
                 })
-                .when_some(cold_open_label, |el, label| {
-                    el.child(
-                        div()
-                            .id("status-cold-open")
-                            .opacity(0.85)
-                            .tooltip(tip("Time from process launch to first rendered document frame"))
-                            .child(label),
-                    )
-                })
                 .when(diagram_count > 0, |el| {
                     el.child(
                         div()
@@ -170,9 +156,23 @@ pub fn render_status_bar(
                             .flex()
                             .items_center()
                             .gap(px(4.))
-                            .tooltip(tip("Mermaid diagrams rendered natively in pure Rust"))
+                            .tooltip(tip("Mermaid & Graphviz DOT diagrams rendered natively in pure Rust"))
                             .child(Icon::new(IconName::Network).size(px(12.)))
-                            .child(format!("{diagram_count} Mermaid")),
+                            .child(format!(
+                                "{diagram_count} {}",
+                                if diagram_count == 1 { "Diagram" } else { "Diagrams" }
+                            )),
+                    )
+                })
+                .when(math_count > 0, |el| {
+                    el.child(
+                        div()
+                            .id("status-math")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .tooltip(tip("LaTeX math expressions rendered natively in pure Rust (STIX Two Math)"))
+                            .child(format!("{math_count} Math")),
                     )
                 })
                 .when_some(stats_text, |el, text| {
