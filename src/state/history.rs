@@ -88,14 +88,16 @@ impl HistoryCache {
         self.recent_folders.len() != before
     }
 
-    #[allow(dead_code)]
-    pub fn clear_files(&mut self) {
+    pub fn clear_files(&mut self) -> usize {
+        let count = self.recent_files.len();
         self.recent_files.clear();
+        count
     }
 
-    #[allow(dead_code)]
-    pub fn clear_folders(&mut self) {
+    pub fn clear_folders(&mut self) -> usize {
+        let count = self.recent_folders.len();
         self.recent_folders.clear();
+        count
     }
 }
 
@@ -159,6 +161,23 @@ mod tests {
 
         assert!(cache.remove_folder(Path::new(r"C:\Projects\docs")));
         assert!(cache.recent_folders.is_empty());
+    }
+
+    #[test]
+    fn clears_files_and_folders_independently() {
+        let mut cache = HistoryCache::default();
+        cache.record_file(Path::new(r"C:\Projects\a\one.md"));
+        cache.record_file(Path::new(r"C:\Projects\b\two.md"));
+        assert_eq!(cache.recent_files.len(), 2);
+        assert_eq!(cache.recent_folders.len(), 2);
+
+        assert_eq!(cache.clear_files(), 2);
+        assert!(cache.recent_files.is_empty());
+        assert_eq!(cache.recent_folders.len(), 2);
+
+        assert_eq!(cache.clear_folders(), 2);
+        assert!(cache.recent_folders.is_empty());
+        assert_eq!(cache.clear_folders(), 0);
     }
 
     #[test]

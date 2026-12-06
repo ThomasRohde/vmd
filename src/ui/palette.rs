@@ -40,6 +40,8 @@ pub enum PaletteActionKind {
     PromptOpenFolder,
     NewTab,
     ReloadTab,
+    ClearRecentFiles,
+    ClearRecentFolders,
     OpenShowcase,
     CheckForUpdates,
     OpenReleaseNotes,
@@ -388,6 +390,23 @@ fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
             detail: None,
             shortcut: None,
             action: PaletteActionKind::ReloadTab,
+        },
+        PaletteItem {
+            icon: IconName::Close,
+            title: "History: Clear All Recent Files".to_string(),
+            detail: Some(format!("{} cached file(s)", app.history.recent_files.len())),
+            shortcut: None,
+            action: PaletteActionKind::ClearRecentFiles,
+        },
+        PaletteItem {
+            icon: IconName::Close,
+            title: "History: Clear All Recent Folders".to_string(),
+            detail: Some(format!(
+                "{} cached folder(s)",
+                app.history.recent_folders.len()
+            )),
+            shortcut: None,
+            action: PaletteActionKind::ClearRecentFolders,
         },
         PaletteItem {
             icon: IconName::BookOpen,

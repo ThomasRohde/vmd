@@ -932,14 +932,21 @@ fn render_explorer_body(
                 )
             }
         })
-        .child(section_header(
+        .child(section_header_with_clear(
             "explorer-sec-recent-folders",
+            "explorer-clear-recent-folders",
             format!("RECENT FOLDERS ({})", recent_folders.len()),
             app.section_recent_folders_open,
+            !recent_folders.is_empty(),
+            "Clear all cached recent folders",
             palette,
             cx.listener(|this, _, _, cx| {
                 this.section_recent_folders_open = !this.section_recent_folders_open;
                 cx.notify();
+            }),
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.clear_recent_folders(cx);
             }),
         ))
         .when(app.section_recent_folders_open, |el| {
@@ -987,14 +994,21 @@ fn render_explorer_body(
                 ))
             }
         })
-        .child(section_header(
+        .child(section_header_with_clear(
             "explorer-sec-recent-files",
+            "explorer-clear-recent-files",
             format!("RECENT FILES ({})", recent_files.len()),
             app.section_recent_files_open,
+            !recent_files.is_empty(),
+            "Clear all cached recent files",
             palette,
             cx.listener(|this, _, _, cx| {
                 this.section_recent_files_open = !this.section_recent_files_open;
                 cx.notify();
+            }),
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.clear_recent_files(cx);
             }),
         ))
         .when(app.section_recent_files_open, |el| {
@@ -1156,6 +1170,62 @@ fn section_header(
             .size(px(12.)),
         )
         .child(div().flex_1().truncate().child(label))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn section_header_with_clear(
+    id: &'static str,
+    clear_id: &'static str,
+    label: String,
+    open: bool,
+    show_clear: bool,
+    clear_tooltip: &'static str,
+    palette: &VmdPalette,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_clear: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(26.))
+        .w_full()
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .border_t_1()
+        .border_color(palette.border_subtle)
+        .text_size(px(11.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(palette.fg_muted)
+        .cursor_pointer()
+        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+        .on_click(on_toggle)
+        .child(
+            Icon::new(if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .size(px(12.)),
+        )
+        .child(div().flex_1().truncate().child(label))
+        .when(show_clear, |el| {
+            el.child(
+                div()
+                    .id(clear_id)
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(3.))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.fg_muted)
+                    .cursor_pointer()
+                    .tooltip(tip(clear_tooltip))
+                    .hover(|s| s.bg(palette.hover_bg).text_color(palette.danger))
+                    .on_click(on_clear)
+                    .child("Clear"),
+            )
+        })
 }
 
 fn render_outline_body(

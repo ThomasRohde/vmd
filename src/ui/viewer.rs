@@ -2974,10 +2974,37 @@ pub fn render_welcome_surface(
                                 .gap(px(8.))
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette.fg_muted)
-                                        .child("RECENT FILES"),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.fg_muted)
+                                                .child("RECENT FILES"),
+                                        )
+                                        .when(!recent_files.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .id("welcome-rf-clear-all")
+                                                    .px(px(6.))
+                                                    .py(px(2.))
+                                                    .rounded(px(3.))
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.fg_muted)
+                                                    .cursor_pointer()
+                                                    .tooltip(tip("Clear all cached recent files"))
+                                                    .hover(|s| {
+                                                        s.bg(palette.hover_bg)
+                                                            .text_color(palette.danger)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.clear_recent_files(cx);
+                                                    }))
+                                                    .child("Clear all"),
+                                            )
+                                        }),
                                 )
                                 .when(recent_files.is_empty(), |el| {
                                     el.child(
@@ -3055,10 +3082,37 @@ pub fn render_welcome_surface(
                                 .gap(px(8.))
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette.fg_muted)
-                                        .child("RECENT FOLDERS"),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.fg_muted)
+                                                .child("RECENT FOLDERS"),
+                                        )
+                                        .when(!recent_folders.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .id("welcome-rd-clear-all")
+                                                    .px(px(6.))
+                                                    .py(px(2.))
+                                                    .rounded(px(3.))
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.fg_muted)
+                                                    .cursor_pointer()
+                                                    .tooltip(tip("Clear all cached recent folders"))
+                                                    .hover(|s| {
+                                                        s.bg(palette.hover_bg)
+                                                            .text_color(palette.danger)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.clear_recent_folders(cx);
+                                                    }))
+                                                    .child("Clear all"),
+                                            )
+                                        }),
                                 )
                                 .when(recent_folders.is_empty(), |el| {
                                     el.child(

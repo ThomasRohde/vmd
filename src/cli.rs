@@ -2588,13 +2588,47 @@ fn cmd_history(args: &[String]) -> i32 {
     }
 
     if has_flag(args, "--clear") {
-        cache.clear_files();
-        cache.clear_folders();
+        let files = cache.clear_files();
+        let folders = cache.clear_folders();
         cache.save();
         if json {
-            println!("{}", serde_json::json!({ "cleared": true }));
+            println!(
+                "{}",
+                serde_json::json!({
+                    "cleared": true,
+                    "cleared_files": files,
+                    "cleared_folders": folders
+                })
+            );
         } else {
-            println!("Cleared VMD recent files and folders.");
+            println!("Cleared {files} recent file(s) and {folders} recent folder(s).");
+        }
+        return 0;
+    }
+
+    if has_flag(args, "--clear-files") || has_flag(args, "--clear-folders") {
+        let files = if has_flag(args, "--clear-files") {
+            cache.clear_files()
+        } else {
+            0
+        };
+        let folders = if has_flag(args, "--clear-folders") {
+            cache.clear_folders()
+        } else {
+            0
+        };
+        cache.save();
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "cleared": true,
+                    "cleared_files": files,
+                    "cleared_folders": folders
+                })
+            );
+        } else {
+            println!("Cleared {files} recent file(s) and {folders} recent folder(s).");
         }
         return 0;
     }
@@ -2962,7 +2996,7 @@ fn print_help(json: bool) {
                 },
                 {
                     "name": "history",
-                    "usage": "vmd history [--remove <path>] [--clear] [--json]",
+                    "usage": "vmd history [--remove <path>] [--clear|--clear-files|--clear-folders] [--json]",
                     "description": "View or manage cached recent files and parent folders"
                 },
                 {
@@ -3040,8 +3074,8 @@ WORKSPACE & SURGICAL AST COMMANDS:
                                            Headlessly render Mermaid, Graphviz DOT & LaTeX Math to PNG or SVG
   query <file|-> <--frontmatter|--code [--lang X]|--links|--tables|--diagrams> [--json]
                                            Extract structured blocks as text or JSON
-  history [--remove <path>] [--clear] [--json]
-                                           Inspect or prune cached recent files & folders
+  history [--remove <path>] [--clear|--clear-files|--clear-folders] [--json]
+                                           Inspect or clear cached recent files & folders
   settings [--reset] [--json]              Inspect or reset VMD user settings (settings.json)
   update [--check] [--pre] [--json]        Check GitHub Releases, verify SHA-256 & self-update
   context-menu [status|install|uninstall] [--exe <path>] [--json]

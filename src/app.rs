@@ -2223,6 +2223,8 @@ impl VmdApp {
             PaletteActionKind::PromptOpenFolder => self.prompt_open_folder(window, cx),
             PaletteActionKind::NewTab => self.new_untitled_tab(window, cx),
             PaletteActionKind::ReloadTab => self.reload_active_tab(window, cx),
+            PaletteActionKind::ClearRecentFiles => self.clear_recent_files(cx),
+            PaletteActionKind::ClearRecentFolders => self.clear_recent_folders(cx),
             PaletteActionKind::OpenShowcase => self.open_builtin_showcase(window, cx),
             PaletteActionKind::CheckForUpdates => self.handle_update_action(window, cx),
             PaletteActionKind::OpenReleaseNotes => self.open_release_notes(cx),
@@ -2781,6 +2783,22 @@ impl VmdApp {
         if self.history.remove_folder(path) {
             self.persist_history_async(cx);
             cx.notify();
+        }
+    }
+
+    pub fn clear_recent_files(&mut self, cx: &mut Context<Self>) {
+        let cleared = self.history.clear_files();
+        if cleared > 0 {
+            self.persist_history_async(cx);
+            self.set_status(format!("Cleared {cleared} recent file(s)"), cx);
+        }
+    }
+
+    pub fn clear_recent_folders(&mut self, cx: &mut Context<Self>) {
+        let cleared = self.history.clear_folders();
+        if cleared > 0 {
+            self.persist_history_async(cx);
+            self.set_status(format!("Cleared {cleared} recent folder(s)"), cx);
         }
     }
 
