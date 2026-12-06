@@ -22,6 +22,19 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.0.3] - 2026-12-06
+
+### Added in 1.0.3
+
+- **Click-to-Edit Inline YAML Properties (`src/ui/viewer.rs`, `src/app.rs`, `src/workspace.rs`)**: Click any scalar or flat-list row in the **Properties** card to edit its value directly in place (`Enter` / **Save** to apply, `Esc` / **Cancel** to discard without minimizing to tray).
+- **Structured YAML Protection & Jump-to-Editor (`src/workspace.rs`, `src/ui/viewer.rs`)**: Nested multi-line YAML fields (such as OKF `generated`, `verified`, and `sources`) display a subtle `YAML` badge; clicking them opens **Split** mode and focuses the YAML editor pane rather than flattening nested YAML.
+
+### Fixed in 1.0.3
+
+- **Properties Card Wrapping & Safe YAML Mutation (`src/ui/viewer.rs`, `src/workspace.rs`)**: Fixed flex layout (`min_w_0` + `items_start`) so long property values wrap cleanly without colliding with the remove (`×`) button, auto-quoted YAML-sensitive scalars (`: `, ` #`) on save, and preserved multi-line `- item` block-list formatting when updating block lists like `tags`.
+
+---
+
 ## [1.0.2] - 2026-12-06
 
 ### Fixed in 1.0.2

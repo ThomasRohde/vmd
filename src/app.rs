@@ -263,6 +263,9 @@ pub struct VmdApp {
     pub frontmatter_add_open: bool,
     pub frontmatter_add_input: Option<Entity<InputState>>,
     frontmatter_add_sub: Option<Subscription>,
+    pub frontmatter_edit_key: Option<String>,
+    pub frontmatter_edit_input: Option<Entity<InputState>>,
+    frontmatter_edit_sub: Option<Subscription>,
 
     // Interactive GPU Vault Graph View (Milestone 5)
     pub graph_open: bool,
@@ -401,6 +404,9 @@ impl VmdApp {
             frontmatter_add_open: false,
             frontmatter_add_input: None,
             frontmatter_add_sub: None,
+            frontmatter_edit_key: None,
+            frontmatter_edit_input: None,
+            frontmatter_edit_sub: None,
             graph_open: false,
             vault_graph: None,
             graph_scope: GraphScope::Global,
@@ -1268,6 +1274,12 @@ impl VmdApp {
             self.settings_open = false;
             self.graph_open = false;
             self.review_draft = None;
+            self.frontmatter_add_open = false;
+            self.frontmatter_add_input = None;
+            self.frontmatter_add_sub = None;
+            self.frontmatter_edit_key = None;
+            self.frontmatter_edit_input = None;
+            self.frontmatter_edit_sub = None;
             self.active_tab_index = Some(idx);
             self.last_synced_editor_scroll_y = None;
             if !self.navigating_history
@@ -2884,6 +2896,9 @@ impl VmdApp {
         if self.active_tab().is_none() {
             return;
         }
+        self.frontmatter_edit_key = None;
+        self.frontmatter_edit_input = None;
+        self.frontmatter_edit_sub = None;
         if let Some(tab) = self.active_tab_mut() {
             tab.frontmatter_expanded = true;
         }
@@ -2909,6 +2924,108 @@ impl VmdApp {
         self.frontmatter_add_sub = None;
         window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    pub fn start_edit_frontmatter_property(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.active_tab_index else {
+            return;
+        };
+        self.frontmatter_add_open = false;
+        self.frontmatter_add_input = None;
+        self.frontmatter_add_sub = None;
+
+        let content = self.tabs[tab_idx].content.clone();
+        match crate::workspace::inspect_frontmatter_property_edit_mode(&content, key) {
+            crate::workspace::FrontmatterPropertyEditMode::Inline(initial_value) => {
+                self.tabs[tab_idx].frontmatter_expanded = true;
+                let input = cx.new(|cx| {
+                    let mut st = InputState::new(window, cx).placeholder("Enter value…");
+                    if !initial_value.is_empty() {
+                        st.set_value(initial_value, window, cx);
+                    }
+                    st
+                });
+                let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.submit_edit_frontmatter_property(window, cx);
+                    }
+                });
+                input.update(cx, |st, cx| st.focus(window, cx));
+                self.frontmatter_edit_key = Some(key.to_string());
+                self.frontmatter_edit_input = Some(input);
+                self.frontmatter_edit_sub = Some(sub);
+                cx.notify();
+            }
+            crate::workspace::FrontmatterPropertyEditMode::StructuredYaml { line } => {
+                self.frontmatter_edit_key = None;
+                self.frontmatter_edit_input = None;
+                self.frontmatter_edit_sub = None;
+                if matches!(self.tabs[tab_idx].mode, ViewMode::View) {
+                    self.set_view_mode(ViewMode::Split, window, cx);
+                } else {
+                    self.ensure_active_editor_subscribed(window, cx);
+                }
+                if let Some(editor) = self.active_tab().and_then(|t| t.editor.clone()) {
+                    editor.update(cx, |st, cx| st.focus(window, cx));
+                }
+                self.set_status(
+                    format!(
+                        "Structured YAML `{key}` (line {line}) — edit directly in the YAML frontmatter pane"
+                    ),
+                    cx,
+                );
+            }
+        }
+    }
+
+    pub fn cancel_edit_frontmatter_property(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.frontmatter_edit_key = None;
+        self.frontmatter_edit_input = None;
+        self.frontmatter_edit_sub = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn submit_edit_frontmatter_property(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.frontmatter_edit_key.take() else {
+            return;
+        };
+        let val = self
+            .frontmatter_edit_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        self.frontmatter_edit_input = None;
+        self.frontmatter_edit_sub = None;
+        window.focus(&self.focus_handle, cx);
+
+        let Some(tab_idx) = self.active_tab_index else {
+            return;
+        };
+        let content = self.tabs[tab_idx].content.clone();
+        let (updated, _) =
+            crate::workspace::mutate_frontmatter(&content, &[(key.clone(), val)], &[]);
+        let opts = self.settings.dialect_options();
+        self.tabs[tab_idx].update_content_and_reparse_with_options(updated, opts);
+        self.tabs[tab_idx].sync_editor_value(window, cx);
+        if self.auto_save && self.tabs[tab_idx].path.is_some() {
+            self.schedule_autosave(cx);
+        }
+        self.refresh_vault_and_backlinks(cx);
+        self.set_status(format!("Updated property `{key}`"), cx);
     }
 
     pub fn submit_frontmatter_property(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2957,6 +3074,15 @@ impl VmdApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .frontmatter_edit_key
+            .as_deref()
+            .is_some_and(|k| k.eq_ignore_ascii_case(key))
+        {
+            self.frontmatter_edit_key = None;
+            self.frontmatter_edit_input = None;
+            self.frontmatter_edit_sub = None;
+        }
         let Some(tab_idx) = self.active_tab_index else {
             return;
         };
@@ -4621,6 +4747,10 @@ impl VmdApp {
         }
         if self.explorer_prompt.is_some() {
             self.cancel_explorer_prompt(window, cx);
+            return;
+        }
+        if self.frontmatter_edit_key.is_some() {
+            self.cancel_edit_frontmatter_property(window, cx);
             return;
         }
         if self.frontmatter_add_open {

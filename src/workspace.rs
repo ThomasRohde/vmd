@@ -233,14 +233,155 @@ pub fn mutate_section(
 // 2. YAML Frontmatter Surgical Mutations (Multi-Line YAML Preserving)
 // ============================================================================
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrontmatterPropertyEditMode {
+    /// Single-line scalar or flat list property that can be safely edited inline.
+    /// Carries the initial text to pre-fill in the inline input box.
+    Inline(String),
+    /// Multi-line nested YAML map, list of maps, or block scalar (e.g. `generated`,
+    /// `verified`, `sources`). Carries the 1-based line number of the key in the document.
+    StructuredYaml { line: usize },
+}
+
 #[derive(Debug, Clone)]
 struct RawFrontmatterEntry {
     key: String,
+    /// 1-based line number where this top-level key appears in the Markdown document.
+    start_line: usize,
     /// Exact original lines belonging to this top-level key (including multi-line
     /// YAML sequences, nested maps, or block scalars) without trailing newlines.
     raw_lines: Vec<String>,
     /// Compact display value for JSON/summary responses.
     display_value: String,
+}
+
+fn is_simple_yaml_block_list(raw_lines: &[String]) -> bool {
+    let Some(first) = raw_lines.first() else {
+        return false;
+    };
+    let inline_val = first
+        .split_once(':')
+        .map(|(_, v)| v.trim())
+        .unwrap_or_default();
+    if !inline_val.is_empty() {
+        return false;
+    }
+    let mut item_count = 0usize;
+    for line in &raw_lines[1..] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(item) = trimmed.strip_prefix("- ") else {
+            return false;
+        };
+        let item = item.trim();
+        // A list item like `- id: main-rs` is a list of nested maps, not a flat scalar list.
+        if item.contains(": ") || item.ends_with(':') {
+            return false;
+        }
+        item_count += 1;
+    }
+    item_count > 0
+}
+
+fn format_yaml_scalar_for_write(val_trimmed: &str) -> String {
+    if val_trimmed.is_empty() {
+        return String::new();
+    }
+    let already_quoted = (val_trimmed.starts_with('"') && val_trimmed.ends_with('"') && val_trimmed.len() >= 2)
+        || (val_trimmed.starts_with('\'') && val_trimmed.ends_with('\'') && val_trimmed.len() >= 2);
+    let is_flow_collection = (val_trimmed.starts_with('[') && val_trimmed.ends_with(']'))
+        || (val_trimmed.starts_with('{') && val_trimmed.ends_with('}'));
+    if already_quoted || is_flow_collection {
+        return val_trimmed.to_string();
+    }
+    let starts_special = val_trimmed.starts_with([
+        '#', '&', '*', '!', '|', '>', '%', '@', '`', '?', ',', '[', '{',
+    ]) || val_trimmed.starts_with("- ");
+    let needs_quotes = starts_special
+        || val_trimmed.contains(": ")
+        || val_trimmed.ends_with(':')
+        || val_trimmed.contains(" #");
+    if needs_quotes {
+        let escaped = val_trimmed.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        val_trimmed.to_string()
+    }
+}
+
+fn parse_flow_list_items(val_trimmed: &str) -> Option<Vec<String>> {
+    let inner = val_trimmed.strip_prefix('[')?.strip_suffix(']')?.trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let items: Vec<String> = inner
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Some(items)
+}
+
+/// Inspects how a frontmatter key should be edited in the interactive Properties card.
+pub fn inspect_frontmatter_property_edit_mode(
+    content: &str,
+    key: &str,
+) -> FrontmatterPropertyEditMode {
+    let (entries, _) = split_frontmatter_entries(content);
+    let Some(entry) = entries
+        .iter()
+        .find(|e| e.key.eq_ignore_ascii_case(key.trim()))
+    else {
+        return FrontmatterPropertyEditMode::Inline(String::new());
+    };
+
+    let significant_cont_lines = entry
+        .raw_lines
+        .iter()
+        .skip(1)
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('#')
+        })
+        .count();
+
+    if significant_cont_lines == 0 {
+        let inline_raw = entry
+            .raw_lines
+            .first()
+            .and_then(|l| l.split_once(':'))
+            .map(|(_, v)| v.trim())
+            .unwrap_or_default();
+        if matches!(inline_raw, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
+            return FrontmatterPropertyEditMode::StructuredYaml {
+                line: entry.start_line,
+            };
+        }
+        let unquoted = if (inline_raw.starts_with('"')
+            && inline_raw.ends_with('"')
+            && inline_raw.len() >= 2)
+            || (inline_raw.starts_with('\'')
+                && inline_raw.ends_with('\'')
+                && inline_raw.len() >= 2)
+        {
+            inline_raw[1..inline_raw.len() - 1]
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+        } else {
+            inline_raw.to_string()
+        };
+        return FrontmatterPropertyEditMode::Inline(unquoted);
+    }
+
+    if is_simple_yaml_block_list(&entry.raw_lines) {
+        return FrontmatterPropertyEditMode::Inline(entry.display_value.clone());
+    }
+
+    FrontmatterPropertyEditMode::StructuredYaml {
+        line: entry.start_line,
+    }
 }
 
 /// Parses and mutates top-of-file YAML frontmatter cleanly while preserving key order
@@ -259,16 +400,35 @@ pub fn mutate_frontmatter(
     for (k, v) in sets {
         let key_trimmed = k.trim().to_string();
         let val_trimmed = v.trim().to_string();
-        let rendered_line = format!("{key_trimmed}: {val_trimmed}");
+        let yaml_val = format_yaml_scalar_for_write(&val_trimmed);
+        let rendered_line = if yaml_val.is_empty() {
+            format!("{key_trimmed}:")
+        } else {
+            format!("{key_trimmed}: {yaml_val}")
+        };
         if let Some(existing) = entries
             .iter_mut()
             .find(|e| e.key.eq_ignore_ascii_case(&key_trimmed))
         {
-            existing.raw_lines = vec![rendered_line];
-            existing.display_value = val_trimmed;
+            if is_simple_yaml_block_list(&existing.raw_lines)
+                && let Some(items) = parse_flow_list_items(&val_trimmed)
+                && !items.is_empty()
+            {
+                let mut lines = Vec::with_capacity(items.len() + 1);
+                lines.push(format!("{}:", existing.key));
+                for item in &items {
+                    lines.push(format!("  - {}", format_yaml_scalar_for_write(item)));
+                }
+                existing.raw_lines = lines;
+                existing.display_value = format!("[{}]", items.join(", "));
+            } else {
+                existing.raw_lines = vec![rendered_line];
+                existing.display_value = val_trimmed;
+            }
         } else {
             entries.push(RawFrontmatterEntry {
                 key: key_trimmed,
+                start_line: 0,
                 raw_lines: vec![rendered_line],
                 display_value: val_trimmed,
             });
@@ -339,10 +499,12 @@ fn split_frontmatter_entries(content: &str) -> (Vec<RawFrontmatterEntry>, &str) 
     };
 
     let mut offset = 0usize;
+    let mut line_num = 1usize; // Line 1 is the opening `---`
     let mut entries: Vec<RawFrontmatterEntry> = Vec::new();
     let mut current_inline_val = String::new();
 
     for line in after_open.split_inclusive('\n') {
+        line_num += 1;
         let line_no_nl = line.trim_end_matches(['\r', '\n']);
         offset += line.len();
         if line_no_nl == "---" || line_no_nl == "..." {
@@ -368,6 +530,7 @@ fn split_frontmatter_entries(content: &str) -> (Vec<RawFrontmatterEntry>, &str) 
                 current_inline_val = v.to_string();
                 entries.push(RawFrontmatterEntry {
                     key: key.to_string(),
+                    start_line: line_num,
                     raw_lines: vec![line_no_nl.to_string()],
                     display_value: String::new(),
                 });
@@ -1341,5 +1504,65 @@ mod tests {
             set_task_state_in_content("SPEC.md", &added_task, 0, Some(true)).unwrap();
         assert!(item.checked);
         assert!(checked.contains("- [x] First task"));
+    }
+
+    #[test]
+    fn inspects_and_mutates_inline_and_structured_okf_frontmatter_safely() {
+        let src = "\
+---
+type: Architecture
+title: \"Cold-Open: Frame-1\"
+tags:
+  - performance
+  - startup
+status: stable
+generated:
+  by: machine:antigravity
+  at: 2026-12-06T12:11:00Z
+sources:
+  - id: main-rs
+    resource: https://github.com/ThomasRohde/vmd/blob/master/src/main.rs
+    title: VMD binary entry point
+---
+
+# Cold-Open
+";
+        assert_eq!(
+            inspect_frontmatter_property_edit_mode(src, "type"),
+            FrontmatterPropertyEditMode::Inline("Architecture".to_string())
+        );
+        assert_eq!(
+            inspect_frontmatter_property_edit_mode(src, "title"),
+            FrontmatterPropertyEditMode::Inline("Cold-Open: Frame-1".to_string())
+        );
+        assert_eq!(
+            inspect_frontmatter_property_edit_mode(src, "tags"),
+            FrontmatterPropertyEditMode::Inline("[performance, startup]".to_string())
+        );
+        assert_eq!(
+            inspect_frontmatter_property_edit_mode(src, "generated"),
+            FrontmatterPropertyEditMode::StructuredYaml { line: 8 }
+        );
+        assert_eq!(
+            inspect_frontmatter_property_edit_mode(src, "sources"),
+            FrontmatterPropertyEditMode::StructuredYaml { line: 11 }
+        );
+
+        // Editing a title with `: ` auto-quotes it safely, and editing a block-list preserves block style
+        // while leaving nested `generated` and `sources` untouched.
+        let (updated, _) = mutate_frontmatter(
+            src,
+            &[
+                ("title".to_string(), "VMD: Fast Cold-Open".to_string()),
+                ("tags".to_string(), "[performance, startup, gpui]".to_string()),
+                ("status".to_string(), "draft".to_string()),
+            ],
+            &[],
+        );
+        assert!(updated.contains("title: \"VMD: Fast Cold-Open\"\n"));
+        assert!(updated.contains("tags:\n  - performance\n  - startup\n  - gpui\n"));
+        assert!(updated.contains("status: draft\n"));
+        assert!(updated.contains("generated:\n  by: machine:antigravity\n  at: 2026-12-06T12:11:00Z\n"));
+        assert!(updated.contains("sources:\n  - id: main-rs\n"));
     }
 }

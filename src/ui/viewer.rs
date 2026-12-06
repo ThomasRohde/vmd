@@ -88,6 +88,7 @@ pub fn render_markdown_viewer(
             render_frontmatter(
                 app,
                 tab.parsed.frontmatter.as_ref(),
+                &tab.content,
                 tab.frontmatter_expanded,
                 palette,
                 cx,
@@ -1028,13 +1029,14 @@ fn render_okf_concept_card(
 fn render_frontmatter(
     app: &VmdApp,
     fm: Option<&Frontmatter>,
+    raw_content: &str,
     expanded: bool,
     palette: &VmdPalette,
     cx: &mut Context<VmdApp>,
 ) -> impl IntoElement {
     let entries: Vec<(String, String)> = fm.map(|f| f.entries.clone()).unwrap_or_default();
     let count = entries.len();
-    let show_body = expanded || app.frontmatter_add_open;
+    let show_body = expanded || app.frontmatter_add_open || app.frontmatter_edit_key.is_some();
 
     div()
         .w_full()
@@ -1123,49 +1125,163 @@ fn render_frontmatter(
                     .gap(px(5.))
                     .children(entries.into_iter().enumerate().map(|(pi, (k, v))| {
                         let key_for_rm = k.clone();
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.))
-                            .text_xs()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_baseline()
-                                    .gap(px(10.))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .w(px(120.))
-                                            .flex_shrink_0()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette.fg_muted)
-                                            .truncate()
-                                            .child(k),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_color(palette.fg)
-                                            .child(v),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(("fm-del-prop", pi))
-                                    .p(px(2.))
-                                    .rounded(px(3.))
-                                    .text_color(palette.fg_muted)
-                                    .cursor_pointer()
-                                    .tooltip(tip("Remove property"))
-                                    .hover(|s| s.bg(palette.hover_bg).text_color(palette.danger))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.delete_frontmatter_property(&key_for_rm, window, cx);
-                                    }))
-                                    .child(Icon::new(IconName::Close).size(px(10.))),
-                            )
+                        let key_for_edit = k.clone();
+                        let is_editing = app
+                            .frontmatter_edit_key
+                            .as_deref()
+                            .is_some_and(|ek| ek.eq_ignore_ascii_case(&k));
+                        let is_structured = matches!(
+                            crate::workspace::inspect_frontmatter_property_edit_mode(
+                                raw_content,
+                                &k
+                            ),
+                            crate::workspace::FrontmatterPropertyEditMode::StructuredYaml { .. }
+                        );
+
+                        if is_editing {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .py(px(2.))
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .w(px(120.))
+                                        .flex_shrink_0()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.accent)
+                                        .truncate()
+                                        .child(k),
+                                )
+                                .when_some(app.frontmatter_edit_input.as_ref(), |el, inp| {
+                                    el.child(div().flex_1().min_w_0().child(Input::new(inp)))
+                                })
+                                .child(
+                                    div()
+                                        .id(("fm-edit-save", pi))
+                                        .px(px(8.))
+                                        .py(px(4.))
+                                        .rounded(px(4.))
+                                        .bg(palette.accent)
+                                        .text_color(rgb(0xffffff))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .flex_shrink_0()
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_edit_frontmatter_property(window, cx);
+                                        }))
+                                        .child("Save"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("fm-edit-cancel", pi))
+                                        .px(px(6.))
+                                        .py(px(4.))
+                                        .rounded(px(4.))
+                                        .text_xs()
+                                        .text_color(palette.fg_muted)
+                                        .flex_shrink_0()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.cancel_edit_frontmatter_property(window, cx);
+                                        }))
+                                        .child("Cancel"),
+                                )
+                        } else {
+                            let tooltip_text = if is_structured {
+                                format!(
+                                    "Structured YAML — click to edit `{k}` in the editor pane"
+                                )
+                            } else {
+                                format!("Click to edit `{k}`")
+                            };
+                            div()
+                                .flex()
+                                .items_start()
+                                .justify_between()
+                                .gap(px(8.))
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .id(("fm-edit-row", pi))
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(10.))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px(px(4.))
+                                        .py(px(2.))
+                                        .mx(px(-4.))
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .tooltip(tip(tooltip_text))
+                                        .hover(|s| s.bg(palette.hover_bg))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.start_edit_frontmatter_property(
+                                                &key_for_edit,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(120.))
+                                                .flex_shrink_0()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.fg_muted)
+                                                .truncate()
+                                                .child(k),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .text_color(palette.fg)
+                                                .child(v),
+                                        )
+                                        .when(is_structured, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(3.))
+                                                    .border_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .text_size(px(10.))
+                                                    .text_color(palette.fg_muted)
+                                                    .child("YAML"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("fm-del-prop", pi))
+                                        .mt(px(1.))
+                                        .p(px(2.))
+                                        .rounded(px(3.))
+                                        .flex_shrink_0()
+                                        .text_color(palette.fg_muted)
+                                        .cursor_pointer()
+                                        .tooltip(tip("Remove property"))
+                                        .hover(|s| {
+                                            s.bg(palette.hover_bg).text_color(palette.danger)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.delete_frontmatter_property(
+                                                &key_for_rm,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(Icon::new(IconName::Close).size(px(10.))),
+                                )
+                        }
                     }))
                     .when(app.frontmatter_add_open, |el| {
                         el.child(
