@@ -64,9 +64,17 @@ impl ReviewStore {
     }
 
     pub fn save(&self) {
-        if let Some(path) = Self::storage_path() {
-            let _ = self.save_to(&path);
-        }
+        let _ = self.try_save();
+    }
+
+    pub fn try_save(&self) -> std::io::Result<()> {
+        let path = Self::storage_path().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "could not resolve VMD config directory for reviews.json",
+            )
+        })?;
+        self.save_to(&path)
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {

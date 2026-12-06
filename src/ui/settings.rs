@@ -334,6 +334,14 @@ const ALL_SETTINGS: &[SettingMeta] = &[
         description: "Pressing Esc hides VMD into the Windows System Tray (click the tray icon to restore instantly).",
     },
     SettingMeta {
+        id: "system.explorerContextMenu",
+        category: SettingsCategory::WindowAndSystem,
+        common: true,
+        prefix: "Windows Explorer",
+        title: "Global \"Open in VMD\" Folder & File Context Menu",
+        description: "Adds \"Open in VMD\" to the Windows Explorer right-click menu for folders, folder backgrounds, drives, and files (per-user HKCU, zero UAC). On Windows 11, appears under \"Show more options\" or directly via Shift+Right-Click.",
+    },
+    SettingMeta {
         id: "explorer.markdownOnly",
         category: SettingsCategory::WindowAndSystem,
         common: false,
@@ -374,11 +382,21 @@ pub fn render_settings_surface(
 
     let modified_count = count_modified(&current, &defaults);
     let visible_count = visible.len();
+    let explorer_context_menu_enabled = app.explorer_context_menu_enabled;
     let setting_rows: Vec<AnyElement> = visible
         .into_iter()
         .enumerate()
         .map(|(row_idx, meta)| {
-            render_setting_row(row_idx, meta, &current, &defaults, palette, cx).into_any_element()
+            render_setting_row(
+                row_idx,
+                meta,
+                &current,
+                &defaults,
+                explorer_context_menu_enabled,
+                palette,
+                cx,
+            )
+            .into_any_element()
         })
         .collect();
     let settings_path_hint = VmdSettings::storage_path()
@@ -845,11 +863,13 @@ fn render_update_status_card(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_setting_row(
     row_idx: usize,
     meta: &SettingMeta,
     s: &VmdSettings,
     d: &VmdSettings,
+    explorer_context_menu_enabled: bool,
     palette: &VmdPalette,
     cx: &mut Context<VmdApp>,
 ) -> impl IntoElement {
@@ -1354,6 +1374,19 @@ fn render_setting_row(
             )
             .into_any_element(),
             |s| s.esc_minimizes_to_tray = VmdSettings::default().esc_minimizes_to_tray,
+        ),
+        "system.explorerContextMenu" => (
+            false,
+            bool_toggle(
+                meta.id,
+                explorer_context_menu_enabled,
+                palette,
+                cx.listener(|this, _, _window, cx| {
+                    this.toggle_explorer_context_menu(cx);
+                }),
+            )
+            .into_any_element(),
+            |_| {},
         ),
         _ => (
             s.explorer_markdown_only != d.explorer_markdown_only,

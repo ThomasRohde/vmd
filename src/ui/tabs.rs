@@ -97,6 +97,20 @@ pub fn render_tab_bar(
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select_tab(idx, window, cx);
                             }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_tab_context_menu(idx, ev.position, cx);
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_tab(idx, window, cx);
+                                }),
+                            )
                             .child(
                                 Icon::new(IconName::FileText)
                                     .size(px(13.))
@@ -628,4 +642,278 @@ fn render_mode_switcher(
                 ViewMode::Edit => el.tooltip(tip_action("Raw Markdown Editor", ModeEdit)),
             }
         }))
+}
+
+/// VS Code-style right-click context menu for open document tabs.
+pub fn render_tab_context_menu(
+    app: &VmdApp,
+    palette: &VmdPalette,
+    viewport: Size<Pixels>,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let Some(menu) = app.tab_context_menu else {
+        return div().into_any_element();
+    };
+    let idx = menu.tab_index;
+    let Some(tab) = app.tabs.get(idx) else {
+        return div().into_any_element();
+    };
+
+    let tab_count = app.tabs.len();
+    let is_active = app.active_tab_index == Some(idx);
+    let has_path = tab.path.is_some();
+    let has_others = tab_count > 1;
+    let has_right = idx + 1 < tab_count;
+    let has_saved_tabs = app.tabs.iter().any(|t| !t.is_dirty());
+
+    let menu_width = 240.0_f32;
+    let est_height = 365.0_f32;
+    let max_x = (f32::from(viewport.width) - menu_width - 8.0).max(8.0);
+    let max_y = (f32::from(viewport.height) - est_height - 8.0).max(8.0);
+    let left = f32::from(menu.position.x).clamp(8.0, max_x);
+    let top = f32::from(menu.position.y).clamp(8.0, max_y);
+
+    let sep = |palette: &VmdPalette| {
+        div()
+            .my(px(4.))
+            .mx(px(8.))
+            .h(px(1.))
+            .bg(palette.border_subtle)
+    };
+
+    div()
+        .id("tab-context-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.close_tab_context_menu(cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
+                this.close_tab_context_menu(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("tab-context-menu-card")
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(menu_width))
+                .py(px(4.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.sidebar_bg)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                // Group 1: Tab close operations
+                .child(tab_menu_item(
+                    "tab-ctx-close",
+                    IconName::Close,
+                    "Close",
+                    is_active.then_some("Ctrl+W"),
+                    true,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_tab(idx, window, cx);
+                    }),
+                ))
+                .child(tab_menu_item(
+                    "tab-ctx-close-others",
+                    IconName::Close,
+                    "Close Others",
+                    None,
+                    has_others,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_other_tabs(idx, window, cx);
+                    }),
+                ))
+                .child(tab_menu_item(
+                    "tab-ctx-close-right",
+                    IconName::ChevronRight,
+                    "Close to the Right",
+                    None,
+                    has_right,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_tabs_to_right(idx, window, cx);
+                    }),
+                ))
+                .child(tab_menu_item(
+                    "tab-ctx-close-saved",
+                    IconName::Check,
+                    "Close Saved",
+                    None,
+                    has_saved_tabs,
+                    palette,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_saved_tabs(window, cx);
+                    }),
+                ))
+                .child(tab_menu_item(
+                    "tab-ctx-close-all",
+                    IconName::Close,
+                    "Close All",
+                    None,
+                    tab_count > 0,
+                    palette,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_all_tabs(window, cx);
+                    }),
+                ))
+                .child(sep(palette))
+                // Group 2: Path, Explorer & Agent actions
+                .child(tab_menu_item(
+                    "tab-ctx-copy-path",
+                    IconName::Copy,
+                    "Copy Path",
+                    None,
+                    has_path,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        this.copy_tab_path(idx, false, cx);
+                    }),
+                ))
+                .child(tab_menu_item(
+                    "tab-ctx-copy-rel-path",
+                    IconName::Copy,
+                    "Copy Relative Path",
+                    None,
+                    has_path,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        this.copy_tab_path(idx, true, cx);
+                    }),
+                ))
+                .child(tab_menu_item(
+                    "tab-ctx-copy-agent",
+                    IconName::FileText,
+                    "Copy @Context for Agent",
+                    is_active.then_some("Ctrl+Shift+C"),
+                    true,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        this.copy_tab_agent_context(idx, cx);
+                    }),
+                ))
+                .child(tab_menu_item(
+                    "tab-ctx-reveal-explorer",
+                    IconName::ExternalLink,
+                    "Reveal in File Explorer",
+                    None,
+                    has_path,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        this.reveal_tab_in_file_explorer(idx, cx);
+                    }),
+                ))
+                .child(tab_menu_item(
+                    "tab-ctx-reveal-sidebar",
+                    IconName::FolderOpen,
+                    "Reveal in Sidebar Explorer",
+                    None,
+                    has_path,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        this.reveal_tab_in_sidebar(idx, window, cx);
+                    }),
+                ))
+                .child(sep(palette))
+                // Group 3: Document actions
+                .child(tab_menu_item(
+                    "tab-ctx-save",
+                    IconName::Check,
+                    "Save",
+                    is_active.then_some("Ctrl+S"),
+                    true,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        this.save_tab_at(idx, window, cx);
+                    }),
+                ))
+                .child(tab_menu_item(
+                    "tab-ctx-reload",
+                    IconName::RefreshCw,
+                    "Reload from Disk",
+                    None,
+                    has_path,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        this.reload_tab_at(idx, window, cx);
+                    }),
+                )),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tab_menu_item(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    enabled: bool,
+    palette: &VmdPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .mx(px(4.))
+        .px(px(8.))
+        .h(px(26.))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .text_xs()
+        .when(enabled, |el| {
+            el.text_color(palette.fg)
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.accent).text_color(rgb(0xffffff)))
+                .on_click(on_click)
+        })
+        .when(!enabled, |el| {
+            el.text_color(palette.fg_muted)
+                .opacity(0.45)
+                .cursor_default()
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_w_0()
+                .child(Icon::new(icon).size(px(12.)))
+                .child(div().truncate().child(label)),
+        )
+        .when_some(shortcut, |el, sc| {
+            el.child(
+                div()
+                    .text_size(px(10.))
+                    .opacity(0.75)
+                    .flex_shrink_0()
+                    .child(sc),
+            )
+        })
 }

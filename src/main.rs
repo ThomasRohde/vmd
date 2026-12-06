@@ -10,6 +10,7 @@ mod dialects;
 mod ipc;
 mod markdown;
 mod mcp;
+mod shell_menu;
 mod state;
 mod tray;
 mod ui;

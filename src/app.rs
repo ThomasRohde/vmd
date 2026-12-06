@@ -32,7 +32,9 @@ use crate::ui::palette::{PaletteActionKind, PaletteMode, build_palette_items, re
 use crate::ui::settings::render_settings_surface;
 use crate::ui::sidebar::{render_activity_bar, render_sidebar};
 use crate::ui::status_bar::render_status_bar;
-use crate::ui::tabs::{render_breadcrumb_bar, render_conflict_banner, render_tab_bar};
+use crate::ui::tabs::{
+    render_breadcrumb_bar, render_conflict_banner, render_tab_bar, render_tab_context_menu,
+};
 use crate::ui::viewer::{
     render_create_note_banner, render_find_bar, render_lightbox_modal, render_markdown_viewer,
     render_welcome_surface,
@@ -107,6 +109,12 @@ pub struct ReviewDraftTarget {
     pub excerpt: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct TabContextMenuState {
+    pub tab_index: usize,
+    pub position: Point<Pixels>,
+}
+
 #[derive(Debug, Clone)]
 pub enum LightboxContent {
     Diagram {
@@ -176,6 +184,9 @@ pub struct VmdApp {
     // Full-window Diagram / Image Lightbox
     pub lightbox: Option<LightboxContent>,
 
+    // Tab Bar Right-Click Context Menu
+    pub tab_context_menu: Option<TabContextMenuState>,
+
     // Obsidian Vault Index, Backlinks & Unresolved Wikilink Confirmation
     pub vault_index: Option<VaultIndex>,
     pub active_backlinks: Vec<BacklinkEntry>,
@@ -184,6 +195,7 @@ pub struct VmdApp {
     // VS Code-style Auto-Updater State
     pub update_state: UpdateState,
     _update_scheduler_task: Option<Task<()>>,
+    pub explorer_context_menu_enabled: bool,
 
     // Sidecar Runtime State
     pub dark_mode: bool,
@@ -282,11 +294,13 @@ impl VmdApp {
             review_input: None,
             review_input_sub: None,
             lightbox: None,
+            tab_context_menu: None,
             vault_index: None,
             active_backlinks: Vec::new(),
             pending_create_note: None,
             update_state: UpdateState::Idle,
             _update_scheduler_task: None,
+            explorer_context_menu_enabled: false,
             dark_mode: effective_dark,
             auto_save,
             follow_agent,
@@ -1052,12 +1066,15 @@ impl VmdApp {
 
     pub fn open_folder_path(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         let norm = normalize_path(&folder);
+        self.settings_open = false;
+        self.tab_context_menu = None;
         self.explorer.set_root(norm.clone(), true);
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Explorer;
         self.history.record_folder(&norm);
         self.persist_history_async(cx);
         self.persist_session_async(None, cx);
+        self.refresh_vault_and_backlinks(cx);
         self.status_message = None;
         cx.notify();
     }
@@ -1095,6 +1112,7 @@ impl VmdApp {
     }
 
     pub fn select_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
         if idx < self.tabs.len() {
             self.settings_open = false;
             self.review_draft = None;
@@ -1111,12 +1129,35 @@ impl VmdApp {
                 self.recompute_find_matches(cx);
             }
             self.queue_diagrams_for_active_tab(cx);
+            self.refresh_vault_and_backlinks(cx);
             self.persist_session_async(Some(window), cx);
             cx.notify();
         }
     }
 
+    pub fn open_tab_context_menu(
+        &mut self,
+        tab_index: usize,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if tab_index < self.tabs.len() {
+            self.tab_context_menu = Some(TabContextMenuState {
+                tab_index,
+                position,
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn close_tab_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.tab_context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
         if idx >= self.tabs.len() {
             return;
         }
@@ -1138,6 +1179,162 @@ impl VmdApp {
             }
             self.queue_diagrams_for_active_tab(cx);
         }
+        if self.find_open {
+            self.recompute_find_matches(cx);
+        }
+        self.refresh_vault_and_backlinks(cx);
+        self.persist_session_async(Some(window), cx);
+        cx.notify();
+    }
+
+    pub fn close_other_tabs(&mut self, keep_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        if keep_idx >= self.tabs.len() || self.tabs.len() <= 1 {
+            return;
+        }
+        let kept = self.tabs.swap_remove(keep_idx);
+        self.tabs.clear();
+        self.tabs.push(kept);
+        self.active_tab_index = Some(0);
+        self.review_draft = None;
+        self.finalize_tab_bulk_close(window, cx);
+    }
+
+    pub fn close_tabs_to_right(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        if idx + 1 >= self.tabs.len() {
+            return;
+        }
+        self.tabs.truncate(idx + 1);
+        self.active_tab_index =
+            recompute_active_index_after_truncate(self.active_tab_index, self.tabs.len());
+        self.review_draft = None;
+        self.finalize_tab_bulk_close(window, cx);
+    }
+
+    pub fn close_saved_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        let dirty_flags: Vec<bool> = self.tabs.iter().map(|t| t.is_dirty()).collect();
+        let next_active = recompute_active_index_after_filter(&dirty_flags, self.active_tab_index);
+        let before = self.tabs.len();
+        let mut keep_iter = dirty_flags.into_iter();
+        self.tabs.retain(|_| keep_iter.next().unwrap_or(false));
+        if self.tabs.len() == before {
+            self.set_status("No saved tabs to close", cx);
+            return;
+        }
+        self.active_tab_index = next_active;
+        self.review_draft = None;
+        self.finalize_tab_bulk_close(window, cx);
+    }
+
+    pub fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        if self.tabs.is_empty() {
+            return;
+        }
+        self.tabs.clear();
+        self.active_tab_index = None;
+        self.review_draft = None;
+        self.finalize_tab_bulk_close(window, cx);
+    }
+
+    fn finalize_tab_bulk_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_synced_editor_scroll_y = None;
+        let needs_editor = self
+            .active_tab()
+            .is_some_and(|t| matches!(t.mode, ViewMode::Edit | ViewMode::Split));
+        if needs_editor {
+            self.ensure_active_editor_subscribed(window, cx);
+        }
+        if self.find_open {
+            self.recompute_find_matches(cx);
+        }
+        self.queue_diagrams_for_active_tab(cx);
+        self.refresh_vault_and_backlinks(cx);
+        self.persist_session_async(Some(window), cx);
+        cx.notify();
+    }
+
+    pub fn copy_tab_path(&mut self, tab_idx: usize, relative: bool, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        let Some(path) = self.tabs.get(tab_idx).and_then(|t| t.path.clone()) else {
+            self.set_status("Tab is not saved on disk yet", cx);
+            return;
+        };
+        let text = if relative {
+            if let Some(root) = &self.explorer.root
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                rel.to_string_lossy().replace('\\', "/")
+            } else {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.to_string_lossy().to_string())
+            }
+        } else {
+            path.to_string_lossy().to_string()
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        self.set_status(
+            if relative {
+                format!("Copied relative path: {text}")
+            } else {
+                format!("Copied path: {text}")
+            },
+            cx,
+        );
+    }
+
+    pub fn reveal_tab_in_file_explorer(&mut self, tab_idx: usize, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        let Some(path) = self.tabs.get(tab_idx).and_then(|t| t.path.clone()) else {
+            self.set_status("Tab is not saved on disk yet", cx);
+            return;
+        };
+        #[cfg(windows)]
+        {
+            let select_arg = format!("/select,{}", path.display());
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(select_arg)
+                .spawn();
+            self.set_status(format!("Revealed {} in File Explorer", path.display()), cx);
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(parent) = path.parent() {
+                open_external_uri(&parent.to_string_lossy());
+            }
+            self.set_status(format!("Revealed {}", path.display()), cx);
+        }
+    }
+
+    pub fn reveal_tab_in_sidebar(
+        &mut self,
+        tab_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_context_menu = None;
+        let Some(path) = self.tabs.get(tab_idx).and_then(|t| t.path.clone()) else {
+            self.set_status("Tab is not saved on disk yet", cx);
+            return;
+        };
+        let inside_root = self
+            .explorer
+            .root
+            .as_ref()
+            .is_some_and(|root| path.starts_with(root));
+        if !inside_root
+            && let Some(parent) = path.parent()
+        {
+            self.explorer.set_root(parent.to_path_buf(), true);
+        } else {
+            self.explorer.ensure_loaded();
+        }
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Explorer;
+        self.explorer.reveal_path(&path);
         self.persist_session_async(Some(window), cx);
         cx.notify();
     }
@@ -1347,7 +1544,14 @@ impl VmdApp {
     }
 
     pub fn copy_active_doc_agent_context(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
+        if let Some(idx) = self.active_tab_index {
+            self.copy_tab_agent_context(idx, cx);
+        }
+    }
+
+    pub fn copy_tab_agent_context(&mut self, tab_idx: usize, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        let Some(tab) = self.tabs.get(tab_idx) else {
             return;
         };
         let file_label = tab
@@ -2223,6 +2427,10 @@ impl VmdApp {
 
     pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.explorer_context_menu_enabled =
+                crate::shell_menu::is_explorer_context_menu_registered();
+        }
         if self.settings_open && self.settings_search.is_none() {
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
@@ -2297,6 +2505,39 @@ impl VmdApp {
         self.set_status("Settings reset to defaults", cx);
     }
 
+    pub fn toggle_explorer_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.explorer_context_menu_enabled {
+            match crate::shell_menu::unregister_explorer_context_menu() {
+                Ok(()) => {
+                    self.explorer_context_menu_enabled = false;
+                    self.set_status(
+                        "Removed \"Open in VMD\" from Windows Explorer context menu",
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    self.set_status(format!("Failed to remove context menu: {err}"), cx);
+                }
+            }
+        } else {
+            match crate::shell_menu::register_explorer_context_menu(None) {
+                Ok(exe) => {
+                    self.explorer_context_menu_enabled = true;
+                    self.set_status(
+                        format!(
+                            "Registered \"Open in VMD\" in Windows Explorer ({})",
+                            exe.display()
+                        ),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    self.set_status(format!("Failed to register context menu: {err}"), cx);
+                }
+            }
+        }
+    }
+
     pub fn open_settings_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.save();
         if let Some(path) = VmdSettings::storage_path() {
@@ -2326,9 +2567,13 @@ impl VmdApp {
     }
 
     pub fn save_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab_idx) = self.active_tab_index else {
-            return;
-        };
+        if let Some(tab_idx) = self.active_tab_index {
+            self.save_tab_at(tab_idx, window, cx);
+        }
+    }
+
+    pub fn save_tab_at(&mut self, tab_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
         let Some(tab) = self.tabs.get(tab_idx) else {
             return;
         };
@@ -2392,9 +2637,13 @@ impl VmdApp {
     }
 
     pub fn reload_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab_idx) = self.active_tab_index else {
-            return;
-        };
+        if let Some(tab_idx) = self.active_tab_index {
+            self.reload_tab_at(tab_idx, window, cx);
+        }
+    }
+
+    pub fn reload_tab_at(&mut self, tab_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
         let Some(path) = self.tabs.get(tab_idx).and_then(|t| t.path.clone()) else {
             return;
         };
@@ -2405,7 +2654,9 @@ impl VmdApp {
                     tab.apply_external_disk_content(content, stamp);
                     tab.sync_editor_value(window, cx);
                 }
-                self.queue_diagrams_for_active_tab(cx);
+                if self.active_tab_index == Some(tab_idx) {
+                    self.queue_diagrams_for_active_tab(cx);
+                }
                 self.set_status("Reloaded from disk", cx);
             }
             Err(err) => {
@@ -3007,6 +3258,10 @@ impl VmdApp {
     }
 
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_context_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.lightbox.is_some() {
             self.lightbox = None;
             cx.notify();
@@ -3481,6 +3736,8 @@ impl Render for VmdApp {
 
         let show_palette = self.palette_mode.is_some();
         let show_lightbox = self.lightbox.is_some();
+        let show_tab_menu = self.tab_context_menu.is_some();
+        let viewport = window.viewport_size();
 
         div()
             .id("vmd-root")
@@ -3546,6 +3803,9 @@ impl Render for VmdApp {
             .when(show_lightbox, |el| {
                 el.child(render_lightbox_modal(self, &palette, cx))
             })
+            .when(show_tab_menu, |el| {
+                el.child(render_tab_context_menu(self, &palette, viewport, cx))
+            })
     }
 }
 
@@ -3602,4 +3862,62 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-q", QuitApp, None),
         KeyBinding::new("cmd-q", QuitApp, None),
     ]);
+}
+
+fn recompute_active_index_after_truncate(active: Option<usize>, new_len: usize) -> Option<usize> {
+    if new_len == 0 {
+        None
+    } else {
+        active.map(|a| a.min(new_len - 1)).or(Some(new_len - 1))
+    }
+}
+
+fn recompute_active_index_after_filter(keep_mask: &[bool], active: Option<usize>) -> Option<usize> {
+    let remaining = keep_mask.iter().filter(|&&k| k).count();
+    if remaining == 0 {
+        return None;
+    }
+    if let Some(a) = active
+        && a < keep_mask.len()
+    {
+        if keep_mask[a] {
+            let new_idx = keep_mask[..a].iter().filter(|&&k| k).count();
+            return Some(new_idx);
+        }
+        // If the active tab itself was closed, keep the nearest surviving tab to its left/right
+        let left_kept = keep_mask[..a].iter().filter(|&&k| k).count();
+        return Some(left_kept.min(remaining - 1));
+    }
+    Some(0)
+}
+
+#[cfg(test)]
+mod tab_bulk_close_tests {
+    use super::{recompute_active_index_after_filter, recompute_active_index_after_truncate};
+
+    #[test]
+    fn truncate_clamps_active_index() {
+        assert_eq!(recompute_active_index_after_truncate(Some(4), 2), Some(1));
+        assert_eq!(recompute_active_index_after_truncate(Some(1), 3), Some(1));
+        assert_eq!(recompute_active_index_after_truncate(Some(0), 0), None);
+    }
+
+    #[test]
+    fn filter_keeps_active_tab_or_falls_back_cleanly() {
+        // Tabs [clean, dirty, clean, dirty], active=3 -> kept [dirty, dirty], new active=1
+        assert_eq!(
+            recompute_active_index_after_filter(&[false, true, false, true], Some(3)),
+            Some(1)
+        );
+        // Tabs [clean, dirty, clean], active=0 (closed) -> kept [dirty], new active=0
+        assert_eq!(
+            recompute_active_index_after_filter(&[false, true, false], Some(0)),
+            Some(0)
+        );
+        // All closed -> None
+        assert_eq!(
+            recompute_active_index_after_filter(&[false, false], Some(1)),
+            None
+        );
+    }
 }

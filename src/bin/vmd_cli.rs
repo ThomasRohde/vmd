@@ -42,6 +42,7 @@ fn is_headless_cli(args: &[String]) -> bool {
             | "history"
             | "settings"
             | "update"
+            | "context-menu"
     ) {
         return true;
     }

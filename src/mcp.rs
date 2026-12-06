@@ -27,6 +27,7 @@ enum FramingMode {
 
 /// Runs the blocking MCP JSON-RPC 2.0 server over stdin/stdout.
 pub fn run_mcp_stdio_server() -> i32 {
+    disable_stdio_handle_inheritance();
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
@@ -396,17 +397,35 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
                 .get("operation")
                 .and_then(Value::as_str)
                 .unwrap_or("replace");
-            let body = args
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            let content_opt = args.get("content").and_then(Value::as_str);
 
             let op = match op_str {
-                "replace" => SectionWriteOp::Replace(body),
-                "append" => SectionWriteOp::Append(body),
-                "prepend" => SectionWriteOp::Prepend(body),
-                "insert_after" => SectionWriteOp::InsertAfter(body),
+                "replace" => {
+                    let Some(body) = content_opt else {
+                        return tool_err("missing required parameter `content` for operation `replace`");
+                    };
+                    SectionWriteOp::Replace(body.to_string())
+                }
+                "append" => {
+                    let Some(body) = content_opt else {
+                        return tool_err("missing required parameter `content` for operation `append`");
+                    };
+                    SectionWriteOp::Append(body.to_string())
+                }
+                "prepend" => {
+                    let Some(body) = content_opt else {
+                        return tool_err("missing required parameter `content` for operation `prepend`");
+                    };
+                    SectionWriteOp::Prepend(body.to_string())
+                }
+                "insert_after" => {
+                    let Some(body) = content_opt else {
+                        return tool_err(
+                            "missing required parameter `content` for operation `insert_after`",
+                        );
+                    };
+                    SectionWriteOp::InsertAfter(body.to_string())
+                }
                 "delete" => SectionWriteOp::Delete,
                 other => {
                     return tool_err(format!(
@@ -632,7 +651,9 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
             } else {
                 return tool_err("provide `id` or `all: true`");
             };
-            store.save();
+            if let Err(err) = store.try_save() {
+                return tool_err(format!("failed to persist reviews.json: {err}"));
+            }
             let _ = try_send_ipc(&IpcRequest::ReloadReviews, false);
             tool_ok(json!({
                 "resolved_count": resolved_count,
@@ -644,6 +665,39 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
     }
 }
 
+/// Clears `HANDLE_FLAG_INHERIT` on this process's stdin/stdout/stderr handles on Windows so
+/// detached child processes (like the VMD GUI spawned by `vmd_present`) never inherit the
+/// MCP host's JSON-RPC pipes and block EOF after `vmd mcp` exits.
+#[cfg(windows)]
+fn disable_stdio_handle_inheritance() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
+        fn SetHandleInformation(
+            hObject: *mut std::ffi::c_void,
+            dwMask: u32,
+            dwFlags: u32,
+        ) -> i32;
+    }
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        unsafe {
+            let h = GetStdHandle(id);
+            if !h.is_null() && (h as isize) != INVALID_HANDLE_VALUE {
+                let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn disable_stdio_handle_inheritance() {}
+
 pub fn spawn_detached_gui(
     target: &Path,
     section: Option<&str>,
@@ -651,10 +705,14 @@ pub fn spawn_detached_gui(
     mode: Option<ViewMode>,
     follow_agent: Option<bool>,
 ) -> io::Result<()> {
+    disable_stdio_handle_inheritance();
     let current_exe = std::env::current_exe()?;
     let gui_exe = resolve_gui_executable(&current_exe);
 
     let mut cmd = std::process::Command::new(gui_exe);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     cmd.arg("--new-window");
     cmd.arg(target);
     if let Some(sec) = section {
@@ -925,5 +983,18 @@ mod tests {
         let list_resp = handle_rpc_value(&list_req).unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 13);
+
+        // Guard: vmd_write_section replace without `content` must return isError: true
+        let call_req = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "vmd_write_section",
+                "arguments": { "path": "nonexistent.md", "heading": "Beta", "operation": "replace" }
+            }
+        });
+        let call_resp = handle_rpc_value(&call_req).unwrap();
+        assert_eq!(call_resp["result"]["isError"], true);
     }
 }

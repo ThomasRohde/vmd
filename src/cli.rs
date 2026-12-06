@@ -116,6 +116,7 @@ pub fn handle_cli_args(args: &[String]) -> CliOutcome {
             | "history"
             | "settings"
             | "update"
+            | "context-menu"
     );
 
     if is_cli_subcommand {
@@ -229,7 +230,9 @@ pub fn handle_cli_args(args: &[String]) -> CliOutcome {
                 return CliOutcome::Exit(2);
             }
             positional => {
-                let path = PathBuf::from(positional);
+                // Sanitize trailing quote caused by Windows Explorer passing `"C:\"` for drive roots.
+                let cleaned = sanitize_explorer_path_arg(positional);
+                let path = PathBuf::from(&cleaned);
                 if path.is_dir() {
                     folder = Some(path);
                 } else {
@@ -315,6 +318,7 @@ fn run_subcommand(cmd: &str, args: &[String]) -> i32 {
         "history" => cmd_history(args),
         "settings" => cmd_settings(args),
         "update" => cmd_update(args),
+        "context-menu" => cmd_context_menu(args),
         _ => {
             eprintln!("error: unknown command `{cmd}`");
             2
@@ -432,6 +436,16 @@ pub fn heading_slug(text: &str) -> String {
 
 fn cmd_mcp_config(args: &[String]) -> i32 {
     let client = flag_value(args, "--client").unwrap_or("antigravity");
+    let valid = matches!(
+        client.to_ascii_lowercase().as_str(),
+        "antigravity" | "claude" | "cursor" | "vscode"
+    );
+    if !valid {
+        eprintln!(
+            "error: unknown --client `{client}` (expected: antigravity, claude, cursor, vscode)"
+        );
+        return 2;
+    }
     println!("{}", crate::mcp::mcp_config_snippet(client));
     0
 }
@@ -633,7 +647,10 @@ fn cmd_review(args: &[String]) -> i32 {
     }
 
     if mutated {
-        store.save();
+        if let Err(err) = store.try_save() {
+            eprintln!("error: failed to save review comments: {err}");
+            return 1;
+        }
         let _ = try_send_ipc(&IpcRequest::ReloadReviews, false);
     }
 
@@ -1617,7 +1634,11 @@ pub fn validate_document(
                 continue;
             }
             if let Some(dir) = base_dir {
-                let clean = url.split(['#', '?']).next().unwrap_or("");
+                let (file_part, anchor_part) = match url.split_once('#') {
+                    Some((f, a)) => (f, Some(a)),
+                    None => (url, None),
+                };
+                let clean = file_part.split('?').next().unwrap_or("");
                 if !clean.is_empty() {
                     let target_path = dir.join(clean);
                     if !target_path.exists() {
@@ -1628,6 +1649,31 @@ pub fn validate_document(
                             code: "broken-link",
                             message: format!("relative target `{clean}` does not exist"),
                         });
+                    } else if let Some(anchor) = anchor_part
+                        && target_path.is_file()
+                        && crate::state::explorer::is_markdown_path(&target_path)
+                    {
+                        let target_slug = heading_slug(anchor);
+                        if !target_slug.is_empty()
+                            && let Ok(target_src) = std::fs::read_to_string(&target_path)
+                        {
+                            let target_doc = parse_markdown(&target_src);
+                            let has_heading = target_doc
+                                .headings
+                                .iter()
+                                .any(|h| heading_slug(&h.text) == target_slug);
+                            if !has_heading {
+                                issues.push(ValidationIssue {
+                                    file: file_label.to_string(),
+                                    line: link.line,
+                                    severity: "error",
+                                    code: "broken-anchor",
+                                    message: format!(
+                                        "anchor `#{anchor}` not found in target `{clean}`"
+                                    ),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -1671,10 +1717,40 @@ fn collect_inline_math_spans(
     content: &str,
     out: &mut Vec<(usize, String)>,
 ) {
+    fn scan_unparsed_tex_dollars(text: &str, line: usize, out: &mut Vec<(usize, String)>) {
+        // Catch malformed inline `$...$` expressions (like `$\frac{1}{$`) that pulldown-cmark
+        // leaves as plain text due to unbalanced braces/delimiters, without false positives on currency.
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
+                // Skip `$$`
+                if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                    i += 2;
+                    continue;
+                }
+                let start = i + 1;
+                if let Some(rel_end) = text[start..].find('$') {
+                    let candidate = &text[start..start + rel_end];
+                    // Only treat as intended LaTeX if it contains a TeX command backslash or braces
+                    if !candidate.contains('\n')
+                        && (candidate.contains('\\') || candidate.contains('{'))
+                    {
+                        out.push((line, candidate.to_string()));
+                    }
+                    i = start + rel_end + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
     fn walk_inlines(inlines: &[Inline], line: usize, out: &mut Vec<(usize, String)>) {
         for inline in inlines {
             match inline {
                 Inline::Math(tex) => out.push((line, tex.clone())),
+                Inline::Text(text) => scan_unparsed_tex_dollars(text, line, out),
                 Inline::Strong(c)
                 | Inline::Emphasis(c)
                 | Inline::Strikethrough(c)
@@ -2669,6 +2745,117 @@ fn cmd_update(args: &[String]) -> i32 {
     }
 }
 
+fn sanitize_explorer_path_arg(raw: &str) -> String {
+    // When Windows Explorer invokes `"vmd.exe" "%V"` on a drive root like `C:\`,
+    // the trailing backslash before the quote is parsed as a literal `"` (`C:"`).
+    let bytes = raw.as_bytes();
+    if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'"' {
+        return format!("{}:\\", raw.chars().next().unwrap());
+    }
+    raw.trim_end_matches('"').to_string()
+}
+
+fn cmd_context_menu(args: &[String]) -> i32 {
+    let json = has_flag(args, "--json");
+    let explicit_exe = flag_value(args, "--exe").map(PathBuf::from);
+    let pos = positional_args(args, &["--exe"]);
+    let action = pos
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "status".to_string());
+
+    match action.as_str() {
+        "status" => {
+            let st = crate::shell_menu::explorer_context_menu_status();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else if !st.supported {
+                println!("{}", st.windows_11_note);
+            } else if st.registered {
+                println!(
+                    "Windows Explorer context menu: REGISTERED\n  Label:   {}\n  Command: {}\n  Note:    {}",
+                    st.label.as_deref().unwrap_or(crate::shell_menu::CONTEXT_MENU_LABEL),
+                    st.command.as_deref().unwrap_or(""),
+                    st.windows_11_note
+                );
+            } else {
+                println!(
+                    "Windows Explorer context menu: NOT REGISTERED\n  Run `vmd context-menu install` to add \"Open in VMD\" for folders and files."
+                );
+            }
+            0
+        }
+        "install" | "register" | "enable" => {
+            match crate::shell_menu::register_explorer_context_menu(explicit_exe.as_deref()) {
+                Ok(exe) => {
+                    let st = crate::shell_menu::explorer_context_menu_status();
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "action": "install",
+                                "exe": exe,
+                                "status": st
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "Registered \"Open in VMD\" in Windows Explorer for folders, folder backgrounds, drives, and files.\n  Target: {}\n  Note:   {}",
+                            exe.display(),
+                            st.windows_11_note
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    if json {
+                        println!("{}", serde_json::json!({ "error": e }));
+                    } else {
+                        eprintln!("error: {e}");
+                    }
+                    1
+                }
+            }
+        }
+        "uninstall" | "unregister" | "remove" | "disable" => {
+            match crate::shell_menu::unregister_explorer_context_menu() {
+                Ok(()) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "action": "uninstall",
+                                "registered": false
+                            })
+                        );
+                    } else {
+                        println!("Removed \"Open in VMD\" from Windows Explorer context menus.");
+                    }
+                    0
+                }
+                Err(e) => {
+                    if json {
+                        println!("{}", serde_json::json!({ "error": e }));
+                    } else {
+                        eprintln!("error: {e}");
+                    }
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!(
+                "error: unknown context-menu action `{other}` (expected: status, install, uninstall)"
+            );
+            2
+        }
+    }
+}
+
 fn print_help(json: bool) {
     if json {
         let schema = serde_json::json!({
@@ -2787,6 +2974,11 @@ fn print_help(json: bool) {
                     "name": "update",
                     "usage": "vmd update [--check] [--pre] [--json]",
                     "description": "Check GitHub Releases for VMD updates, verify SHA-256, and install silently"
+                },
+                {
+                    "name": "context-menu",
+                    "usage": "vmd context-menu [status|install|uninstall] [--exe <path>] [--json]",
+                    "description": "Register, inspect, or remove the Windows Explorer 'Open in VMD' context menu for folders and files"
                 }
             ]
         });
@@ -2823,7 +3015,7 @@ LIVE SIDECAR & MCP COMMANDS:
   present <file|dir> [--section <h>] [--line N] [--mode M] [--follow] [--pin] [--no-focus] [--json]
                                            Drive the human's live VMD sidecar window remotely
   status [--json]                          Inspect live VMD sidecar window tabs, viewport & reviews
-  review [<file>] [--prompt] [--add <txt> --line N] [--resolve <id>|--resolve-all] [--json]
+  review [<file>] [--prompt] [--add <txt> --line N] [--resolve <id>|--resolve-all] [--clear-resolved] [--json]
                                            Inspect, export prompt for, or resolve human review comments
 
 WORKSPACE & SURGICAL AST COMMANDS:
@@ -2831,25 +3023,29 @@ WORKSPACE & SURGICAL AST COMMANDS:
                                            Token-budgeted workspace doc map (AGENTS.md, PLAN.md, tasks)
   search [<dir|file>] <query> [--max 30] [--json]
                                            Heading-scoped Markdown search with section breadcrumbs
-  graph [<dir>] [--mermaid] [--json]       Workspace Markdown link graph, broken links & Mermaid output
-  inspect <file|-> [--json]                Frontmatter, token/word stats, headings, diagrams & tasks
+  graph [<dir>] [--mermaid] [--json]       Workspace Markdown & Obsidian link graph, broken links & Mermaid
+  backlinks <file.md> [--root <dir>] [--json]
+                                           Find incoming Obsidian [[wikilinks]], ![[embeds]] & Markdown links
+  inspect <file|-> [--json]                Frontmatter, token/word stats, headings, diagrams, math & tasks
   outline <file|-> [--max-depth N] [--json] Heading tree with slugs and line numbers
   section <file|-> <query> [--replace|--append|--prepend|--insert-after <txt|->|--delete] [--json]
                                            Surgically read or AST-safely mutate a heading section
   frontmatter <file|-> [--get K] [--set K=V...] [--delete K...] [--json]
-                                           Read, set, or delete YAML frontmatter metadata
+                                           Read, set, or delete YAML frontmatter (preserves multi-line YAML)
   tasks [<file|dir|->] [--toggle|--check|--uncheck N] [--add <txt> [--under <h>]] [--todo-only] [--json]
                                            List or mutate GFM checklist items across a file or repo
   validate <file|dir>... [--strict] [--no-diagrams] [--no-links] [--json]
-                                           Lint Markdown links, anchors & compile-check Mermaid in Rust
-  render-diagram <file|-> [--index N|--all] [--out <path>] [--format png|svg] [--scale 2.0] [--json]
-                                           Headlessly render Mermaid diagrams to crisp PNG or SVG
+                                           Lint links, cross-file anchors, Mermaid, Graphviz DOT & LaTeX Math
+  render-diagram <file|-> [--dialect mermaid|dot|neato|circo|latex] [--index N|--all] [--out <path>] [--format png|svg] [--theme dark|light] [--scale 2.0] [--json]
+                                           Headlessly render Mermaid, Graphviz DOT & LaTeX Math to PNG or SVG
   query <file|-> <--frontmatter|--code [--lang X]|--links|--tables|--diagrams> [--json]
                                            Extract structured blocks as text or JSON
   history [--remove <path>] [--clear] [--json]
                                            Inspect or prune cached recent files & folders
   settings [--reset] [--json]              Inspect or reset VMD user settings (settings.json)
   update [--check] [--pre] [--json]        Check GitHub Releases, verify SHA-256 & self-update
+  context-menu [status|install|uninstall] [--exe <path>] [--json]
+                                           Manage Windows Explorer "Open in VMD" folder/file menu
   help [--json]                            Show this help (or machine-readable CLI schema with --json)
   version [--json]                         Show version and capabilities"#
     );
@@ -2880,11 +3076,25 @@ mod tests {
         assert_eq!(count, 1);
         assert!(issues.is_empty(), "expected no issues, got: {issues:?}");
 
-        let bad = "# Intro\n\nBroken [ref](#missing-heading).\n\n```mermaid\nflowchart LR\nA --> -->\n```\n";
+        let bad = "# Intro\n\nBroken [ref](#missing-heading) and inline $\\frac{1}{$.\n\n```mermaid\nflowchart LR\nA --> -->\n```\n";
         let (issues, count) = validate_document("bad.md", None, bad, true, true, &backend);
         assert_eq!(count, 1);
         assert!(issues.iter().any(|i| i.code == "broken-anchor"));
         assert!(issues.iter().any(|i| i.code == "mermaid-syntax"));
+        assert!(issues.iter().any(|i| i.code == "latex-syntax"));
+
+        // Cross-file broken anchor check
+        let dir = std::env::temp_dir().join("vmd_cross_anchor_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let target = dir.join("target.md");
+        let caller = dir.join("caller.md");
+        std::fs::write(&target, "# Real Heading\n\nBody.\n").unwrap();
+        let caller_src = "See [ok](target.md#real-heading) and [bad](target.md#missing-sec).\n";
+        let (cross_issues, _) =
+            validate_document("caller.md", Some(&caller), caller_src, false, true, &backend);
+        assert_eq!(cross_issues.len(), 1);
+        assert_eq!(cross_issues[0].code, "broken-anchor");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2914,5 +3124,15 @@ mod tests {
             }
             CliOutcome::Exit(code) => panic!("expected GUI launch, got Exit({code})"),
         }
+    }
+
+    #[test]
+    fn sanitizes_explorer_drive_root_quote_escape() {
+        assert_eq!(sanitize_explorer_path_arg(r#"C:""#), r"C:\");
+        assert_eq!(sanitize_explorer_path_arg(r#"D:""#), r"D:\");
+        assert_eq!(
+            sanitize_explorer_path_arg(r"C:\Users\thoma\Projects\vmd"),
+            r"C:\Users\thoma\Projects\vmd"
+        );
     }
 }

@@ -205,7 +205,7 @@ pub struct ObsidianRef {
     pub line: usize,
 }
 
-/// Extracts all Obsidian wikilinks, embeds, and tags from a parsed document.
+/// Extracts all Obsidian wikilinks, embeds, and tags from a parsed document with exact line numbers.
 pub fn collect_obsidian_metadata(
     doc: &MarkdownDocument,
     source: &str,
@@ -215,43 +215,93 @@ pub fn collect_obsidian_metadata(
     let mut seen_tags = HashSet::new();
 
     for block in &doc.blocks {
-        let line = byte_offset_to_line(source, block.source_range.start);
-        walk_block_obsidian(block, line, &mut refs, &mut tags, &mut seen_tags);
+        walk_block_obsidian(block, source, &mut refs, &mut tags, &mut seen_tags);
     }
 
     (refs, tags)
 }
 
+fn find_exact_line_in_range(
+    source: &str,
+    range: &std::ops::Range<usize>,
+    cursor: &mut usize,
+    needle: &str,
+) -> usize {
+    let start = range.start.min(source.len());
+    let end = range.end.min(source.len());
+    let search_from = (*cursor).max(start).min(end);
+    if !needle.is_empty() && search_from < end {
+        if let Some(rel) = source[search_from..end].find(needle) {
+            let abs = search_from + rel;
+            *cursor = abs + needle.len();
+            return byte_offset_to_line(source, abs);
+        }
+        // Fallback: search from start of block if earlier cursor advanced past it
+        if search_from > start
+            && let Some(rel) = source[start..end].find(needle)
+        {
+            return byte_offset_to_line(source, start + rel);
+        }
+    }
+    byte_offset_to_line(source, start)
+}
+
 fn walk_block_obsidian(
     block: &Block,
-    line: usize,
+    source: &str,
     refs: &mut Vec<ObsidianRef>,
     tags: &mut Vec<String>,
     seen_tags: &mut HashSet<String>,
 ) {
     match &block.kind {
         BlockKind::Heading { inlines, .. } | BlockKind::Paragraph(inlines) => {
-            walk_inlines_obsidian(inlines, line, refs, tags, seen_tags);
+            let mut cursor = block.source_range.start;
+            walk_inlines_obsidian(
+                inlines,
+                source,
+                &block.source_range,
+                &mut cursor,
+                refs,
+                tags,
+                seen_tags,
+            );
         }
         BlockKind::BlockQuote(children) | BlockKind::Alert { blocks: children, .. } => {
             for child in children {
-                walk_block_obsidian(child, line, refs, tags, seen_tags);
+                walk_block_obsidian(child, source, refs, tags, seen_tags);
             }
         }
         BlockKind::List { items, .. } => {
             for item in items {
                 for child in &item.blocks {
-                    walk_block_obsidian(child, line, refs, tags, seen_tags);
+                    walk_block_obsidian(child, source, refs, tags, seen_tags);
                 }
             }
         }
         BlockKind::Table(table) => {
+            let mut cursor = block.source_range.start;
             for cell in &table.headers {
-                walk_inlines_obsidian(cell, line, refs, tags, seen_tags);
+                walk_inlines_obsidian(
+                    cell,
+                    source,
+                    &block.source_range,
+                    &mut cursor,
+                    refs,
+                    tags,
+                    seen_tags,
+                );
             }
             for row in &table.rows {
                 for cell in row {
-                    walk_inlines_obsidian(cell, line, refs, tags, seen_tags);
+                    walk_inlines_obsidian(
+                        cell,
+                        source,
+                        &block.source_range,
+                        &mut cursor,
+                        refs,
+                        tags,
+                        seen_tags,
+                    );
                 }
             }
         }
@@ -261,7 +311,9 @@ fn walk_block_obsidian(
 
 fn walk_inlines_obsidian(
     inlines: &[Inline],
-    line: usize,
+    source: &str,
+    range: &std::ops::Range<usize>,
+    cursor: &mut usize,
     refs: &mut Vec<ObsidianRef>,
     tags: &mut Vec<String>,
     seen_tags: &mut HashSet<String>,
@@ -272,24 +324,36 @@ fn walk_inlines_obsidian(
                 target,
                 anchor,
                 alias,
-            } => refs.push(ObsidianRef {
-                target: target.clone(),
-                anchor: anchor.clone(),
-                alias: alias.clone(),
-                is_embed: false,
-                line,
-            }),
+            } => {
+                let needle = if target.is_empty() {
+                    format!("[[#{}", anchor.as_deref().unwrap_or(""))
+                } else {
+                    format!("[[{target}")
+                };
+                let line = find_exact_line_in_range(source, range, cursor, &needle);
+                refs.push(ObsidianRef {
+                    target: target.clone(),
+                    anchor: anchor.clone(),
+                    alias: alias.clone(),
+                    is_embed: false,
+                    line,
+                });
+            }
             Inline::Embed {
                 target,
                 anchor,
                 alias_or_width,
-            } => refs.push(ObsidianRef {
-                target: target.clone(),
-                anchor: anchor.clone(),
-                alias: alias_or_width.clone(),
-                is_embed: true,
-                line,
-            }),
+            } => {
+                let needle = format!("![[{target}");
+                let line = find_exact_line_in_range(source, range, cursor, &needle);
+                refs.push(ObsidianRef {
+                    target: target.clone(),
+                    anchor: anchor.clone(),
+                    alias: alias_or_width.clone(),
+                    is_embed: true,
+                    line,
+                });
+            }
             Inline::Tag(tag) => {
                 let lower = tag.to_ascii_lowercase();
                 if seen_tags.insert(lower) {
@@ -300,7 +364,7 @@ fn walk_inlines_obsidian(
             | Inline::Emphasis(c)
             | Inline::Strikethrough(c)
             | Inline::Link { children: c, .. } => {
-                walk_inlines_obsidian(c, line, refs, tags, seen_tags);
+                walk_inlines_obsidian(c, source, range, cursor, refs, tags, seen_tags);
             }
             _ => {}
         }
@@ -420,9 +484,15 @@ impl VaultIndex {
             return pick_closest(candidates, current_dir);
         }
 
-        // 4. Case-insensitive markdown stem match (`[[Showcase]]` -> `examples/showcase.md`)
+        // 4. Case-insensitive markdown stem match (`[[Showcase]]` -> `examples/showcase.md`,
+        //    and also basename fallback for vault-relative `[[notes/glossary]]` when root is `notes/`).
         let stem_key = clean_lower.trim_end_matches(".md");
-        if let Some(candidates) = self.by_stem.get(stem_key) {
+        let fallback_basename = stem_key.rsplit('/').next().unwrap_or(stem_key);
+        let candidates_opt = self
+            .by_stem
+            .get(stem_key)
+            .or_else(|| self.by_stem.get(fallback_basename));
+        if let Some(candidates) = candidates_opt {
             // Prefer Markdown notes over other file extensions when extension is omitted.
             let md_only: Vec<PathBuf> = candidates
                 .iter()
@@ -578,8 +648,7 @@ pub fn collect_backlinks(vault_root: &Path, target_file: &Path) -> Vec<BacklinkE
         // 2. Check standard Markdown relative links
         let mut md_links = Vec::new();
         for block in &doc.blocks {
-            let line = byte_offset_to_line(&content, block.source_range.start);
-            collect_md_links_in_block(block, line, &mut md_links);
+            collect_md_links_in_block(block, &content, &mut md_links);
         }
         let parent_dir = file.parent().unwrap_or(&index.root);
         for (url, line) in md_links {
@@ -615,30 +684,38 @@ pub fn collect_backlinks(vault_root: &Path, target_file: &Path) -> Vec<BacklinkE
     results
 }
 
-fn collect_md_links_in_block(block: &Block, line: usize, out: &mut Vec<(String, usize)>) {
+fn collect_md_links_in_block(block: &Block, source: &str, out: &mut Vec<(String, usize)>) {
     match &block.kind {
         BlockKind::Heading { inlines, .. } | BlockKind::Paragraph(inlines) => {
-            collect_md_links_in_inlines(inlines, line, out);
+            let mut cursor = block.source_range.start;
+            collect_md_links_in_inlines(inlines, source, &block.source_range, &mut cursor, out);
         }
         BlockKind::BlockQuote(children) | BlockKind::Alert { blocks: children, .. } => {
             for c in children {
-                collect_md_links_in_block(c, line, out);
+                collect_md_links_in_block(c, source, out);
             }
         }
         BlockKind::List { items, .. } => {
             for item in items {
                 for c in &item.blocks {
-                    collect_md_links_in_block(c, line, out);
+                    collect_md_links_in_block(c, source, out);
                 }
             }
         }
         BlockKind::Table(table) => {
+            let mut cursor = block.source_range.start;
             for cell in &table.headers {
-                collect_md_links_in_inlines(cell, line, out);
+                collect_md_links_in_inlines(cell, source, &block.source_range, &mut cursor, out);
             }
             for row in &table.rows {
                 for cell in row {
-                    collect_md_links_in_inlines(cell, line, out);
+                    collect_md_links_in_inlines(
+                        cell,
+                        source,
+                        &block.source_range,
+                        &mut cursor,
+                        out,
+                    );
                 }
             }
         }
@@ -646,15 +723,22 @@ fn collect_md_links_in_block(block: &Block, line: usize, out: &mut Vec<(String, 
     }
 }
 
-fn collect_md_links_in_inlines(inlines: &[Inline], line: usize, out: &mut Vec<(String, usize)>) {
+fn collect_md_links_in_inlines(
+    inlines: &[Inline],
+    source: &str,
+    range: &std::ops::Range<usize>,
+    cursor: &mut usize,
+    out: &mut Vec<(String, usize)>,
+) {
     for inline in inlines {
         match inline {
             Inline::Link { url, children, .. } => {
+                let line = find_exact_line_in_range(source, range, cursor, url);
                 out.push((url.clone(), line));
-                collect_md_links_in_inlines(children, line, out);
+                collect_md_links_in_inlines(children, source, range, cursor, out);
             }
             Inline::Strong(c) | Inline::Emphasis(c) | Inline::Strikethrough(c) => {
-                collect_md_links_in_inlines(c, line, out);
+                collect_md_links_in_inlines(c, source, range, cursor, out);
             }
             _ => {}
         }
@@ -727,6 +811,18 @@ mod tests {
         assert_eq!(backlinks.len(), 1);
         assert_eq!(backlinks[0].source_rel, "README.md");
         assert_eq!(backlinks[0].kind, BacklinkKind::Wikilink);
+
+        // Multi-line list exact line & snippet verification + nested folder stem resolution
+        let plan = dir.join("notes").join("Plan.md");
+        std::fs::write(
+            &plan,
+            "# Plan\n\n- [ ] First task\n- [ ] Verify link to ![[notes/Architecture]]\n",
+        )
+        .unwrap();
+        let nested_backlinks = collect_backlinks(&dir.join("notes"), &target);
+        assert_eq!(nested_backlinks.len(), 1);
+        assert_eq!(nested_backlinks[0].line, 4);
+        assert!(nested_backlinks[0].snippet.contains("![[notes/Architecture]]"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

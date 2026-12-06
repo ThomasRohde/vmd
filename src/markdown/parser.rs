@@ -260,12 +260,42 @@ fn extract_yaml_frontmatter(input: &str) -> (Option<Frontmatter>, usize) {
         return (None, 0);
     }
 
-    let mut entries = Vec::new();
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut pending_list: Vec<String> = Vec::new();
+
+    let flush_pending = |entries: &mut Vec<(String, String)>, pending_list: &mut Vec<String>| {
+        if !pending_list.is_empty()
+            && let Some((_, val)) = entries.last_mut()
+            && val.is_empty()
+        {
+            *val = format!("[{}]", pending_list.join(", "));
+        }
+        pending_list.clear();
+    };
+
     for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let is_indented = line.starts_with([' ', '\t']);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        if is_indented {
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                pending_list.push(
+                    item.trim()
+                        .trim_matches('"')
+                        .trim_matches('\'')
+                        .to_string(),
+                );
+            } else if let Some((_, val)) = entries.last_mut() {
+                if !val.is_empty() {
+                    val.push(' ');
+                }
+                val.push_str(trimmed);
+            }
+            continue;
+        }
+        flush_pending(&mut entries, &mut pending_list);
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_string();
             let val = v
@@ -278,6 +308,7 @@ fn extract_yaml_frontmatter(input: &str) -> (Option<Frontmatter>, usize) {
             }
         }
     }
+    flush_pending(&mut entries, &mut pending_list);
 
     (
         Some(Frontmatter { entries, raw }),

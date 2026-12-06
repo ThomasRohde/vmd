@@ -144,21 +144,28 @@ Section "Associate Markdown files (.md, .markdown, .mdx)" SecAssoc
     System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
 
-Section 'Add "Open with VMD" Explorer Context Menu' SecContextMenu
+Section 'Add "Open in VMD" Explorer Context Menu' SecContextMenu
     ; Right-click on any file
-    WriteRegStr HKCU "Software\Classes\*\shell\OpenWithVMD" "" "Open with ${APP_NAME}"
+    WriteRegStr HKCU "Software\Classes\*\shell\OpenWithVMD" "" "Open in ${APP_NAME}"
     WriteRegStr HKCU "Software\Classes\*\shell\OpenWithVMD" "Icon" "$INSTDIR\vmd.ico"
     WriteRegStr HKCU "Software\Classes\*\shell\OpenWithVMD\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
 
     ; Right-click on a folder
-    WriteRegStr HKCU "Software\Classes\Directory\shell\OpenWithVMD" "" "Open folder with ${APP_NAME}"
+    WriteRegStr HKCU "Software\Classes\Directory\shell\OpenWithVMD" "" "Open in ${APP_NAME}"
     WriteRegStr HKCU "Software\Classes\Directory\shell\OpenWithVMD" "Icon" "$INSTDIR\vmd.ico"
     WriteRegStr HKCU "Software\Classes\Directory\shell\OpenWithVMD\command" "" '"$INSTDIR\${APP_EXE}" "%V"'
 
     ; Right-click inside folder background
-    WriteRegStr HKCU "Software\Classes\Directory\Background\shell\OpenWithVMD" "" "Open folder with ${APP_NAME}"
+    WriteRegStr HKCU "Software\Classes\Directory\Background\shell\OpenWithVMD" "" "Open in ${APP_NAME}"
     WriteRegStr HKCU "Software\Classes\Directory\Background\shell\OpenWithVMD" "Icon" "$INSTDIR\vmd.ico"
     WriteRegStr HKCU "Software\Classes\Directory\Background\shell\OpenWithVMD\command" "" '"$INSTDIR\${APP_EXE}" "%V"'
+
+    ; Right-click on a drive
+    WriteRegStr HKCU "Software\Classes\Drive\shell\OpenWithVMD" "" "Open in ${APP_NAME}"
+    WriteRegStr HKCU "Software\Classes\Drive\shell\OpenWithVMD" "Icon" "$INSTDIR\vmd.ico"
+    WriteRegStr HKCU "Software\Classes\Drive\shell\OpenWithVMD\command" "" '"$INSTDIR\${APP_EXE}" "%V"'
+
+    System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
 
 Section "Add VMD CLI to User PATH (enables 'vmd' in terminal & for AI agents)" SecPath
@@ -179,7 +186,7 @@ SectionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
     !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "Installs VMD executable, bundled showcase document, and uninstaller."
     !insertmacro MUI_DESCRIPTION_TEXT ${SecAssoc} "Registers VMD as handler for .md, .markdown, .mdown, .mkd, and .mdx files."
-    !insertmacro MUI_DESCRIPTION_TEXT ${SecContextMenu} "Adds Open with VMD to Windows Explorer right-click menus for files and folders."
+    !insertmacro MUI_DESCRIPTION_TEXT ${SecContextMenu} "Adds Open in VMD to Windows Explorer right-click menus for folders, folder backgrounds, drives, and files."
     !insertmacro MUI_DESCRIPTION_TEXT ${SecPath} "Adds VMD to your user PATH so you can launch vmd from any terminal."
     !insertmacro MUI_DESCRIPTION_TEXT ${SecStartMenu} "Creates shortcuts in the Windows Start Menu."
     !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Creates a shortcut on the Desktop."
@@ -225,6 +232,7 @@ Section "Uninstall"
     DeleteRegKey HKCU "Software\Classes\*\shell\OpenWithVMD"
     DeleteRegKey HKCU "Software\Classes\Directory\shell\OpenWithVMD"
     DeleteRegKey HKCU "Software\Classes\Directory\Background\shell\OpenWithVMD"
+    DeleteRegKey HKCU "Software\Classes\Drive\shell\OpenWithVMD"
 
     ; Remove ProgID, App Paths, Capabilities, Uninstall key
     DeleteRegKey HKCU "Software\Classes\${PROG_ID}"

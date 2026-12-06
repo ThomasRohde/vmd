@@ -230,10 +230,21 @@ pub fn mutate_section(
 }
 
 // ============================================================================
-// 2. YAML Frontmatter Surgical Mutations
+// 2. YAML Frontmatter Surgical Mutations (Multi-Line YAML Preserving)
 // ============================================================================
 
-/// Parses and mutates top-of-file YAML frontmatter cleanly while preserving key order.
+#[derive(Debug, Clone)]
+struct RawFrontmatterEntry {
+    key: String,
+    /// Exact original lines belonging to this top-level key (including multi-line
+    /// YAML sequences, nested maps, or block scalars) without trailing newlines.
+    raw_lines: Vec<String>,
+    /// Compact display value for JSON/summary responses.
+    display_value: String,
+}
+
+/// Parses and mutates top-of-file YAML frontmatter cleanly while preserving key order
+/// and multi-line YAML structures (lists, nested maps, block scalars) on untouched keys.
 pub fn mutate_frontmatter(
     content: &str,
     sets: &[(String, String)],
@@ -243,34 +254,45 @@ pub fn mutate_frontmatter(
     let (mut entries, body_rest) = split_frontmatter_entries(content);
 
     for del in deletes {
-        entries.retain(|(k, _)| !k.eq_ignore_ascii_case(del.trim()));
+        entries.retain(|e| !e.key.eq_ignore_ascii_case(del.trim()));
     }
     for (k, v) in sets {
         let key_trimmed = k.trim().to_string();
         let val_trimmed = v.trim().to_string();
+        let rendered_line = format!("{key_trimmed}: {val_trimmed}");
         if let Some(existing) = entries
             .iter_mut()
-            .find(|(ek, _)| ek.eq_ignore_ascii_case(&key_trimmed))
+            .find(|e| e.key.eq_ignore_ascii_case(&key_trimmed))
         {
-            existing.1 = val_trimmed;
+            existing.raw_lines = vec![rendered_line];
+            existing.display_value = val_trimmed;
         } else {
-            entries.push((key_trimmed, val_trimmed));
+            entries.push(RawFrontmatterEntry {
+                key: key_trimmed,
+                raw_lines: vec![rendered_line],
+                display_value: val_trimmed,
+            });
         }
     }
 
+    let summary: Vec<(String, String)> = entries
+        .iter()
+        .map(|e| (e.key.clone(), e.display_value.clone()))
+        .collect();
+
     if entries.is_empty() {
         let trimmed_body = body_rest.trim_start_matches(['\r', '\n']).to_string();
-        return (trimmed_body, entries);
+        return (trimmed_body, summary);
     }
 
     let mut out = String::new();
     out.push_str("---");
     out.push_str(nl);
-    for (k, v) in &entries {
-        out.push_str(k);
-        out.push_str(": ");
-        out.push_str(v);
-        out.push_str(nl);
+    for entry in &entries {
+        for raw_line in &entry.raw_lines {
+            out.push_str(raw_line);
+            out.push_str(nl);
+        }
     }
     out.push_str("---");
     out.push_str(nl);
@@ -279,10 +301,34 @@ pub fn mutate_frontmatter(
         out.push_str(nl);
         out.push_str(clean_body);
     }
-    (out, entries)
+    (out, summary)
 }
 
-fn split_frontmatter_entries(content: &str) -> (Vec<(String, String)>, &str) {
+fn format_yaml_display_value(inline_val: &str, cont_lines: &[String]) -> String {
+    let trimmed = inline_val.trim().trim_matches('"').trim_matches('\'');
+    if !trimmed.is_empty() && !matches!(trimmed, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
+        return trimmed.to_string();
+    }
+    let list_items: Vec<String> = cont_lines
+        .iter()
+        .filter_map(|l| {
+            let t = l.trim();
+            t.strip_prefix("- ")
+                .map(|item| item.trim().trim_matches('"').trim_matches('\'').to_string())
+        })
+        .collect();
+    if !list_items.is_empty() {
+        return format!("[{}]", list_items.join(", "));
+    }
+    let joined: Vec<&str> = cont_lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    joined.join(" ")
+}
+
+fn split_frontmatter_entries(content: &str) -> (Vec<RawFrontmatterEntry>, &str) {
     let stripped = content.strip_prefix('\u{feff}').unwrap_or(content);
     let after_open = if let Some(s) = stripped.strip_prefix("---\r\n") {
         s
@@ -293,23 +339,46 @@ fn split_frontmatter_entries(content: &str) -> (Vec<(String, String)>, &str) {
     };
 
     let mut offset = 0usize;
-    let mut entries = Vec::new();
+    let mut entries: Vec<RawFrontmatterEntry> = Vec::new();
+    let mut current_inline_val = String::new();
+
     for line in after_open.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let line_no_nl = line.trim_end_matches(['\r', '\n']);
         offset += line.len();
-        if trimmed == "---" || trimmed == "..." {
+        if line_no_nl == "---" || line_no_nl == "..." {
+            if let Some(last) = entries.last_mut() {
+                last.display_value =
+                    format_yaml_display_value(&current_inline_val, &last.raw_lines[1..]);
+            }
             return (entries, &after_open[offset..]);
         }
-        let t = trimmed.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = t.split_once(':') {
+
+        let is_indented = line_no_nl.starts_with([' ', '\t']);
+        let trimmed = line_no_nl.trim();
+
+        if !is_indented && !trimmed.is_empty() && !trimmed.starts_with('#')
+            && let Some((k, v)) = line_no_nl.split_once(':')
+        {
             let key = k.trim();
-            let val = v.trim().trim_matches('"').trim_matches('\'');
             if !key.is_empty() {
-                entries.push((key.to_string(), val.to_string()));
+                if let Some(last) = entries.last_mut() {
+                    last.display_value =
+                        format_yaml_display_value(&current_inline_val, &last.raw_lines[1..]);
+                }
+                current_inline_val = v.to_string();
+                entries.push(RawFrontmatterEntry {
+                    key: key.to_string(),
+                    raw_lines: vec![line_no_nl.to_string()],
+                    display_value: String::new(),
+                });
+                continue;
             }
+        }
+
+        // Preserve indented list items, nested YAML mappings, block scalars, or comments
+        // attached to the current top-level key.
+        if let Some(last) = entries.last_mut() {
+            last.raw_lines.push(line_no_nl.to_string());
         }
     }
     (Vec::new(), content)
@@ -764,6 +833,7 @@ pub fn build_markdown_graph(root: &Path) -> WorkspaceGraphReport {
     let files = collect_workspace_markdown_files(&norm_root);
 
     let mut path_to_rel: HashMap<PathBuf, String> = HashMap::new();
+    let mut file_slugs: HashMap<PathBuf, HashSet<String>> = HashMap::new();
     let mut node_map: BTreeMap<String, GraphNode> = BTreeMap::new();
     let mut raw_links_per_file: Vec<(String, PathBuf, Vec<(String, usize)>)> = Vec::new();
 
@@ -776,6 +846,13 @@ pub fn build_markdown_graph(root: &Path) -> WorkspaceGraphReport {
             continue;
         };
         let doc = parse_markdown(&content);
+        let slugs: HashSet<String> = doc
+            .headings
+            .iter()
+            .map(|h| heading_slug(&h.text))
+            .filter(|s| !s.is_empty())
+            .collect();
+        file_slugs.insert(norm.clone(), slugs);
         let title = doc
             .headings
             .first()
@@ -895,9 +972,20 @@ pub fn build_markdown_graph(root: &Path) -> WorkspaceGraphReport {
                 continue;
             }
 
-            let broken = !candidate.exists();
-            let to_rel = if !broken {
-                let norm_cand = normalize_path(&candidate);
+            let norm_cand = normalize_path(&candidate);
+            let mut broken = !candidate.exists();
+            if !broken
+                && let Some(anchor) = &anchor_part
+            {
+                let slug = heading_slug(anchor);
+                if !slug.is_empty()
+                    && let Some(target_slugs) = file_slugs.get(&norm_cand)
+                    && !target_slugs.contains(&slug)
+                {
+                    broken = true;
+                }
+            }
+            let to_rel = if candidate.exists() {
                 path_to_rel
                     .get(&norm_cand)
                     .cloned()
@@ -948,10 +1036,10 @@ pub fn build_markdown_graph(root: &Path) -> WorkspaceGraphReport {
 
 fn collect_block_links(blocks: &[Block], content: &str, out: &mut Vec<(String, usize)>) {
     for b in blocks {
-        let line = byte_offset_to_line(content, b.source_range.start);
         match &b.kind {
             BlockKind::Heading { inlines, .. } | BlockKind::Paragraph(inlines) => {
-                collect_inlines_links(inlines, line, out);
+                let mut cursor = b.source_range.start;
+                collect_inlines_links(inlines, content, &b.source_range, &mut cursor, out);
             }
             BlockKind::BlockQuote(children) | BlockKind::Alert { blocks: children, .. } => {
                 collect_block_links(children, content, out);
@@ -962,12 +1050,13 @@ fn collect_block_links(blocks: &[Block], content: &str, out: &mut Vec<(String, u
                 }
             }
             BlockKind::Table(t) => {
+                let mut cursor = b.source_range.start;
                 for h in &t.headers {
-                    collect_inlines_links(h, line, out);
+                    collect_inlines_links(h, content, &b.source_range, &mut cursor, out);
                 }
                 for row in &t.rows {
                     for cell in row {
-                        collect_inlines_links(cell, line, out);
+                        collect_inlines_links(cell, content, &b.source_range, &mut cursor, out);
                     }
                 }
             }
@@ -976,15 +1065,37 @@ fn collect_block_links(blocks: &[Block], content: &str, out: &mut Vec<(String, u
     }
 }
 
-fn collect_inlines_links(inlines: &[Inline], line: usize, out: &mut Vec<(String, usize)>) {
+fn collect_inlines_links(
+    inlines: &[Inline],
+    content: &str,
+    range: &std::ops::Range<usize>,
+    cursor: &mut usize,
+    out: &mut Vec<(String, usize)>,
+) {
+    let start = range.start.min(content.len());
+    let end = range.end.min(content.len());
     for inline in inlines {
         match inline {
             Inline::Link { url, children, .. } => {
+                let search_from = (*cursor).max(start).min(end);
+                let line = if !url.is_empty() && search_from < end {
+                    if let Some(rel) = content[search_from..end].find(url.as_str()) {
+                        let abs = search_from + rel;
+                        *cursor = abs + url.len();
+                        byte_offset_to_line(content, abs)
+                    } else if let Some(rel) = content[start..end].find(url.as_str()) {
+                        byte_offset_to_line(content, start + rel)
+                    } else {
+                        byte_offset_to_line(content, start)
+                    }
+                } else {
+                    byte_offset_to_line(content, start)
+                };
                 out.push((url.clone(), line));
-                collect_inlines_links(children, line, out);
+                collect_inlines_links(children, content, range, cursor, out);
             }
             Inline::Strong(c) | Inline::Emphasis(c) | Inline::Strikethrough(c) => {
-                collect_inlines_links(c, line, out);
+                collect_inlines_links(c, content, range, cursor, out);
             }
             _ => {}
         }
@@ -1164,6 +1275,25 @@ mod tests {
         assert!(!deleted.contains("## Architecture"));
         assert!(deleted.contains("# Title"));
         assert!(deleted.contains("## Roadmap"));
+    }
+
+    #[test]
+    fn frontmatter_preserves_multiline_yaml_lists() {
+        let src = "---\ntitle: Agent Guidelines\nstatus: active\ntags:\n  - agents\n  - workflow\n---\n\n# Body\n\nKeep me.\n";
+        let (updated, entries) = mutate_frontmatter(
+            src,
+            &[("status".to_string(), "reviewed".to_string())],
+            &[],
+        );
+        assert!(updated.contains("status: reviewed\n"));
+        assert!(updated.contains("tags:\n  - agents\n  - workflow\n"));
+        assert!(updated.contains("# Body\n\nKeep me.\n"));
+        assert!(entries.iter().any(|(k, v)| k == "tags" && v == "[agents, workflow]"));
+
+        // Parser also reports multi-line YAML lists cleanly
+        let parsed = parse_markdown(&updated);
+        let fm = parsed.frontmatter.expect("frontmatter should parse");
+        assert!(fm.entries.iter().any(|(k, v)| k == "tags" && v == "[agents, workflow]"));
     }
 
     #[test]
