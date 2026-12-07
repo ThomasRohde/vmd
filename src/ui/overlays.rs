@@ -437,6 +437,14 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 label: "Copy structured Review Prompt",
             },
             ShortcutRow {
+                keys: "Ctrl+Shift+E / Ctrl+Alt+P",
+                label: "Export Standalone HTML / Export Print-Ready PDF",
+            },
+            ShortcutRow {
+                keys: "Ctrl+Alt+C",
+                label: "Copy document as Rich HTML (Word / Confluence / Outlook)",
+            },
+            ShortcutRow {
                 keys: "Ctrl+Alt+T",
                 label: "Open App Theme & Color Picker",
             },

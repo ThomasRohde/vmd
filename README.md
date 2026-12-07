@@ -74,7 +74,7 @@
 
 ### Option 1: Windows Installer (Recommended)
 
-Download **`VMD-Setup-1.3.0-x64.exe`** from [**GitHub Releases**](https://github.com/ThomasRohde/vmd/releases/latest) and run it:
+Download **`VMD-Setup-1.4.0-x64.exe`** from [**GitHub Releases**](https://github.com/ThomasRohde/vmd/releases/latest) and run it:
 
 - Per-user install to `%LOCALAPPDATA%\Programs\VMD` (zero UAC prompt, automatically closes running/tray instances on upgrade)
 - Optional **`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx` file associations**
@@ -192,6 +192,7 @@ vmd help --json
 | `Alt+Down` / `Alt+Up` | Jump to Next / Previous external live-reloaded block |
 | `Ctrl+Shift+C` | Copy active document as `@file` context for AI agent |
 | `Ctrl+Shift+R` | Copy queued human review comments as structured agent prompt |
+| `Ctrl+Shift+E` / `Ctrl+Alt+P` / `Ctrl+Alt+C` | Export Standalone HTML / Export Print-Ready PDF / Copy Rich HTML (`CF_HTML`) |
 | `Ctrl+E` / `Ctrl+\` | Toggle View / Edit mode, or Split mode |
 | `Ctrl+1` / `2` / `3` | Switch directly to View / Split / Edit |
 | `F11` / `Ctrl+Alt+Z` | Toggle Distraction-Free Full-Screen (Zen) Mode (View, Split & Edit) |

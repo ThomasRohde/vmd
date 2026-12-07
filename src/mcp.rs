@@ -795,6 +795,80 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
             }
         }
 
+        "vmd_export" => {
+            let Some(path_str) = args.get("path").and_then(Value::as_str) else {
+                return tool_err("`path` is required");
+            };
+            let format_raw = args.get("format").and_then(Value::as_str).unwrap_or("html");
+            let Some(format) = crate::export::ExportFormat::parse(format_raw) else {
+                return tool_err(format!(
+                    "unsupported format `{format_raw}` (expected `html` or `pdf`)"
+                ));
+            };
+            let src = PathBuf::from(path_str);
+            let markdown = match std::fs::read_to_string(&src) {
+                Ok(t) => t,
+                Err(err) => return tool_err(format!("failed to read {}: {err}", src.display())),
+            };
+            let norm = normalize_path(&src);
+            let title = norm
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Document".to_string());
+            let out_path = args
+                .get("out_path")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| norm.with_extension(format.extension()));
+            let settings = crate::state::VmdSettings::load();
+            let mut opts = match format {
+                crate::export::ExportFormat::Html => {
+                    crate::export::ExportOptions::from_settings(&settings, title, Some(norm))
+                }
+                crate::export::ExportFormat::Pdf => {
+                    crate::export::ExportOptions::for_pdf(&settings, title, Some(norm))
+                }
+            };
+            if let Some(theme_str) = args.get("theme").and_then(Value::as_str) {
+                match crate::cli::parse_cli_export_theme(theme_str) {
+                    Some(t) => {
+                        opts.app_theme = t;
+                        opts.print_light = !t.is_dark();
+                    }
+                    None => return tool_err(format!("unknown theme `{theme_str}`")),
+                }
+            }
+            match format {
+                crate::export::ExportFormat::Html => {
+                    match crate::export::export_markdown_to_html_file(&markdown, &out_path, &opts) {
+                        Ok(report) => tool_ok(json!({
+                            "format": format.as_str(),
+                            "output": out_path.to_string_lossy().replace('\\', "/"),
+                            "bytes": report.html.len(),
+                            "diagrams_rendered": report.diagrams_rendered,
+                            "diagrams_failed": report.diagrams_failed,
+                            "images_embedded": report.images_embedded
+                        })),
+                        Err(e) => tool_err(e),
+                    }
+                }
+                crate::export::ExportFormat::Pdf => {
+                    match crate::export::export_markdown_to_pdf(&markdown, &out_path, &opts) {
+                        Ok(report) => tool_ok(json!({
+                            "format": format.as_str(),
+                            "output": report.output_path.to_string_lossy().replace('\\', "/"),
+                            "bytes": report.bytes,
+                            "diagrams_rendered": report.diagrams_rendered,
+                            "diagrams_failed": report.diagrams_failed,
+                            "images_embedded": report.images_embedded,
+                            "engine": report.engine
+                        })),
+                        Err(e) => tool_err(e),
+                    }
+                }
+            }
+        }
+
         other => tool_err(format!("unknown tool `{other}`")),
     }
 }
@@ -1133,6 +1207,20 @@ fn mcp_tool_definitions() -> Value {
                     "limit": { "type": "integer", "description": "Maximum concepts to return (default: 100, max: 500)." }
                 }
             }
+        },
+        {
+            "name": "vmd_export",
+            "description": "Export a Markdown file to a self-contained single-file HTML document (bundling theme CSS, Tree-sitter syntax highlighting, OKF Concept Cards, embedded local images, and inline SVG Mermaid/Graphviz/LaTeX diagrams) or a print-ready vector PDF.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Path to the source Markdown file." },
+                    "format": { "type": "string", "enum": ["html", "pdf"], "description": "Target export format (default: html)." },
+                    "out_path": { "type": "string", "description": "Optional destination output file path (defaults to sibling .html or .pdf)." },
+                    "theme": { "type": "string", "description": "Optional theme override (dark, light, dark+, tokyo, catppuccin, nord, onedark, gruvbox, dracula, light+, github, latte, solarized)." }
+                }
+            }
         }
     ])
 }
@@ -1160,7 +1248,7 @@ mod tests {
         });
         let list_resp = handle_rpc_value(&list_req).unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 17);
 
         // Guard: vmd_write_section replace without `content` must return isError: true
         let call_req = json!({

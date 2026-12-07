@@ -33,6 +33,7 @@ fn is_headless_cli(args: &[String]) -> bool {
             | "frontmatter"
             | "validate"
             | "render-diagram"
+            | "export"
             | "tasks"
             | "search"
             | "graph"

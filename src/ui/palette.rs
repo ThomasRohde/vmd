@@ -26,6 +26,10 @@ pub enum PaletteActionKind {
     ToggleZenMode,
     ToggleFloatingToc,
     ToggleSyncSplitScroll,
+    ExportHtml,
+    ExportPdf,
+    CopyRichHtml,
+    PrintDocument,
     ToggleWritingSquigglies,
     ToggleWritingPopover,
     ToggleSpellCheck,
@@ -573,6 +577,43 @@ fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
             detail: None,
             shortcut: None,
             action: PaletteActionKind::ReloadTab,
+        },
+        PaletteItem {
+            icon: IconName::ExternalLink,
+            title: "Export: Standalone Single-File HTML…".to_string(),
+            detail: Some(
+                "Self-contained HTML with theme CSS, highlighted code, OKF cards, embedded images & SVG diagrams"
+                    .to_string(),
+            ),
+            shortcut: Some("Ctrl+Shift+E"),
+            action: PaletteActionKind::ExportHtml,
+        },
+        PaletteItem {
+            icon: IconName::FileText,
+            title: "Export: Print-Ready PDF…".to_string(),
+            detail: Some(
+                "Render print-styled document with vector Mermaid/Graphviz/LaTeX SVGs to PDF"
+                    .to_string(),
+            ),
+            shortcut: Some("Ctrl+Alt+P"),
+            action: PaletteActionKind::ExportPdf,
+        },
+        PaletteItem {
+            icon: IconName::Copy,
+            title: "Export: Copy Document as Rich HTML (CF_HTML)".to_string(),
+            detail: Some(
+                "Paste formatted headings, tables, callouts & code into Word, Outlook, Confluence, or Notion"
+                    .to_string(),
+            ),
+            shortcut: Some("Ctrl+Alt+C"),
+            action: PaletteActionKind::CopyRichHtml,
+        },
+        PaletteItem {
+            icon: IconName::ExternalLink,
+            title: "File: Print / Save as PDF in Browser…".to_string(),
+            detail: Some("Open print-styled single-file HTML in default browser print dialog".to_string()),
+            shortcut: None,
+            action: PaletteActionKind::PrintDocument,
         },
         PaletteItem {
             icon: IconName::ChevronLeft,

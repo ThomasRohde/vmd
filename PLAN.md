@@ -5,7 +5,7 @@
 
 | # | Feature | Status | Target Area |
 | :-: | :--- | :--- | :--- |
-| 1 | Standalone HTML, Rich-Copy & Print/PDF Export | `Planned` | Export, CLI & MCP |
+| 1 | Standalone HTML, Rich-Copy & Print/PDF Export | `Done` | Export, CLI & MCP |
 | 2 | Bidirectional Split-Pane Sync Scroll, Double-Click-to-Edit & Floating Sticky TOC | `Done` | Reading & Authoring Flow |
 | 3 | Native Slide Deck / Presentation Mode (`Shift+F5`) | `Planned` | Presentations & Zen Mode |
 | 4 | Rich Git Diff Mode & Per-Block Accept/Revert for Agent Edits | `Planned` | Git & Agentic Sidecar |
@@ -18,13 +18,13 @@
 
 ## Feature 1: Standalone HTML, Rich-Copy & Print/PDF Export
 
-**Status:** `Planned`
+**Status:** `Done`
 
-- [ ] Pure-Rust single-file HTML exporter bundling active theme CSS, syntax-highlighted code blocks, callouts, OKF Concept Cards, and inline SVGs for Mermaid, Graphviz DOT, and LaTeX Math.
-- [ ] **Copy as Rich HTML** action (`CF_HTML` Windows clipboard format) for clean pasting into Confluence, Notion, Outlook, Word, and Slack.
-- [ ] Print-ready stylesheet / PDF export pipeline from GUI (`Ctrl+Shift+E` / Command Palette).
-- [ ] Headless CLI (`vmd export <file> --to html|pdf --out <path>`) and MCP tool support.
-- [ ] Unit & integration tests verifying self-contained HTML output and embedded diagram SVGs.
+- [x] Pure-Rust single-file HTML exporter bundling active theme CSS, syntax-highlighted code blocks, callouts, OKF Concept Cards, and inline SVGs for Mermaid, Graphviz DOT, and LaTeX Math.
+- [x] **Copy as Rich HTML** action (`CF_HTML` Windows clipboard format) for clean pasting into Confluence, Notion, Outlook, Word, and Slack.
+- [x] Print-ready stylesheet / PDF export pipeline from GUI (`Ctrl+Shift+E` / Command Palette).
+- [x] Headless CLI (`vmd export <file> --to html|pdf --out <path>`) and MCP tool support.
+- [x] Unit & integration tests verifying self-contained HTML output and embedded diagram SVGs.
 
 ---
 

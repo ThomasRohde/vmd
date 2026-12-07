@@ -109,6 +109,7 @@ pub fn handle_cli_args(args: &[String]) -> CliOutcome {
             | "frontmatter"
             | "validate"
             | "render-diagram"
+            | "export"
             | "tasks"
             | "search"
             | "graph"
@@ -319,6 +320,7 @@ fn run_subcommand(cmd: &str, args: &[String]) -> i32 {
         "frontmatter" => cmd_frontmatter(args),
         "validate" => cmd_validate(args),
         "render-diagram" => cmd_render_diagram(args),
+        "export" => cmd_export(args),
         "tasks" => cmd_tasks(args),
         "search" => cmd_search(args),
         "graph" => cmd_graph(args),
@@ -2856,6 +2858,219 @@ fn cmd_query(args: &[String]) -> i32 {
 }
 
 // ============================================================================
+// Subcommand: export (Standalone HTML & Print/PDF)
+// ============================================================================
+
+pub(crate) fn parse_cli_export_theme(raw: &str) -> Option<crate::state::AppTheme> {
+    use crate::state::AppTheme;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dark" | "dark+" | "darkplus" | "dark-plus" => Some(AppTheme::DarkPlus),
+        "tokyo" | "tokyonight" | "tokyo-night" => Some(AppTheme::TokyoNight),
+        "catppuccin" | "mocha" | "catppuccin-mocha" => Some(AppTheme::CatppuccinMocha),
+        "nord" => Some(AppTheme::Nord),
+        "onedark" | "one-dark" => Some(AppTheme::OneDark),
+        "gruvbox" | "gruvbox-dark" => Some(AppTheme::GruvboxDark),
+        "dracula" => Some(AppTheme::Dracula),
+        "light" | "light+" | "lightplus" | "light-plus" => Some(AppTheme::LightPlus),
+        "github" | "github-light" => Some(AppTheme::GitHubLight),
+        "latte" | "catppuccin-latte" => Some(AppTheme::CatppuccinLatte),
+        "solarized" | "solarized-light" => Some(AppTheme::SolarizedLight),
+        _ => None,
+    }
+}
+
+fn cmd_export(args: &[String]) -> i32 {
+    let json = has_flag(args, "--json");
+    let no_embed_images = has_flag(args, "--no-embed-images");
+    let to_flag = flag_value(args, "--to").or_else(|| flag_value(args, "--format"));
+    let out_flag = flag_value(args, "--out").or_else(|| flag_value(args, "-o"));
+    let theme_flag = flag_value(args, "--theme").or_else(|| flag_value(args, "-t"));
+
+    let pos = positional_args(
+        args,
+        &["--to", "--format", "--out", "-o", "--theme", "-t"],
+    );
+    let Some(&target) = pos.first() else {
+        eprintln!(
+            "usage: vmd export <file|-> [--to html|pdf] [--out <path>] [--theme dark|light|...] [--no-embed-images] [--json]"
+        );
+        return 2;
+    };
+
+    let format = if let Some(raw) = to_flag {
+        match crate::export::ExportFormat::parse(raw) {
+            Some(f) => f,
+            None => {
+                eprintln!("error: unsupported export format `{raw}` (expected `html` or `pdf`)");
+                return 2;
+            }
+        }
+    } else if let Some(out) = out_flag {
+        Path::new(out)
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(crate::export::ExportFormat::parse)
+            .unwrap_or(crate::export::ExportFormat::Html)
+    } else {
+        crate::export::ExportFormat::Html
+    };
+
+    let (markdown, source_path, default_title) = if target == "-" {
+        let mut buf = String::new();
+        if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
+            eprintln!("error: failed to read stdin: {err}");
+            return 1;
+        }
+        (buf, None, "Document".to_string())
+    } else {
+        let p = PathBuf::from(target);
+        match std::fs::read_to_string(&p) {
+            Ok(text) => {
+                let norm = normalize_path(&p);
+                let title = norm
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Document".to_string());
+                (text, Some(norm), title)
+            }
+            Err(err) => {
+                eprintln!("error: failed to read {}: {err}", p.display());
+                return 1;
+            }
+        }
+    };
+
+    let settings = VmdSettings::load();
+    let mut opts = match format {
+        crate::export::ExportFormat::Html => {
+            crate::export::ExportOptions::from_settings(&settings, default_title, source_path.clone())
+        }
+        crate::export::ExportFormat::Pdf => {
+            crate::export::ExportOptions::for_pdf(&settings, default_title, source_path.clone())
+        }
+    };
+    if no_embed_images {
+        opts.embed_local_images = false;
+    }
+    if let Some(theme_raw) = theme_flag {
+        match parse_cli_export_theme(theme_raw) {
+            Some(t) => {
+                opts.app_theme = t;
+                opts.print_light = !t.is_dark();
+            }
+            None => {
+                eprintln!("error: unknown theme `{theme_raw}`");
+                return 2;
+            }
+        }
+    }
+
+    match format {
+        crate::export::ExportFormat::Html => {
+            let out_path: Option<PathBuf> = if let Some(out) = out_flag {
+                Some(PathBuf::from(out))
+            } else {
+                source_path.as_ref().map(|p| p.with_extension("html"))
+            };
+
+            if let Some(out) = out_path {
+                match crate::export::export_markdown_to_html_file(&markdown, &out, &opts) {
+                    Ok(report) => {
+                        let out_display = out.to_string_lossy().replace('\\', "/");
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "format": "html",
+                                    "output": out_display,
+                                    "bytes": report.html.len(),
+                                    "diagrams_rendered": report.diagrams_rendered,
+                                    "diagrams_failed": report.diagrams_failed,
+                                    "images_embedded": report.images_embedded
+                                }))
+                                .unwrap_or_else(|_| "{}".to_string())
+                            );
+                        } else {
+                            println!(
+                                "Exported HTML -> {} ({} bytes, {} diagram(s), {} image(s))",
+                                out_display,
+                                report.html.len(),
+                                report.diagrams_rendered,
+                                report.images_embedded
+                            );
+                        }
+                        0
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        1
+                    }
+                }
+            } else {
+                let report = crate::export::export_markdown_to_html(&markdown, &opts);
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "format": "html",
+                            "output": "stdout",
+                            "bytes": report.html.len(),
+                            "diagrams_rendered": report.diagrams_rendered,
+                            "diagrams_failed": report.diagrams_failed,
+                            "images_embedded": report.images_embedded,
+                            "html": report.html
+                        }))
+                        .unwrap_or_else(|_| "{}".to_string())
+                    );
+                } else {
+                    print!("{}", report.html);
+                }
+                0
+            }
+        }
+        crate::export::ExportFormat::Pdf => {
+            let Some(out) = out_flag
+                .map(PathBuf::from)
+                .or_else(|| source_path.as_ref().map(|p| p.with_extension("pdf")))
+            else {
+                eprintln!("error: --out <file.pdf> is required when exporting PDF from stdin");
+                return 2;
+            };
+            match crate::export::export_markdown_to_pdf(&markdown, &out, &opts) {
+                Ok(report) => {
+                    let out_display = report.output_path.to_string_lossy().replace('\\', "/");
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "format": "pdf",
+                                "output": out_display,
+                                "bytes": report.bytes,
+                                "diagrams_rendered": report.diagrams_rendered,
+                                "diagrams_failed": report.diagrams_failed,
+                                "images_embedded": report.images_embedded,
+                                "engine": report.engine
+                            }))
+                            .unwrap_or_else(|_| "{}".to_string())
+                        );
+                    } else {
+                        println!(
+                            "Exported PDF -> {} ({} bytes via {}, {} diagram(s))",
+                            out_display, report.bytes, report.engine, report.diagrams_rendered
+                        );
+                    }
+                    0
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    1
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
 // Subcommands: history & settings
 // ============================================================================
 
@@ -3347,6 +3562,11 @@ fn print_help(json: bool) {
                     "description": "Headlessly render Mermaid, Graphviz DOT, or LaTeX Math to PNG or SVG in pure Rust"
                 },
                 {
+                    "name": "export",
+                    "usage": "vmd export <file|-> [--to html|pdf] [--out <path>] [--theme dark|light|<theme>] [--no-embed-images] [--json]",
+                    "description": "Export Markdown to a self-contained single-file HTML document (with theme CSS, highlighted code, OKF cards, embedded images & inline SVG diagrams) or print-ready vector PDF"
+                },
+                {
                     "name": "query",
                     "usage": "vmd query <file|-> <--frontmatter|--code [--lang X]|--links|--tables|--diagrams> [--json]",
                     "description": "Extract structured frontmatter, code blocks, tables, links, or Mermaid sources"
@@ -3440,6 +3660,8 @@ WORKSPACE & SURGICAL AST COMMANDS:
                                            any link targeting a duplicated slug warns as ambiguous-anchor)
   render-diagram <file|-> [--dialect mermaid|dot|neato|circo|latex] [--index N|--all] [--out <path>] [--format png|svg] [--theme dark|light] [--scale 2.0] [--json]
                                            Headlessly render Mermaid, Graphviz DOT & LaTeX Math to PNG or SVG
+  export <file|-> [--to html|pdf] [--out <path>] [--theme dark|light|<preset>] [--no-embed-images] [--json]
+                                           Export Markdown to self-contained single-file HTML or print-ready PDF
   query <file|-> <--frontmatter|--code [--lang X]|--links|--tables|--diagrams> [--json]
                                            Extract structured blocks as text or JSON
   history [--remove <path>] [--clear|--clear-files|--clear-folders] [--json]

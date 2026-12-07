@@ -9,6 +9,7 @@ mod clipboard_img;
 mod diagrams;
 mod dialects;
 mod editor_tools;
+mod export;
 mod ipc;
 mod markdown;
 mod mcp;

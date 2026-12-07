@@ -120,6 +120,9 @@ actions!(
         ToggleWritingPopoverAction,
         ToggleFloatingTocAction,
         ToggleSyncSplitScrollAction,
+        ExportHtmlAction,
+        ExportPdfAction,
+        CopyRichHtmlAction,
         ToggleShortcutsHelpAction,
         ToggleShortcutsHelpViewAction,
         OpenSettingsAction,
@@ -4089,6 +4092,10 @@ impl VmdApp {
             PaletteActionKind::ToggleZenMode => self.toggle_zen_mode(window, cx),
             PaletteActionKind::ToggleFloatingToc => self.toggle_floating_toc(window, cx),
             PaletteActionKind::ToggleSyncSplitScroll => self.toggle_sync_split_scroll(window, cx),
+            PaletteActionKind::ExportHtml => self.export_active_tab_html(window, cx),
+            PaletteActionKind::ExportPdf => self.export_active_tab_pdf(window, cx),
+            PaletteActionKind::CopyRichHtml => self.copy_active_tab_rich_html(cx),
+            PaletteActionKind::PrintDocument => self.print_active_tab(cx),
             PaletteActionKind::ToggleWritingSquigglies => self.toggle_writing_squigglies(window, cx),
             PaletteActionKind::ToggleWritingPopover => self.toggle_writing_popover(window, cx),
             PaletteActionKind::ToggleSpellCheck => {
@@ -5166,6 +5173,212 @@ impl VmdApp {
         );
     }
 
+    pub fn export_active_tab_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            self.set_status("No active document to export", cx);
+            return;
+        };
+        let markdown = tab.content.clone();
+        let source_path = tab.path.clone();
+        let stem = source_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| tab.title.trim_end_matches(".md").to_string());
+        let title = stem.clone();
+        let default_dir = source_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| self.explorer.root.clone())
+            .or_else(dirs::document_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let suggested = format!("{stem}.html");
+        let opts = crate::export::ExportOptions::from_settings(&self.settings, title, source_path);
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+        let bg = cx.background_executor().clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(chosen))) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_status("Exporting standalone HTML…", cx);
+                });
+                let out_path = chosen.clone();
+                let res = bg
+                    .spawn(async move {
+                        crate::export::export_markdown_to_html_file(&markdown, &out_path, &opts)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok(report) => {
+                        let name = chosen
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| chosen.display().to_string());
+                        this.set_status(
+                            format!(
+                                "Exported HTML → {name} ({} diagram(s), {} embedded image(s))",
+                                report.diagrams_rendered, report.images_embedded
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        this.set_status(format!("HTML export failed: {err}"), cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn export_active_tab_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            self.set_status("No active document to export", cx);
+            return;
+        };
+        let markdown = tab.content.clone();
+        let source_path = tab.path.clone();
+        let stem = source_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| tab.title.trim_end_matches(".md").to_string());
+        let title = stem.clone();
+        let default_dir = source_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| self.explorer.root.clone())
+            .or_else(dirs::document_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let suggested = format!("{stem}.pdf");
+        let opts = crate::export::ExportOptions::for_pdf(&self.settings, title, source_path);
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+        let bg = cx.background_executor().clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(chosen))) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_status("Rendering print-ready PDF…", cx);
+                });
+                let out_path = chosen.clone();
+                let res = bg
+                    .spawn(async move {
+                        crate::export::export_markdown_to_pdf(&markdown, &out_path, &opts)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok(report) => {
+                        let name = chosen
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| chosen.display().to_string());
+                        let kb = (report.bytes as f64 / 1024.0).round() as usize;
+                        this.set_status(
+                            format!("Exported PDF → {name} ({kb} KB via {})", report.engine),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        this.set_status(format!("PDF export failed: {err}"), cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn copy_active_tab_rich_html(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            self.set_status("No active document to copy", cx);
+            return;
+        };
+        let markdown = tab.content.clone();
+        let title = tab.title.clone();
+        let source_path = tab.path.clone();
+        let opts = crate::export::ExportOptions::for_rich_clipboard(
+            &self.settings,
+            title,
+            source_path,
+        );
+        self.set_status("Rendering rich HTML for clipboard…", cx);
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg
+                .spawn(async move {
+                    let report = crate::export::export_markdown_to_html(&markdown, &opts);
+                    crate::export::copy_rich_html_to_clipboard(&report.html, &markdown)?;
+                    Ok::<usize, String>(report.diagrams_rendered)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(diagrams) => {
+                    let extra = if diagrams > 0 {
+                        format!(" (+ {diagrams} SVG diagram(s))")
+                    } else {
+                        String::new()
+                    };
+                    this.set_status(
+                        format!(
+                            "Copied rich HTML{extra} — paste into Word, Outlook, Confluence, or Notion"
+                        ),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    this.set_status(format!("Rich HTML copy failed: {err}"), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn print_active_tab(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            self.set_status("No active document to print", cx);
+            return;
+        };
+        let markdown = tab.content.clone();
+        let source_path = tab.path.clone();
+        let title = tab.title.trim_end_matches(".md").to_string();
+        let opts = crate::export::ExportOptions::for_pdf(&self.settings, title, source_path);
+        self.set_status("Preparing print preview…", cx);
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg
+                .spawn(async move {
+                    let mut report = crate::export::export_markdown_to_html(&markdown, &opts);
+                    report.html = report.html.replacen(
+                        "</body>",
+                        "<script>window.addEventListener('load',function(){setTimeout(function(){window.print();},150);});</script>\n</body>",
+                        1,
+                    );
+                    let stamp = SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let tmp = std::env::temp_dir().join(format!("vmd-print-{stamp}.html"));
+                    std::fs::write(&tmp, report.html.as_bytes())
+                        .map_err(|e| format!("Failed to write print preview HTML: {e}"))?;
+                    Ok::<PathBuf, String>(tmp)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(tmp) => {
+                    open_external_uri(&tmp.to_string_lossy());
+                    this.set_status("Opened print dialog in default browser", cx);
+                }
+                Err(err) => {
+                    this.set_status(format!("Print preview failed: {err}"), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Handles double-clicking a rendered Markdown block in View or Split mode.
     /// - In View mode (when `editor.doubleClickToEdit` is enabled): switches to Edit at `source_line`.
     /// - In Split mode: jumps and focuses the Editor cursor at `source_line`.
@@ -6102,6 +6315,23 @@ impl VmdApp {
         self.toggle_sync_split_scroll(window, cx);
     }
 
+    fn on_export_html(&mut self, _: &ExportHtmlAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.export_active_tab_html(window, cx);
+    }
+
+    fn on_export_pdf(&mut self, _: &ExportPdfAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.export_active_tab_pdf(window, cx);
+    }
+
+    fn on_copy_rich_html(
+        &mut self,
+        _: &CopyRichHtmlAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_active_tab_rich_html(cx);
+    }
+
     fn on_apply_writing_fix(
         &mut self,
         action: &ApplyWritingFixAction,
@@ -6874,6 +7104,9 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_toggle_writing_popover))
             .on_action(cx.listener(Self::on_toggle_floating_toc))
             .on_action(cx.listener(Self::on_toggle_sync_split_scroll))
+            .on_action(cx.listener(Self::on_export_html))
+            .on_action(cx.listener(Self::on_export_pdf))
+            .on_action(cx.listener(Self::on_copy_rich_html))
             .on_action(cx.listener(Self::on_apply_writing_fix))
             .on_action(cx.listener(Self::on_learn_writing_word))
             .on_action(cx.listener(Self::on_ignore_writing_word))
@@ -7027,6 +7260,12 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-g", ToggleWritingPopoverAction, None),
         KeyBinding::new("ctrl-alt-o", ToggleFloatingTocAction, None),
         KeyBinding::new("cmd-alt-o", ToggleFloatingTocAction, None),
+        KeyBinding::new("ctrl-shift-e", ExportHtmlAction, None),
+        KeyBinding::new("cmd-shift-e", ExportHtmlAction, None),
+        KeyBinding::new("ctrl-alt-p", ExportPdfAction, None),
+        KeyBinding::new("cmd-alt-p", ExportPdfAction, None),
+        KeyBinding::new("ctrl-alt-c", CopyRichHtmlAction, None),
+        KeyBinding::new("cmd-alt-c", CopyRichHtmlAction, None),
         KeyBinding::new("ctrl-/", ToggleShortcutsHelpAction, None),
         KeyBinding::new("cmd-/", ToggleShortcutsHelpAction, None),
         KeyBinding::new("shift-f1", ToggleShortcutsHelpAction, None),

@@ -291,3 +291,66 @@ fn cli_file_mutations_rename_and_json_paths_are_consistent() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_export_standalone_html_with_diagrams_and_stdin() {
+    let dir = std::env::temp_dir().join(format!(
+        "vmd_cli_export_html_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src_md = dir.join("arch.md");
+    let out_html = dir.join("out").join("arch.html");
+    let md = "\
+# Architecture
+
+```mermaid
+flowchart LR
+    A[User] --> B[VMD]
+```
+
+```rust
+let answer = 42;
+```
+";
+    std::fs::write(&src_md, md).unwrap();
+
+    let src_str = src_md.to_string_lossy().to_string();
+    let out_str = out_html.to_string_lossy().to_string();
+    let (code, stdout, stderr) = run_vmd(
+        &[
+            "export",
+            &src_str,
+            "--to",
+            "html",
+            "--out",
+            &out_str,
+            "--theme",
+            "github",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(json["format"], "html");
+    assert_eq!(json["diagrams_rendered"], 1);
+    assert_eq!(json["diagrams_failed"], 0);
+    assert!(out_html.is_file());
+
+    let rendered = std::fs::read_to_string(&out_html).unwrap();
+    assert!(rendered.starts_with("<!DOCTYPE html>"));
+    assert!(rendered.contains("<svg"));
+    assert!(rendered.contains("@media print"));
+    assert!(rendered.contains("vmd-code-block"));
+
+    // Stdin `-` export to stdout
+    let (code, stdin_out, stderr) = run_vmd(&["export", "-", "--to", "html"], Some(b"# Stdin\n\nHello **world**.\n"));
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let stdin_html = String::from_utf8(stdin_out).unwrap();
+    assert!(stdin_html.starts_with("<!DOCTYPE html>"));
+    assert!(stdin_html.contains("<strong>world</strong>"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

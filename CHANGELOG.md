@@ -22,6 +22,17 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.4.0] - 2026-12-07
+
+### Added
+
+- **Pure-Rust Standalone Single-File HTML Exporter (`src/export.rs`, `src/app.rs`, `Ctrl+Shift+E`)**: Export any Markdown document to a completely self-contained `.html` file bundling active `VmdPalette` CSS custom properties, Tree-sitter syntax-highlighted code blocks, GitHub Alerts / Obsidian Callouts, OKF Concept Cards, YAML frontmatter properties, footnotes, base64-embedded local images (`data:<mime>;base64,...`), inline pure-Rust SVG diagrams (Mermaid, Graphviz DOT, LaTeX Math), and a crisp `@media print` stylesheet.
+- **Copy as Rich HTML (`CF_HTML` Clipboard, `Ctrl+Alt+C`)**: Zero-extra-crate Win32 FFI writing both official Microsoft `CF_HTML` v0.9 (`"HTML Format"`) and `CF_UNICODETEXT` fallback to the clipboard so pasting into Word, Outlook, Confluence, Notion, or Teams preserves rich headings, tables, callouts, and syntax-highlighted code.
+- **Print-Ready Vector PDF Export & Browser Print (`Ctrl+Alt+P`, Command Palette)**: Exports print-styled standalone HTML to publication-grade vector PDFs via isolated headless Edge/Chrome (with Windows launcher-stub flush verification), plus a 1-click **`File: Print / Save as PDF in Browser…`** option.
+- **Headless CLI `vmd export` & MCP `vmd_export` Tool (`src/cli.rs`, `src/bin/vmd_cli.rs`, `src/mcp.rs`, `tests/cli_integration.rs`)**: Added `vmd export <file|-> [--to html|pdf] [--out <path>] [--theme dark|light|<preset>] [--no-embed-images] [--json]` (supporting stdin `-`) and the 17th MCP tool `vmd_export`.
+
+---
+
 ## [1.3.0] - 2026-12-07
 
 ### Added
