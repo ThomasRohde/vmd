@@ -8,6 +8,9 @@ use crate::app::VmdApp;
 use crate::state::{AppTheme, MermaidPreset, UpdateMode, ViewMode, VmdSettings};
 use crate::ui::{VmdPalette, tip};
 use crate::updater::UpdateState;
+use crate::writing::{
+    DEFAULT_LANGUAGETOOL_URL, LANGUAGETOOL_LANGUAGES, WritingDialect, WritingEngine,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsCategory {
@@ -249,6 +252,63 @@ const ALL_SETTINGS: &[SettingMeta] = &[
         prefix: "Editor",
         title: "Paste Clipboard Images as Obsidian ![[Embed]]",
         description: "When pasting screenshots into the editor (Ctrl+V / Ctrl+Shift+V), insert `![[pasted-....png]]` instead of portable Markdown `![](assets/pasted-....png)`.",
+    },
+    // Spell & Grammar Checking
+    SettingMeta {
+        id: "writing.spellCheck",
+        category: SettingsCategory::Editor,
+        common: true,
+        prefix: "Writing",
+        title: "Spell Checking",
+        description: "Check Markdown prose for spelling mistakes (skips YAML frontmatter, fenced code blocks, and inline code). Right-click or press Ctrl+. for suggestions.",
+    },
+    SettingMeta {
+        id: "writing.grammarCheck",
+        category: SettingsCategory::Editor,
+        common: true,
+        prefix: "Writing",
+        title: "Grammar & Style Checking",
+        description: "Check Markdown prose for grammar, agreement, punctuation, repetition, and clarity issues with 1-click quick fixes.",
+    },
+    SettingMeta {
+        id: "writing.showSquigglies",
+        category: SettingsCategory::Editor,
+        common: true,
+        prefix: "Writing",
+        title: "Show Squiggly Underlines",
+        description: "Display red (spelling), amber (grammar), and blue (style) wavy underlines in Editor and View mode. Disable to check quietly via the Status Bar popover (Ctrl+Alt+S).",
+    },
+    SettingMeta {
+        id: "writing.engine",
+        category: SettingsCategory::Editor,
+        common: true,
+        prefix: "Writing",
+        title: "Spell & Grammar Engine",
+        description: "Harper runs 100% offline in pure Rust (<5 ms, zero external runtimes, English + Markdown/wikilink aware). LanguageTool connects to a local or public LanguageTool HTTP server for 30+ languages.",
+    },
+    SettingMeta {
+        id: "writing.dialect",
+        category: SettingsCategory::Editor,
+        common: false,
+        prefix: "Writing",
+        title: "Harper English Dialect",
+        description: "Regional English spelling & idiom rules used by the built-in offline Harper engine.",
+    },
+    SettingMeta {
+        id: "writing.languageToolLanguage",
+        category: SettingsCategory::Editor,
+        common: false,
+        prefix: "Writing",
+        title: "LanguageTool Language",
+        description: "Language code sent to the LanguageTool `/v2/check` API when LanguageTool Server is selected.",
+    },
+    SettingMeta {
+        id: "writing.languageToolUrl",
+        category: SettingsCategory::Editor,
+        common: false,
+        prefix: "Writing",
+        title: "LanguageTool Server URL",
+        description: "Base URL for LanguageTool `/v2/check` (use `http://localhost:8081` for a private local server or `https://api.languagetool.org` for the public API).",
     },
     // Markdown & Diagrams
     SettingMeta {
@@ -1308,6 +1368,257 @@ fn render_setting_row(
                     VmdSettings::default().editor_paste_obsidian_embed
             },
         ),
+        "writing.spellCheck" => (
+            s.writing_spell_check != d.writing_spell_check,
+            bool_toggle(
+                meta.id,
+                s.writing_spell_check,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| {
+                        s.writing_spell_check = !s.writing_spell_check;
+                    });
+                }),
+            )
+            .into_any_element(),
+            |s| s.writing_spell_check = VmdSettings::default().writing_spell_check,
+        ),
+        "writing.grammarCheck" => (
+            s.writing_grammar_check != d.writing_grammar_check,
+            bool_toggle(
+                meta.id,
+                s.writing_grammar_check,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| {
+                        s.writing_grammar_check = !s.writing_grammar_check;
+                    });
+                }),
+            )
+            .into_any_element(),
+            |s| s.writing_grammar_check = VmdSettings::default().writing_grammar_check,
+        ),
+        "writing.showSquigglies" => (
+            s.writing_show_squigglies != d.writing_show_squigglies,
+            bool_toggle(
+                meta.id,
+                s.writing_show_squigglies,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| {
+                        s.writing_show_squigglies = !s.writing_show_squigglies;
+                    });
+                }),
+            )
+            .into_any_element(),
+            |s| s.writing_show_squigglies = VmdSettings::default().writing_show_squigglies,
+        ),
+        "writing.engine" => (
+            s.writing_engine != d.writing_engine,
+            segmented_pills(
+                meta.id,
+                &[
+                    (WritingEngine::Harper, WritingEngine::Harper.label()),
+                    (
+                        WritingEngine::LanguageTool,
+                        WritingEngine::LanguageTool.label(),
+                    ),
+                ],
+                s.writing_engine,
+                palette,
+                cx,
+                |this, val, window, cx| {
+                    this.update_settings(window, cx, |s| s.writing_engine = val);
+                },
+            )
+            .into_any_element(),
+            |s| s.writing_engine = VmdSettings::default().writing_engine,
+        ),
+        "writing.dialect" => (
+            s.writing_dialect != d.writing_dialect,
+            segmented_pills(
+                meta.id,
+                &[
+                    (WritingDialect::American, "US"),
+                    (WritingDialect::British, "UK"),
+                    (WritingDialect::Canadian, "CA"),
+                    (WritingDialect::Australian, "AU"),
+                    (WritingDialect::Indian, "IN"),
+                ],
+                s.writing_dialect,
+                palette,
+                cx,
+                |this, val, window, cx| {
+                    this.update_settings(window, cx, |s| s.writing_dialect = val);
+                },
+            )
+            .into_any_element(),
+            |s| s.writing_dialect = VmdSettings::default().writing_dialect,
+        ),
+        "writing.languageToolLanguage" => {
+            let current_lang = s.writing_languagetool_language.clone();
+            (
+                current_lang != d.writing_languagetool_language,
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.))
+                    .children(LANGUAGETOOL_LANGUAGES.iter().enumerate().map(|(i, &(code, label))| {
+                        let active = current_lang.eq_ignore_ascii_case(code);
+                        let code_str = code.to_string();
+                        div()
+                            .id(("lt-lang-pill", i))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if active { palette.accent } else { palette.border })
+                            .bg(if active {
+                                palette.accent_soft
+                            } else {
+                                palette.code_bg
+                            })
+                            .text_xs()
+                            .text_color(if active {
+                                palette.accent
+                            } else {
+                                palette.fg
+                            })
+                            .cursor_pointer()
+                            .hover(|st| st.border_color(palette.accent))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let c = code_str.clone();
+                                this.update_settings(window, cx, move |s| {
+                                    s.writing_languagetool_language = c;
+                                });
+                            }))
+                            .child(label)
+                    }))
+                    .into_any_element(),
+                |s| {
+                    s.writing_languagetool_language =
+                        VmdSettings::default().writing_languagetool_language
+                },
+            )
+        }
+        "writing.languageToolUrl" => {
+            let cur_url = s.writing_languagetool_url.clone();
+            let presets = [
+                (DEFAULT_LANGUAGETOOL_URL, "Local (localhost:8081)"),
+                ("https://api.languagetool.org", "Public API"),
+            ];
+            let control: AnyElement = if app.languagetool_url_editing
+                && let Some(input) = &app.languagetool_url_input
+            {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().w(px(300.)).child(Input::new(input)))
+                    .child(
+                        div()
+                            .id("lt-url-save")
+                            .px(px(9.))
+                            .py(px(5.))
+                            .rounded(px(4.))
+                            .bg(palette.accent)
+                            .text_color(rgb(0xffffff))
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.commit_languagetool_url(window, cx);
+                            }))
+                            .child("Save"),
+                    )
+                    .child(
+                        div()
+                            .id("lt-url-cancel")
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(palette.border)
+                            .text_xs()
+                            .text_color(palette.fg_muted)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_languagetool_url_edit(window, cx);
+                            }))
+                            .child("Cancel"),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(presets.iter().enumerate().map(|(i, &(url, label))| {
+                        let active = cur_url.trim_end_matches('/').eq_ignore_ascii_case(url);
+                        let u = url.to_string();
+                        div()
+                            .id(("lt-url-preset", i))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if active { palette.accent } else { palette.border })
+                            .bg(if active {
+                                palette.accent_soft
+                            } else {
+                                palette.code_bg
+                            })
+                            .text_xs()
+                            .text_color(if active {
+                                palette.accent
+                            } else {
+                                palette.fg
+                            })
+                            .cursor_pointer()
+                            .hover(|st| st.border_color(palette.accent))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let target = u.clone();
+                                this.update_settings(window, cx, move |s| {
+                                    s.writing_languagetool_url = target;
+                                });
+                            }))
+                            .child(label)
+                    }))
+                    .child(
+                        div()
+                            .id("lt-url-custom-btn")
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.code_bg)
+                            .text_xs()
+                            .text_color(palette.fg)
+                            .cursor_pointer()
+                            .hover(|st| st.border_color(palette.accent))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start_languagetool_url_edit(window, cx);
+                            }))
+                            .child("Custom URL…"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette.fg_muted)
+                            .child(cur_url.clone()),
+                    )
+                    .into_any_element()
+            };
+            (
+                cur_url != d.writing_languagetool_url,
+                control,
+                |s| {
+                    s.writing_languagetool_url = VmdSettings::default().writing_languagetool_url
+                },
+            )
+        }
         "mermaid.themePreset" => {
             let opts: Vec<(MermaidPreset, &'static str)> = MermaidPreset::ALL
                 .iter()

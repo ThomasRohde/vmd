@@ -22,6 +22,18 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.2.0] - 2026-12-07
+
+### Added
+
+- **Offline Pure-Rust Spellchecking & Grammar Checking (`harper-core`, `src/writing.rs`, `src/app.rs`)**: Embedded Automattic's `harper-core` engine for instant, offline, privacy-first English spellchecking and grammar/style checking with native Markdown & Obsidian `[[wikilink]]` awareness (automatically skipping YAML frontmatter, fenced code blocks, and inline code), 5 regional English dialects (`US`, `UK`, `CA`, `AU`, `IN`), and a persistent personal dictionary (`%APPDATA%\vmd\dictionary.txt`).
+- **Optional Multi-Language LanguageTool Server Backend (`src/writing.rs`, `src/ui/settings.rs`)**: Added optional support for LanguageTool `/v2/check` HTTP servers (`http://localhost:8081`, `https://api.languagetool.org`, or any custom endpoint) across `auto`, `en-US`, `en-GB`, `da-DK`, `de-DE`, `fr`, `es`, and `nl`, masking Markdown non-prose regions with exact character lengths for 1:1 offset mapping.
+- **Optional Squiggly Underlines & Context-Aware Suggestions (`src/writing.rs`, `src/ui/viewer.rs`, `src/ui/overlays.rs`, `src/ui/status_bar.rs`)**:
+  - **Edit & Split Mode**: Native red (spelling), amber (grammar), and blue (style) wavy underlines, diagnostic hover explanations, right-click context menu suggestions (`Replace with "…"`, `Remove "…"`, `Add to Dictionary`, `Ignore`), and **`Ctrl+.`** keyboard quick-fix Code Actions.
+  - **View Mode & Status Bar Suggestions Popover (`Ctrl+Alt+G`)**: Optional wavy underlines on rendered Markdown prose with hover tooltips and a floating bottom-right **Spelling & Grammar** popover to apply 1-click fixes in View/Split/Edit mode, jump to lines, manage learned/ignored words, or toggle squiggly underlines on/off anytime (**`Ctrl+Alt+S`** or `writing.showSquigglies`).
+
+---
+
 ## [1.1.0] - 2026-12-07
 
 ### Added

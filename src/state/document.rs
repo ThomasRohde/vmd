@@ -2,6 +2,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
 use gpui_kit::component::input::EditorState;
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dialects::DialectOptions;
 use crate::markdown::{MarkdownDocument, parse_markdown_with_options};
+use crate::writing::{TabWritingShared, WritingIssue};
 
 /// Editing/viewing mode of a Markdown document tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +95,14 @@ pub struct DocumentTab {
     pub external_reload_count: usize,
     /// Non-destructive external disk conflict flag when file changed on disk while tab had unsaved edits.
     pub disk_conflict: bool,
+    /// Latest spelling, grammar & style diagnostics for this tab.
+    pub writing_issues: Vec<WritingIssue>,
+    /// Shared view of writing diagnostics consumed by Editor's `SpellChecker`, `CodeActionProvider`, and context menu.
+    pub writing_shared: Arc<RwLock<TabWritingShared>>,
+    /// Non-fatal error from optional LanguageTool server (e.g. unreachable localhost:8081).
+    pub writing_error: Option<String>,
+    /// Monotonic counter to discard stale async background writing check results.
+    pub writing_generation: u64,
 }
 
 impl DocumentTab {
@@ -146,6 +156,10 @@ impl DocumentTab {
             change_cursor: 0,
             external_reload_count: 0,
             disk_conflict: false,
+            writing_issues: Vec::new(),
+            writing_shared: Arc::new(RwLock::new(TabWritingShared::default())),
+            writing_error: None,
+            writing_generation: 0,
         }
     }
 

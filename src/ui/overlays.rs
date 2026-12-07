@@ -2,9 +2,13 @@ use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::app::{ModeEdit, ModeSplit, ModeView, SaveFileAction, ToggleZenModeAction, VmdApp};
+use crate::app::{
+    ModeEdit, ModeSplit, ModeView, SaveFileAction, ToggleWritingSquiggliesAction,
+    ToggleZenModeAction, VmdApp,
+};
 use crate::state::{AppTheme, ViewMode};
-use crate::ui::{VmdPalette, tip_action};
+use crate::ui::{VmdPalette, tip, tip_action};
+use crate::writing::{WritingEngine, WritingIssueKind};
 
 /// Floating bottom-right Theme Picker popover anchored above the bottom status bar.
 pub fn render_theme_picker_popover(
@@ -382,6 +386,14 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             ShortcutRow {
                 keys: "Ctrl+Shift+V",
                 label: "Paste clipboard image as PNG",
+            },
+            ShortcutRow {
+                keys: "Ctrl+.",
+                label: "Quick-fix spelling & grammar suggestions",
+            },
+            ShortcutRow {
+                keys: "Ctrl+Alt+S / Ctrl+Alt+G",
+                label: "Toggle squiggly underlines / Suggestions list",
             },
         ],
     },
@@ -815,4 +827,459 @@ fn zen_mode_btn<A: Action + Clone>(
         })
         .on_click(on_click)
         .child(label)
+}
+
+/// Floating bottom-right Spell & Grammar Suggestions popover anchored above the status bar.
+/// Lets users inspect every spelling/grammar/style issue, toggle squiggly underlines on/off,
+/// apply 1-click fixes in View, Split, or Edit mode, add words to their personal dictionary,
+/// or jump directly to any issue.
+pub fn render_writing_popover(
+    app: &VmdApp,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let active_tab = app.active_tab();
+    let issues = active_tab
+        .map(|t| t.writing_issues.clone())
+        .unwrap_or_default();
+    let writing_err = active_tab.and_then(|t| t.writing_error.clone());
+    let show_squigglies = app.settings.writing_show_squigglies;
+    let engine_label = match app.settings.writing_engine {
+        WritingEngine::Harper => format!("Harper · {}", app.settings.writing_dialect.label()),
+        WritingEngine::LanguageTool => format!(
+            "LanguageTool · {}",
+            app.settings.writing_languagetool_language
+        ),
+    };
+    let spell_count = issues
+        .iter()
+        .filter(|i| i.kind == WritingIssueKind::Spelling)
+        .count();
+    let grammar_count = issues
+        .iter()
+        .filter(|i| i.kind == WritingIssueKind::Grammar)
+        .count();
+    let style_count = issues
+        .iter()
+        .filter(|i| i.kind == WritingIssueKind::Style)
+        .count();
+
+    div()
+        .id("writing-popover-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+            this.close_writing_popover(window, cx);
+        }))
+        .child(
+            div()
+                .id("writing-popover")
+                .absolute()
+                .right(px(14.))
+                .bottom(px(30.))
+                .w(px(430.))
+                .max_h(px(470.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.sidebar_bg)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                // Header
+                .child(
+                    div()
+                        .px(px(12.))
+                        .py(px(9.))
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .bg(palette.code_header_bg)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            Icon::new(IconName::Check)
+                                                .size(px(13.))
+                                                .text_color(palette.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.fg_heading)
+                                                .child("Spelling & Grammar"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(palette.fg_muted)
+                                        .truncate()
+                                        .child(engine_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id("writing-toggle-squigglies-pill")
+                                        .px(px(7.))
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(if show_squigglies {
+                                            palette.accent
+                                        } else {
+                                            palette.border
+                                        })
+                                        .bg(if show_squigglies {
+                                            palette.accent_soft
+                                        } else {
+                                            palette.editor_bg
+                                        })
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if show_squigglies {
+                                            palette.accent
+                                        } else {
+                                            palette.fg_muted
+                                        })
+                                        .cursor_pointer()
+                                        .tooltip(tip_action(
+                                            "Toggle squiggly underlines in Editor & View",
+                                            ToggleWritingSquiggliesAction,
+                                        ))
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_writing_squigglies(window, cx);
+                                        }))
+                                        .child(if show_squigglies {
+                                            "Squiggles ON"
+                                        } else {
+                                            "Squiggles OFF"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("writing-popover-close")
+                                        .p(px(2.))
+                                        .rounded(px(3.))
+                                        .text_color(palette.fg_muted)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_writing_popover(window, cx);
+                                        }))
+                                        .child(Icon::new(IconName::Close).size(px(11.))),
+                                ),
+                        ),
+                )
+                // Summary bar
+                .child(
+                    div()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.))
+                        .text_color(palette.fg_muted)
+                        .child(format!(
+                            "{spell_count} spelling · {grammar_count} grammar · {style_count} style"
+                        ))
+                        .child(
+                            div()
+                                .id("writing-open-settings-link")
+                                .text_color(palette.accent)
+                                .cursor_pointer()
+                                .hover(|s| s.underline())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.writing_popover_open = false;
+                                    if !this.settings_open {
+                                        this.toggle_settings(window, cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Settings…"),
+                        ),
+                )
+                // Optional LanguageTool error banner
+                .when_some(writing_err, |el, err| {
+                    el.child(
+                        div()
+                            .mx(px(10.))
+                            .mt(px(8.))
+                            .p(px(8.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(palette.danger)
+                            .bg(palette.code_bg)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.danger)
+                                    .child(err),
+                            )
+                            .child(
+                                div()
+                                    .id("writing-fallback-harper")
+                                    .self_start()
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .bg(palette.accent)
+                                    .text_color(rgb(0xffffff))
+                                    .text_size(px(11.))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.update_settings(window, cx, |s| {
+                                            s.writing_engine = WritingEngine::Harper;
+                                        });
+                                    }))
+                                    .child("Switch to Offline Harper"),
+                            ),
+                    )
+                })
+                // Issue list
+                .child(
+                    div()
+                        .id("writing-issues-scroll")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .p(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .when(issues.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .py(px(28.))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_color(palette.fg_muted)
+                                    .child(
+                                        Icon::new(IconName::Check)
+                                            .size(px(20.))
+                                            .text_color(palette.success),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.fg_heading)
+                                            .child("No spelling or grammar issues found"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .child("Right-click squiggles or press Ctrl+. in Edit mode for quick fixes."),
+                                    ),
+                            )
+                        })
+                        .children(issues.into_iter().take(60).enumerate().map(|(idx, issue)| {
+                            let badge_color = match issue.kind {
+                                WritingIssueKind::Spelling => palette.danger,
+                                WritingIssueKind::Grammar => palette.warning,
+                                WritingIssueKind::Style => palette.accent,
+                            };
+                            let jump_byte = issue.byte_range.start;
+                            let jump_line = issue.line;
+                            let orig_for_learn = issue.original.clone();
+                            let orig_for_ignore = issue.original.clone();
+                            let range_for_fixes = issue.byte_range.clone();
+                            let is_spelling = issue.kind == WritingIssueKind::Spelling;
+
+                            div()
+                                .id(("writing-issue-card", idx))
+                                .p(px(9.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .bg(palette.editor_bg)
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(3.))
+                                                        .bg(badge_color)
+                                                        .text_color(rgb(0xffffff))
+                                                        .text_size(px(10.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .flex_shrink_0()
+                                                        .child(issue.kind.label()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(palette.fg_heading)
+                                                        .truncate()
+                                                        .child(format!("“{}”", issue.original)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("writing-jump", idx))
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(3.))
+                                                .bg(palette.code_bg)
+                                                .text_size(px(10.))
+                                                .text_color(palette.fg_muted)
+                                                .cursor_pointer()
+                                                .tooltip(tip("Jump to this line"))
+                                                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.jump_to_writing_issue(
+                                                        jump_byte,
+                                                        jump_line,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(format!("L{}", issue.line)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(palette.fg_muted)
+                                        .child(issue.message),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .children(issue.suggestions.into_iter().take(4).enumerate().map(
+                                            |(s_idx, sug)| {
+                                                let range = range_for_fixes.clone();
+                                                let repl = sug.replacement.clone();
+                                                div()
+                                                    .id(("writing-sug", idx * 16 + s_idx))
+                                                    .px(px(7.))
+                                                    .py(px(2.))
+                                                    .rounded(px(4.))
+                                                    .border_1()
+                                                    .border_color(palette.accent)
+                                                    .bg(palette.accent_soft)
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(palette.accent)
+                                                    .cursor_pointer()
+                                                    .tooltip(tip("Apply this suggestion"))
+                                                    .hover(|s| {
+                                                        s.bg(palette.accent).text_color(rgb(0xffffff))
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.apply_writing_fix(
+                                                                range.clone(),
+                                                                &repl,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(sug.label)
+                                            },
+                                        ))
+                                        .when(is_spelling, |el| {
+                                            el.child(
+                                                div()
+                                                    .id(("writing-dict", idx))
+                                                    .px(px(6.))
+                                                    .py(px(2.))
+                                                    .rounded(px(4.))
+                                                    .border_1()
+                                                    .border_color(palette.border)
+                                                    .bg(palette.sidebar_bg)
+                                                    .text_size(px(10.))
+                                                    .text_color(palette.fg_muted)
+                                                    .cursor_pointer()
+                                                    .tooltip(tip("Add word to personal dictionary"))
+                                                    .hover(|s| {
+                                                        s.bg(palette.hover_bg).text_color(palette.fg)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _window, cx| {
+                                                            this.learn_writing_word(
+                                                                &orig_for_learn,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("+ Dict"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id(("writing-ignore", idx))
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(4.))
+                                                .text_size(px(10.))
+                                                .text_color(palette.fg_muted)
+                                                .cursor_pointer()
+                                                .tooltip(tip("Ignore for this session"))
+                                                .hover(|s| {
+                                                    s.bg(palette.hover_bg).text_color(palette.fg)
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, _window, cx| {
+                                                        this.ignore_writing_word(
+                                                            &orig_for_ignore,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child("Ignore"),
+                                        ),
+                                )
+                        })),
+                ),
+        )
 }

@@ -2,7 +2,10 @@ use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::app::{OpenThemePickerAction, ToggleFollowAgent, ToggleShortcutsHelpAction, VmdApp};
+use crate::app::{
+    OpenThemePickerAction, ToggleFollowAgent, ToggleShortcutsHelpAction,
+    ToggleWritingPopoverAction, VmdApp,
+};
 use crate::ui::{VmdPalette, tip, tip_action};
 use crate::updater::UpdateState;
 use crate::workspace::approx_tokens;
@@ -254,6 +257,59 @@ pub fn render_status_bar(
                             "Manual"
                         }),
                 )
+                .when(active_tab.is_some(), |el| {
+                    let issues = active_tab
+                        .map(|t| t.writing_issues.as_slice())
+                        .unwrap_or(&[]);
+                    let count = issues.len();
+                    let has_err = active_tab.is_some_and(|t| t.writing_error.is_some());
+                    let enabled =
+                        app.settings.writing_spell_check || app.settings.writing_grammar_check;
+                    let squigglies = app.settings.writing_show_squigglies;
+                    let pill_label = if !enabled {
+                        "Proof Off".to_string()
+                    } else if has_err {
+                        "! Proof Error".to_string()
+                    } else if count == 0 {
+                        if squigglies {
+                            "✓ Proof".to_string()
+                        } else {
+                            "✓ Proof (no lines)".to_string()
+                        }
+                    } else if count == 1 {
+                        "1 Issue".to_string()
+                    } else {
+                        format!("{count} Issues")
+                    };
+                    el.child(
+                        div()
+                            .id("status-writing-pill")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .bg(if app.writing_popover_open {
+                                Hsla::from(rgba(0xffffff2e))
+                            } else if count > 0 && enabled {
+                                Hsla::from(rgba(0xd2992244))
+                            } else {
+                                transparent_black()
+                            })
+                            .opacity(if enabled { 0.96 } else { 0.72 })
+                            .tooltip(tip_action(
+                                "Spelling & Grammar Suggestions — click to inspect/fix or toggle squiggly underlines (Ctrl+Alt+G)",
+                                ToggleWritingPopoverAction,
+                            ))
+                            .hover(|s| s.bg(rgba(0xffffff28)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_writing_popover(window, cx);
+                            }))
+                            .child(pill_label),
+                    )
+                })
                 .child(
                     div()
                         .id("status-mcp-pill")

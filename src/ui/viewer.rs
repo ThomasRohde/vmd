@@ -2871,6 +2871,9 @@ enum InlineLinkTarget {
         resolved: bool,
     },
     Tag(String),
+    WritingIssue {
+        tooltip: String,
+    },
 }
 
 /// Renders a paragraph with hybrid inline LaTeX math support:
@@ -3025,6 +3028,11 @@ fn render_interactive_inlines(
                     InlineLinkTarget::Tag(tag) => {
                         this.search_for_tag(&tag, window, cx);
                     }
+                    InlineLinkTarget::WritingIssue { .. } => {
+                        if !this.writing_popover_open {
+                            this.toggle_writing_popover(window, cx);
+                        }
+                    }
                 });
             }
         })
@@ -3050,6 +3058,7 @@ fn render_interactive_inlines(
                             }
                         }
                         InlineLinkTarget::Tag(tag) => format!("Search workspace for #{tag}"),
+                        InlineLinkTarget::WritingIssue { tooltip } => tooltip.clone(),
                     };
                     return Some(tip(msg)(window, app_cx));
                 }
@@ -3091,10 +3100,151 @@ fn build_inline_styled_text(
     if text.is_empty() {
         return (StyledText::new(" "), Vec::new());
     }
+    if app.settings.writing_show_squigglies
+        && let Some(tab) = app.active_tab()
+        && !tab.writing_issues.is_empty()
+    {
+        overlay_writing_squigglies_on_runs(
+            &text,
+            &mut runs,
+            &mut links,
+            &tab.writing_issues,
+            &code_font.family,
+            palette,
+        );
+    }
     (
         StyledText::new(SharedString::from(text)).with_runs(runs),
         links,
     )
+}
+
+fn overlay_writing_squigglies_on_runs(
+    text: &str,
+    runs: &mut Vec<TextRun>,
+    links: &mut Vec<(Range<usize>, InlineLinkTarget)>,
+    issues: &[crate::writing::WritingIssue],
+    code_font_family: &SharedString,
+    palette: &VmdPalette,
+) {
+    // Collect non-overlapping matches of detected writing issues inside plain prose runs.
+    let mut matches: Vec<(Range<usize>, crate::writing::WritingIssueKind, String)> = Vec::new();
+    for issue in issues {
+        let needle = issue.original.as_str();
+        if needle.is_empty() || needle.len() > text.len() {
+            continue;
+        }
+        let mut search_start = 0usize;
+        while let Some(rel) = text[search_start..].find(needle) {
+            let start = search_start + rel;
+            let end = start + needle.len();
+            search_start = end;
+
+            let left_ok = start == 0
+                || !text[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric);
+            let right_ok = end == text.len()
+                || !text[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric);
+            if !left_ok || !right_ok {
+                continue;
+            }
+            // Skip spans overlapping existing clickable links or already-matched issues
+            if links.iter().any(|(r, _)| r.start < end && start < r.end)
+                || matches.iter().any(|(r, _, _)| r.start < end && start < r.end)
+            {
+                continue;
+            }
+            let preview = if issue.suggestions.is_empty() {
+                String::new()
+            } else {
+                let s: Vec<&str> = issue
+                    .suggestions
+                    .iter()
+                    .take(3)
+                    .map(|x| x.label.as_str())
+                    .collect();
+                format!(" → {}", s.join(", "))
+            };
+            let tip_text = format!(
+                "{}: {}{} (Click for suggestions)",
+                issue.kind.label(),
+                issue.message,
+                preview
+            );
+            matches.push((start..end, issue.kind, tip_text));
+        }
+    }
+    if matches.is_empty() {
+        return;
+    }
+    matches.sort_by_key(|(r, _, _)| r.start);
+
+    // Split `runs` cleanly to apply wavy underlines without touching inline-code runs.
+    let mut new_runs: Vec<TextRun> = Vec::with_capacity(runs.len() + matches.len() * 2);
+    let mut cursor = 0usize;
+    let mut accepted_links: Vec<(Range<usize>, InlineLinkTarget)> = Vec::new();
+
+    for run in runs.drain(..) {
+        let run_start = cursor;
+        let run_end = cursor + run.len;
+        cursor = run_end;
+
+        let is_code_run = run.font.family == *code_font_family;
+        if is_code_run {
+            new_runs.push(run);
+            continue;
+        }
+
+        let mut pos = run_start;
+        for (m_range, kind, tip_text) in &matches {
+            if m_range.end <= pos || m_range.start >= run_end {
+                continue;
+            }
+            let seg_start = m_range.start.max(pos);
+            let seg_end = m_range.end.min(run_end);
+            if seg_start > pos {
+                let mut before = run.clone();
+                before.len = seg_start - pos;
+                new_runs.push(before);
+            }
+            let color: Hsla = match kind {
+                crate::writing::WritingIssueKind::Spelling => palette.danger,
+                crate::writing::WritingIssueKind::Grammar => palette.warning,
+                crate::writing::WritingIssueKind::Style => palette.accent,
+            };
+            let mut underlined = run.clone();
+            underlined.len = seg_end - seg_start;
+            underlined.underline = Some(UnderlineStyle {
+                thickness: px(1.5),
+                color: Some(color),
+                wavy: true,
+            });
+            new_runs.push(underlined);
+            if seg_start == m_range.start && seg_end == m_range.end {
+                accepted_links.push((
+                    m_range.clone(),
+                    InlineLinkTarget::WritingIssue {
+                        tooltip: tip_text.clone(),
+                    },
+                ));
+            }
+            pos = seg_end;
+        }
+        if pos < run_end {
+            let mut after = run;
+            after.len = run_end - pos;
+            new_runs.push(after);
+        }
+    }
+
+    *runs = new_runs;
+    links.extend(accepted_links);
+    links.sort_by_key(|(r, _)| r.start);
 }
 
 #[derive(Clone, Copy)]

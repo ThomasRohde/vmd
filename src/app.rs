@@ -43,7 +43,8 @@ use crate::ui::graph::{
     GraphScope, VaultGraphLayout, build_vault_graph_layout, render_graph_surface,
 };
 use crate::ui::overlays::{
-    render_shortcuts_help_modal, render_theme_picker_popover, render_zen_hud,
+    render_shortcuts_help_modal, render_theme_picker_popover, render_writing_popover,
+    render_zen_hud,
 };
 use crate::ui::palette::{PaletteActionKind, PaletteMode, build_palette_items, render_palette_modal};
 use crate::ui::settings::render_settings_surface;
@@ -62,6 +63,12 @@ use crate::ui::{SettingsCategory, VmdPalette, tip_action};
 use crate::workspace::{
     SearchHit, approx_tokens, byte_offset_to_line, collect_workspace_markdown_files,
     extract_file_tasks, search_markdown,
+};
+use crate::writing::{
+    ApplyWritingFixAction, IgnoreWritingWordAction, LearnWritingWordAction, UserDictionary,
+    VmdSpellChecker, VmdWritingCodeActionProvider, WritingEngine, WritingIssueKind,
+    apply_writing_suggestion_to_text, build_editor_writing_context_menu, check_markdown_writing,
+    sync_editor_writing_diagnostics,
 };
 
 actions!(
@@ -103,6 +110,8 @@ actions!(
         OpenGraphViewAction,
         ToggleThemeAction,
         OpenThemePickerAction,
+        ToggleWritingSquiggliesAction,
+        ToggleWritingPopoverAction,
         ToggleShortcutsHelpAction,
         ToggleShortcutsHelpViewAction,
         OpenSettingsAction,
@@ -287,6 +296,14 @@ pub struct VmdApp {
     global_shortcut_sub: Option<Subscription>,
     pub global_shortcut_error: Option<String>,
 
+    // Spell & Grammar Checking State
+    pub user_dictionary: Arc<RwLock<UserDictionary>>,
+    pub writing_ignored_words: HashSet<String>,
+    pub writing_popover_open: bool,
+    pub languagetool_url_editing: bool,
+    pub languagetool_url_input: Option<Entity<InputState>>,
+    languagetool_url_sub: Option<Subscription>,
+
     // Interactive GPU Vault Graph View (Milestone 5)
     pub graph_open: bool,
     pub vault_graph: Option<VaultGraphLayout>,
@@ -446,6 +463,12 @@ impl VmdApp {
             global_shortcut_input: None,
             global_shortcut_sub: None,
             global_shortcut_error: None,
+            user_dictionary: Arc::new(RwLock::new(UserDictionary::load())),
+            writing_ignored_words: HashSet::new(),
+            writing_popover_open: false,
+            languagetool_url_editing: false,
+            languagetool_url_input: None,
+            languagetool_url_sub: None,
             graph_open: false,
             vault_graph: None,
             graph_scope: GraphScope::Global,
@@ -591,6 +614,7 @@ impl VmdApp {
         // Background-index Vault, OKF bundle metadata, backlinks, and LSP completions on startup
         // (runs off-thread so frame-1 cold-open remains instantaneous).
         app.refresh_vault_and_backlinks(cx);
+        app.schedule_writing_check_for_active_tab(140, cx);
 
         // Apply optional initial section / line jump after initial layout settles
         if let Some(sec_q) = gui_opts.section {
@@ -1253,6 +1277,7 @@ impl VmdApp {
         self.tabs.push(tab);
         self.active_tab_index = Some(self.tabs.len() - 1);
         self.history.record_file(&path);
+        self.schedule_writing_check_for_active_tab(100, cx);
     }
 
     pub fn open_file_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1381,6 +1406,7 @@ impl VmdApp {
             }
             self.queue_diagrams_for_active_tab(cx);
             self.refresh_vault_and_backlinks(cx);
+            self.schedule_writing_check_for_active_tab(60, cx);
             self.persist_session_async(Some(window), cx);
             cx.notify();
         }
@@ -2119,12 +2145,34 @@ impl VmdApp {
         };
         let tab_id = tab.id;
         let had_sub = tab.editor_subscription.is_some();
+        let writing_shared = tab.writing_shared.clone();
+        let existing_issues = tab.writing_issues.clone();
+        let show_squigglies = self.settings.writing_show_squigglies;
+        let spell_enabled = self.settings.writing_spell_check;
+        if let Ok(mut g) = writing_shared.write() {
+            g.issues = existing_issues.clone();
+            g.show_squigglies = show_squigglies;
+            g.spell_check = spell_enabled;
+        }
         let editor = tab.ensure_editor(&settings_snapshot, window, cx);
         if !had_sub {
             let snap = self.completion_snapshot.clone();
-            editor.update(cx, |state, _| {
+            let spell_checker = Rc::new(VmdSpellChecker {
+                shared: writing_shared.clone(),
+                user_dict: self.user_dictionary.clone(),
+            });
+            let code_action_provider = Rc::new(VmdWritingCodeActionProvider {
+                shared: writing_shared.clone(),
+            });
+            editor.update(cx, |state, cx| {
                 state.lsp_mut().completion_provider =
                     Some(Rc::new(VmdCompletionProvider { snapshot: snap }));
+                state
+                    .lsp_mut()
+                    .code_action_providers
+                    .push(code_action_provider);
+                state.set_spell_checker(Some(spell_checker), cx);
+                sync_editor_writing_diagnostics(state, &existing_issues, show_squigglies);
             });
             let sub = cx.subscribe_in(&editor, window, move |this, editor, event, _window, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -2146,6 +2194,11 @@ impl VmdApp {
                         if this.auto_save && this.tabs[pos].path.is_some() {
                             this.schedule_autosave(cx);
                         }
+                        let delay_ms = match this.settings.writing_engine {
+                            WritingEngine::Harper => 320,
+                            WritingEngine::LanguageTool => 900,
+                        };
+                        this.schedule_writing_check_for_tab(tab_id, delay_ms, cx);
                         cx.notify();
                     }
                 }
@@ -2266,6 +2319,307 @@ impl VmdApp {
         } else {
             self.enter_zen_mode(window, cx);
         }
+    }
+
+    // ========================================================================
+    // Spell & Grammar Checking (Harper Offline + Optional LanguageTool Server)
+    // ========================================================================
+
+    pub fn schedule_writing_check_for_active_tab(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
+        if let Some(tab_id) = self.active_tab().map(|t| t.id) {
+            self.schedule_writing_check_for_tab(tab_id, delay_ms, cx);
+        }
+    }
+
+    pub fn schedule_writing_check_for_tab(
+        &mut self,
+        tab_id: u64,
+        delay_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        self.tabs[pos].writing_generation = self.tabs[pos].writing_generation.wrapping_add(1);
+        let generation = self.tabs[pos].writing_generation;
+        let cfg = self.settings.writing_check_config();
+
+        if !cfg.is_enabled() {
+            self.tabs[pos].writing_issues.clear();
+            self.tabs[pos].writing_error = None;
+            self.sync_tab_writing_to_editor(pos, cx);
+            cx.notify();
+            return;
+        }
+
+        let content = self.tabs[pos].content.clone();
+        let user_words: Vec<String> = self
+            .user_dictionary
+            .read()
+            .map(|d| d.words().to_vec())
+            .unwrap_or_default();
+        let ignored = self.writing_ignored_words.clone();
+        let bg = cx.background_executor().clone();
+
+        cx.spawn(async move |this, cx| {
+            if delay_ms > 0 {
+                bg.timer(Duration::from_millis(delay_ms)).await;
+            }
+            let result = bg
+                .spawn(async move { check_markdown_writing(&content, &cfg, &user_words, &ignored) })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                let Some(idx) = app.tabs.iter().position(|t| t.id == tab_id) else {
+                    return;
+                };
+                if app.tabs[idx].writing_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(issues) => {
+                        app.tabs[idx].writing_issues = issues;
+                        app.tabs[idx].writing_error = None;
+                    }
+                    Err(err) => {
+                        app.tabs[idx].writing_issues.clear();
+                        app.tabs[idx].writing_error = Some(err);
+                    }
+                }
+                app.sync_tab_writing_to_editor(idx, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sync_tab_writing_to_editor(&mut self, tab_idx: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let show_squigglies = self.settings.writing_show_squigglies;
+        let spell_enabled = self.settings.writing_spell_check;
+        let issues = tab.writing_issues.clone();
+        let shared = tab.writing_shared.clone();
+        if let Ok(mut g) = shared.write() {
+            g.issues = issues.clone();
+            g.show_squigglies = show_squigglies;
+            g.spell_check = spell_enabled;
+        }
+        if let Some(editor) = tab.editor.clone() {
+            let spell_checker = Rc::new(VmdSpellChecker {
+                shared: shared.clone(),
+                user_dict: self.user_dictionary.clone(),
+            });
+            editor.update(cx, |state, cx| {
+                state.set_spell_checker(Some(spell_checker), cx);
+                sync_editor_writing_diagnostics(state, &issues, show_squigglies);
+            });
+        }
+    }
+
+    pub fn sync_all_tabs_writing_display(&mut self, cx: &mut Context<Self>) {
+        for idx in 0..self.tabs.len() {
+            self.sync_tab_writing_to_editor(idx, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_writing_squigglies(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.settings.writing_show_squigglies;
+        self.update_settings(window, cx, |s| s.writing_show_squigglies = next);
+        self.set_status(
+            if next {
+                "Spell & grammar squiggly underlines ON"
+            } else {
+                "Spell & grammar squiggly underlines OFF"
+            },
+            cx,
+        );
+    }
+
+    pub fn toggle_writing_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.writing_popover_open = !self.writing_popover_open;
+        if self.writing_popover_open {
+            self.theme_picker_open = false;
+            self.shortcuts_help_open = false;
+            self.tab_context_menu = None;
+            self.explorer_context_menu = None;
+            self.schedule_writing_check_for_active_tab(0, cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_writing_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.writing_popover_open {
+            self.writing_popover_open = false;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn apply_writing_fix(
+        &mut self,
+        byte_range: Range<usize>,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.active_tab_index else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        if let Some(editor) = tab.editor.clone() {
+            let text = editor.read(cx).value().to_string();
+            if byte_range.start <= byte_range.end && byte_range.end <= text.len() {
+                let edit = lsp_types::TextEdit {
+                    range: lsp_types::Range {
+                        start: crate::writing::byte_offset_to_lsp_position(&text, byte_range.start),
+                        end: crate::writing::byte_offset_to_lsp_position(&text, byte_range.end),
+                    },
+                    new_text: replacement.to_string(),
+                };
+                editor.update(cx, |state, cx| {
+                    state.apply_lsp_edits(&vec![edit], window, cx);
+                });
+                self.schedule_writing_check_for_active_tab(80, cx);
+                self.set_status("Applied writing suggestion", cx);
+            }
+            return;
+        }
+
+        let Some(updated) =
+            apply_writing_suggestion_to_text(&tab.content, byte_range, replacement)
+        else {
+            return;
+        };
+        let opts = self.settings.dialect_options();
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            tab.update_content_and_reparse_with_options(updated, opts);
+        }
+        self.queue_diagrams_for_active_tab(cx);
+        if self.auto_save && self.active_tab().is_some_and(|t| t.path.is_some()) {
+            self.schedule_autosave(cx);
+        }
+        self.schedule_writing_check_for_active_tab(40, cx);
+        self.set_status("Applied writing suggestion", cx);
+    }
+
+    pub fn learn_writing_word(&mut self, word: &str, cx: &mut Context<Self>) {
+        let trimmed = word.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let added = self
+            .user_dictionary
+            .write()
+            .map(|mut d| d.add_word(trimmed))
+            .unwrap_or(false);
+        if added {
+            let dict_snapshot = self.user_dictionary.read().ok().map(|d| d.clone());
+            if let Some(dict) = dict_snapshot {
+                cx.background_executor()
+                    .spawn(async move {
+                        dict.save();
+                    })
+                    .detach();
+            }
+        }
+        let lower = trimmed.to_lowercase();
+        for tab in &mut self.tabs {
+            tab.writing_issues.retain(|i| {
+                !(i.kind == WritingIssueKind::Spelling && i.original.trim().to_lowercase() == lower)
+            });
+        }
+        self.sync_all_tabs_writing_display(cx);
+        self.set_status(format!("Added “{trimmed}” to personal dictionary"), cx);
+    }
+
+    pub fn ignore_writing_word(&mut self, word: &str, cx: &mut Context<Self>) {
+        let trimmed = word.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_lowercase();
+        self.writing_ignored_words.insert(lower.clone());
+        for tab in &mut self.tabs {
+            tab.writing_issues
+                .retain(|i| i.original.trim().to_lowercase() != lower);
+        }
+        self.sync_all_tabs_writing_display(cx);
+        self.set_status(format!("Ignored “{trimmed}” for this session"), cx);
+    }
+
+    pub fn jump_to_writing_issue(
+        &mut self,
+        byte_offset: usize,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.writing_popover_open = false;
+        let Some(tab_idx) = self.active_tab_index else {
+            return;
+        };
+        if let Some(editor) = self.tabs.get(tab_idx).and_then(|t| t.editor.clone()) {
+            let text = editor.read(cx).value().to_string();
+            let pos = crate::writing::byte_offset_to_lsp_position(&text, byte_offset);
+            editor.update(cx, |state, cx| {
+                state.set_cursor_position(pos, window, cx);
+                state.focus(window, cx);
+            });
+        }
+        self.scroll_to_source_line(line, cx);
+        cx.notify();
+    }
+
+    pub fn start_languagetool_url_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let initial = self.settings.writing_languagetool_url.clone();
+        let input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("http://localhost:8081 or https://api.languagetool.org");
+            st.set_value(initial, window, cx);
+            st
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _input, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_languagetool_url(window, cx);
+            }
+        });
+        input.update(cx, |st, cx| st.focus(window, cx));
+        self.languagetool_url_input = Some(input);
+        self.languagetool_url_sub = Some(sub);
+        self.languagetool_url_editing = true;
+        cx.notify();
+    }
+
+    pub fn commit_languagetool_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .languagetool_url_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        self.languagetool_url_editing = false;
+        self.languagetool_url_input = None;
+        self.languagetool_url_sub = None;
+        if !raw.is_empty() {
+            self.update_settings(window, cx, |s| s.writing_languagetool_url = raw.clone());
+            self.set_status(format!("LanguageTool endpoint set to {raw}"), cx);
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn cancel_languagetool_url_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.languagetool_url_editing = false;
+        self.languagetool_url_input = None;
+        self.languagetool_url_sub = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
     }
 
     pub fn jump_external_change(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -3640,6 +3994,20 @@ impl VmdApp {
             }
             PaletteActionKind::SetMode(m) => self.set_view_mode(m, window, cx),
             PaletteActionKind::ToggleZenMode => self.toggle_zen_mode(window, cx),
+            PaletteActionKind::ToggleWritingSquigglies => self.toggle_writing_squigglies(window, cx),
+            PaletteActionKind::ToggleWritingPopover => self.toggle_writing_popover(window, cx),
+            PaletteActionKind::ToggleSpellCheck => {
+                let next = !self.settings.writing_spell_check;
+                self.update_settings(window, cx, |s| s.writing_spell_check = next);
+            }
+            PaletteActionKind::ToggleGrammarCheck => {
+                let next = !self.settings.writing_grammar_check;
+                self.update_settings(window, cx, |s| s.writing_grammar_check = next);
+            }
+            PaletteActionKind::CheckWritingNow => {
+                self.schedule_writing_check_for_active_tab(0, cx);
+                self.set_status("Checking spelling & grammar…", cx);
+            }
             PaletteActionKind::ToggleFollowAgent => self.toggle_follow_agent(window, cx),
             PaletteActionKind::ToggleAlwaysOnTop => self.toggle_always_on_top(window, cx),
             PaletteActionKind::ToggleTheme => self.toggle_theme(window, cx),
@@ -3701,6 +4069,10 @@ impl VmdApp {
     pub fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.global_shortcut_editing {
             self.cancel_custom_global_shortcut(window, cx);
+            return;
+        }
+        if self.languagetool_url_editing {
+            self.cancel_languagetool_url_edit(window, cx);
             return;
         }
         if self.settings_open {
@@ -3903,6 +4275,10 @@ impl VmdApp {
             self.cancel_custom_global_shortcut(window, cx);
             return;
         }
+        if self.languagetool_url_editing {
+            self.cancel_languagetool_url_edit(window, cx);
+            return;
+        }
         if self.settings_open {
             self.explorer_context_menu_enabled =
                 crate::shell_menu::is_explorer_context_menu_registered();
@@ -3973,6 +4349,12 @@ impl VmdApp {
             || self.settings.mermaid_scale_tenths != prev.mermaid_scale_tenths
         {
             self.queue_diagrams_for_active_tab(cx);
+        }
+
+        if self.settings.writing_check_config() != prev.writing_check_config() {
+            self.schedule_writing_check_for_active_tab(40, cx);
+        } else if self.settings.writing_show_squigglies != prev.writing_show_squigglies {
+            self.sync_all_tabs_writing_display(cx);
         }
 
         self.persist_settings_async(cx);
@@ -5120,6 +5502,51 @@ impl VmdApp {
         self.toggle_zen_mode(window, cx);
     }
 
+    fn on_toggle_writing_squigglies(
+        &mut self,
+        _: &ToggleWritingSquiggliesAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_writing_squigglies(window, cx);
+    }
+
+    fn on_toggle_writing_popover(
+        &mut self,
+        _: &ToggleWritingPopoverAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_writing_popover(window, cx);
+    }
+
+    fn on_apply_writing_fix(
+        &mut self,
+        action: &ApplyWritingFixAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_writing_fix(action.start..action.end, &action.replacement, window, cx);
+    }
+
+    fn on_learn_writing_word(
+        &mut self,
+        action: &LearnWritingWordAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.learn_writing_word(&action.word, cx);
+    }
+
+    fn on_ignore_writing_word(
+        &mut self,
+        action: &IgnoreWritingWordAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ignore_writing_word(&action.word, cx);
+    }
+
     fn on_next_change(
         &mut self,
         _: &NextExternalChange,
@@ -5177,6 +5604,10 @@ impl VmdApp {
             self.close_theme_picker(window, cx);
             return;
         }
+        if self.writing_popover_open {
+            self.close_writing_popover(window, cx);
+            return;
+        }
         if self.explorer_context_menu.take().is_some() {
             cx.notify();
             return;
@@ -5216,6 +5647,10 @@ impl VmdApp {
         }
         if self.global_shortcut_editing {
             self.cancel_custom_global_shortcut(window, cx);
+            return;
+        }
+        if self.languagetool_url_editing {
+            self.cancel_languagetool_url_edit(window, cx);
             return;
         }
         if self.settings_open {
@@ -5373,11 +5808,20 @@ impl Render for VmdApp {
                 ViewMode::Edit => {
                     if let Some(editor) = &tab.editor {
                         let app_weak = cx.entity().downgrade();
+                        let editor_for_menu = editor.clone();
+                        let writing_shared = tab.writing_shared.clone();
                         let editor_widget = Editor::new(editor)
                             .bordered(false)
                             .appearance(false)
                             .h_full()
                             .w_full()
+                            .context_menu(move |menu, _, cx| {
+                                build_editor_writing_context_menu(
+                                    menu,
+                                    editor_for_menu.read(cx),
+                                    &writing_shared,
+                                )
+                            })
                             .on_paste(move |clip, window, cx| {
                                 if clip.text().is_some_and(|t| !t.is_empty()) {
                                     return false;
@@ -5430,6 +5874,8 @@ impl Render for VmdApp {
                 ViewMode::Split => {
                     let editor_el: AnyElement = if let Some(editor) = &tab.editor {
                         let app_weak = cx.entity().downgrade();
+                        let editor_for_menu = editor.clone();
+                        let writing_shared = tab.writing_shared.clone();
                         div()
                             .key_context("VmdEditor")
                             .size_full()
@@ -5440,6 +5886,13 @@ impl Render for VmdApp {
                                     .appearance(false)
                                     .h_full()
                                     .w_full()
+                                    .context_menu(move |menu, _, cx| {
+                                        build_editor_writing_context_menu(
+                                            menu,
+                                            editor_for_menu.read(cx),
+                                            &writing_shared,
+                                        )
+                                    })
                                     .on_paste(move |clip, window, cx| {
                                         if clip.text().is_some_and(|t| !t.is_empty()) {
                                             return false;
@@ -5829,6 +6282,11 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_open_graph_view))
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_open_theme_picker))
+            .on_action(cx.listener(Self::on_toggle_writing_squigglies))
+            .on_action(cx.listener(Self::on_toggle_writing_popover))
+            .on_action(cx.listener(Self::on_apply_writing_fix))
+            .on_action(cx.listener(Self::on_learn_writing_word))
+            .on_action(cx.listener(Self::on_ignore_writing_word))
             .on_action(cx.listener(Self::on_toggle_shortcuts_help))
             .on_action(cx.listener(Self::on_toggle_shortcuts_help_view))
             .on_action(cx.listener(Self::on_open_settings))
@@ -5877,6 +6335,9 @@ impl Render for VmdApp {
             })
             .when(self.theme_picker_open, |el| {
                 el.child(render_theme_picker_popover(self, &palette, cx))
+            })
+            .when(self.writing_popover_open, |el| {
+                el.child(render_writing_popover(self, &palette, cx))
             })
             .when(self.shortcuts_help_open, |el| {
                 el.child(render_shortcuts_help_modal(self, &palette, cx))
@@ -5962,6 +6423,10 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-t", ToggleThemeAction, None),
         KeyBinding::new("ctrl-alt-t", OpenThemePickerAction, None),
         KeyBinding::new("cmd-alt-t", OpenThemePickerAction, None),
+        KeyBinding::new("ctrl-alt-s", ToggleWritingSquiggliesAction, None),
+        KeyBinding::new("cmd-alt-s", ToggleWritingSquiggliesAction, None),
+        KeyBinding::new("ctrl-alt-g", ToggleWritingPopoverAction, None),
+        KeyBinding::new("cmd-alt-g", ToggleWritingPopoverAction, None),
         KeyBinding::new("ctrl-/", ToggleShortcutsHelpAction, None),
         KeyBinding::new("cmd-/", ToggleShortcutsHelpAction, None),
         KeyBinding::new("shift-f1", ToggleShortcutsHelpAction, None),

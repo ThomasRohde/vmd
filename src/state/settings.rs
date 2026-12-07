@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::ViewMode;
+use crate::writing::{
+    DEFAULT_LANGUAGETOOL_URL, WritingCheckConfig, WritingDialect, WritingEngine,
+};
 
 /// VS Code-style Update Mode (`update.mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -213,6 +216,15 @@ pub struct VmdSettings {
     pub sync_split_scroll: bool,
     pub editor_paste_obsidian_embed: bool,
 
+    // Spell & Grammar Checking
+    pub writing_engine: WritingEngine,
+    pub writing_spell_check: bool,
+    pub writing_grammar_check: bool,
+    pub writing_show_squigglies: bool,
+    pub writing_dialect: WritingDialect,
+    pub writing_languagetool_url: String,
+    pub writing_languagetool_language: String,
+
     // Markdown & Diagrams
     pub mermaid_preset: MermaidPreset,
     pub mermaid_scale_tenths: u16,
@@ -266,6 +278,13 @@ impl Default for VmdSettings {
             editor_show_whitespaces: false,
             sync_split_scroll: true,
             editor_paste_obsidian_embed: false,
+            writing_engine: WritingEngine::Harper,
+            writing_spell_check: true,
+            writing_grammar_check: true,
+            writing_show_squigglies: true,
+            writing_dialect: WritingDialect::American,
+            writing_languagetool_url: DEFAULT_LANGUAGETOOL_URL.to_string(),
+            writing_languagetool_language: "auto".to_string(),
 
             mermaid_preset: MermaidPreset::Studio,
             mermaid_scale_tenths: 20, // 2.0x HiDPI
@@ -358,6 +377,17 @@ impl VmdSettings {
 
     pub fn dialect_options(&self) -> crate::dialects::DialectOptions {
         crate::dialects::DialectOptions::from(self)
+    }
+
+    pub fn writing_check_config(&self) -> WritingCheckConfig {
+        WritingCheckConfig {
+            engine: self.writing_engine,
+            spell_check: self.writing_spell_check,
+            grammar_check: self.writing_grammar_check,
+            dialect: self.writing_dialect,
+            languagetool_url: self.writing_languagetool_url.clone(),
+            languagetool_language: self.writing_languagetool_language.clone(),
+        }
     }
 }
 

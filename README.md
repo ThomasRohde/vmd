@@ -74,7 +74,7 @@
 
 ### Option 1: Windows Installer (Recommended)
 
-Download **`VMD-Setup-1.1.0-x64.exe`** from [**GitHub Releases**](https://github.com/ThomasRohde/vmd/releases/latest) and run it:
+Download **`VMD-Setup-1.2.0-x64.exe`** from [**GitHub Releases**](https://github.com/ThomasRohde/vmd/releases/latest) and run it:
 
 - Per-user install to `%LOCALAPPDATA%\Programs\VMD` (zero UAC prompt, automatically closes running/tray instances on upgrade)
 - Optional **`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx` file associations**
@@ -200,6 +200,8 @@ vmd help --json
 | `Ctrl+S` / `Ctrl+N` / `Ctrl+W` | Save / New tab / Close tab |
 | `Ctrl+,` | Open VS Code-style Settings & Auto-Updater (`settings.json`) |
 | `Ctrl+Shift+T` | Toggle Dark+ / Light+ theme |
+| `Ctrl+.` | Quick-fix spelling & grammar suggestions in Editor |
+| `Ctrl+Alt+S` / `Ctrl+Alt+G` | Toggle squiggly underlines / Open Spelling & Grammar Suggestions |
 | `Esc` | Close Lightbox / Palette / Review / Find / Settings, or minimize to System Tray |
 
 ---

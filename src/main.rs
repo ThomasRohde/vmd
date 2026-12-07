@@ -19,6 +19,7 @@ mod ui;
 mod updater;
 mod vault_ops;
 mod workspace;
+mod writing;
 
 use std::sync::{Arc, Mutex};
 

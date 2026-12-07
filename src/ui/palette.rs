@@ -24,6 +24,11 @@ pub enum PaletteActionKind {
     JumpToBlock(usize),
     SetMode(ViewMode),
     ToggleZenMode,
+    ToggleWritingSquigglies,
+    ToggleWritingPopover,
+    ToggleSpellCheck,
+    ToggleGrammarCheck,
+    CheckWritingNow,
     ToggleFollowAgent,
     ToggleAlwaysOnTop,
     ToggleTheme,
@@ -321,6 +326,58 @@ fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
             detail: None,
             shortcut: None,
             action: PaletteActionKind::ClearDiffMarkers,
+        },
+        PaletteItem {
+            icon: IconName::Check,
+            title: if app.settings.writing_show_squigglies {
+                "Writing: Hide Spell & Grammar Squiggly Underlines".to_string()
+            } else {
+                "Writing: Show Spell & Grammar Squiggly Underlines".to_string()
+            },
+            detail: Some(
+                "Toggle red/amber/blue wavy underlines in Editor and View mode".to_string(),
+            ),
+            shortcut: Some("Ctrl+Alt+S"),
+            action: PaletteActionKind::ToggleWritingSquigglies,
+        },
+        PaletteItem {
+            icon: IconName::FileText,
+            title: "Writing: Open Spelling & Grammar Suggestions".to_string(),
+            detail: Some(
+                "Inspect issues, apply 1-click fixes, or add words to your personal dictionary"
+                    .to_string(),
+            ),
+            shortcut: Some("Ctrl+Alt+G"),
+            action: PaletteActionKind::ToggleWritingPopover,
+        },
+        PaletteItem {
+            icon: IconName::Check,
+            title: if app.settings.writing_spell_check {
+                "Writing: Disable Spell Checking".to_string()
+            } else {
+                "Writing: Enable Spell Checking".to_string()
+            },
+            detail: None,
+            shortcut: None,
+            action: PaletteActionKind::ToggleSpellCheck,
+        },
+        PaletteItem {
+            icon: IconName::Check,
+            title: if app.settings.writing_grammar_check {
+                "Writing: Disable Grammar & Style Checking".to_string()
+            } else {
+                "Writing: Enable Grammar & Style Checking".to_string()
+            },
+            detail: None,
+            shortcut: None,
+            action: PaletteActionKind::ToggleGrammarCheck,
+        },
+        PaletteItem {
+            icon: IconName::RefreshCw,
+            title: "Writing: Re-check Document Spelling & Grammar Now".to_string(),
+            detail: None,
+            shortcut: None,
+            action: PaletteActionKind::CheckWritingNow,
         },
         PaletteItem {
             icon: IconName::CircleCheck,
