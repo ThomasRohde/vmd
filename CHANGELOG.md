@@ -22,6 +22,17 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.3.0] - 2026-12-07
+
+### Added
+
+- **Bidirectional Block-Accurate Split-Pane Sync Scroll (`src/app.rs`, `src/ui/status_bar.rs`, `src/ui/palette.rs`, `src/ui/settings.rs`)**: Replaced linear split scroll ratio with invertible source-line ↔ rendered-block mapping anchored to parsed `source_range` offsets and real laid-out editor line/content metrics. Synchronizes both **Editor → Preview** (on scroll or ≥3-line cursor jumps) and **Preview → Editor** with an anti-oscillation directional lock, plus a 1-click **`⇅ Sync`** toggle pill in the Status Bar and Command Palette.
+- **Double-Click-to-Edit at Exact Source Line (`src/ui/viewer.rs`, `src/app.rs`, `src/state/settings.rs`, `src/ui/settings.rs`)**: Double-click any rendered Markdown block (heading, paragraph, list, callout, code block, table, diagram) in **View** mode to switch directly to **Edit** with the cursor positioned on that exact source line (toggleable via `editor.doubleClickToEdit`), or double-click in **Split** mode to jump and focus the Editor at that line.
+- **Floating Sticky Outline / TOC Rail & Reading Progress (`src/ui/viewer.rs`, `src/app.rs`, `src/ui/overlays.rs`, `src/state/settings.rs`)**: Automatically displays a whisper-quiet (`0.62` → `1.0` on hover) right-margin `ON THIS PAGE` rail in wide **View** and **Full-Screen (Zen)** modes when the document has ≥2 headings and sufficient margin (zero prose overlap), featuring a live reading progress bar (`0–100%`, plus a 2 px top hairline in Zen mode), live active-heading highlight, 120 Hz smooth-scroll jumps, and **`Ctrl+Alt+O`** / Command Palette / `viewer.floatingToc` toggle.
+- **Single-Command Release Automation & Project Roadmap (`installer/release.ps1`, `.agents/skills/vmd-release/SKILL.md`, `PLAN.md`)**: Added an end-to-end release pipeline script with 6-file version validation, test/installer/checksum build, git commit/tag/push, and silent local reinstall verification, alongside the 8-feature `PLAN.md` roadmap.
+
+---
+
 ## [1.2.2] - 2026-12-07
 
 ### Changed

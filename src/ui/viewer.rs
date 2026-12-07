@@ -9,7 +9,7 @@ use gpui_kit::*;
 
 use crate::app::{
     LightboxContent, NewFileAction, OpenCommandPalette, OpenFileAction, OpenFolderAction,
-    ReviewDraftTarget, VmdApp,
+    ReviewDraftTarget, ToggleFloatingTocAction, VmdApp, compute_active_heading_index,
 };
 use crate::cli::heading_slug;
 use crate::diagrams::{DiagramCacheKey, DiagramEntry};
@@ -17,7 +17,7 @@ use crate::markdown::{
     AlertKind, Block, BlockKind, ColumnAlign, DiagramDialect, FootnoteDef, Frontmatter, Inline,
     ListItem, Table, build_code_runs, highlight_code_block, language_label,
 };
-use crate::state::{BlockChangeKind, DocumentTab, ReviewComment};
+use crate::state::{BlockChangeKind, DocumentTab, ReviewComment, ViewMode};
 use crate::ui::palette::PaletteMode;
 use crate::ui::sidebar::short_path_label;
 use crate::ui::{VmdPalette, tip, tip_action};
@@ -165,6 +165,15 @@ pub fn render_markdown_viewer(
             .flex()
             .flex_col()
             .gap(px(8.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    if ev.click_count == 2 {
+                        cx.stop_propagation();
+                        this.handle_viewer_block_double_click(start_line, window, cx);
+                    }
+                }),
+            )
             .when_some(diff_kind, |el, kind| {
                 let bar_color = match kind {
                     BlockChangeKind::Added => palette.success,
@@ -212,6 +221,54 @@ pub fn render_markdown_viewer(
         );
     }
 
+    let cur_scroll_y = f32::from(tab.viewer_scroll.offset().y).abs();
+    let max_scroll_y = f32::from(tab.viewer_scroll.max_offset().y).abs();
+    let scroll_ratio = if max_scroll_y > 1.0 {
+        (cur_scroll_y / max_scroll_y).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let progress_pct = (scroll_ratio * 100.0).round() as u32;
+
+    let viewport = window.viewport_size();
+    let viewer_w = {
+        let bounds_w = f32::from(tab.viewer_scroll.bounds().size.width);
+        if bounds_w > 120.0 {
+            bounds_w
+        } else {
+            let win_w = f32::from(viewport.width);
+            let side_chrome = if app.zen_mode {
+                0.0
+            } else {
+                42.0 + if app.sidebar_open { 260.0 } else { 0.0 }
+            };
+            (win_w - side_chrome).max(320.0)
+        }
+    };
+    let right_margin = (viewer_w - app.settings.reader_max_width as f32) * 0.5;
+    let show_floating_toc = app.settings.viewer_floating_toc
+        && tab.mode == ViewMode::View
+        && tab.parsed.headings.len() >= 2
+        && right_margin >= 195.0;
+    let toc_rail_w = (right_margin - 28.0).clamp(168.0, 224.0);
+    let toc_max_h = (f32::from(viewport.height) * 0.62).clamp(200.0, 560.0);
+    let active_heading_idx =
+        compute_active_heading_index(&tab.parsed.headings, tab.parsed.blocks.len(), scroll_ratio);
+    let floating_toc = show_floating_toc.then(|| {
+        render_floating_toc_rail(
+            app,
+            tab,
+            active_heading_idx,
+            scroll_ratio,
+            progress_pct,
+            toc_rail_w,
+            toc_max_h,
+            palette,
+            cx,
+        )
+        .into_any_element()
+    });
+
     div()
         .relative()
         .size_full()
@@ -241,7 +298,201 @@ pub fn render_markdown_viewer(
                         .children(content_children),
                 ),
         )
+        .when(app.zen_mode && max_scroll_y > 1.0, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.))
+                    .bg(palette.border_subtle)
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(scroll_ratio))
+                            .bg(palette.accent),
+                    ),
+            )
+        })
+        .when_some(floating_toc, |el, rail| el.child(rail))
         .child(Scrollbar::vertical(&tab.viewer_scroll))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_floating_toc_rail(
+    app: &VmdApp,
+    tab: &DocumentTab,
+    active_heading_idx: Option<usize>,
+    scroll_ratio: f32,
+    progress_pct: u32,
+    rail_w: f32,
+    max_h: f32,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let min_level = tab
+        .parsed
+        .headings
+        .iter()
+        .map(|h| h.level)
+        .min()
+        .unwrap_or(1);
+    let top_offset = if app.find_open {
+        66.0
+    } else if app.zen_mode {
+        64.0
+    } else {
+        28.0
+    };
+    let headings: Vec<(usize, u8, String, usize)> = tab
+        .parsed
+        .headings
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (i, h.level, h.text.clone(), h.block_index))
+        .collect();
+
+    div()
+        .id(("viewer-floating-toc", tab.id))
+        .absolute()
+        .top(px(top_offset))
+        .right(px(18.))
+        .w(px(rail_w))
+        .max_h(px(max_h))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(palette.border_subtle)
+        .bg(palette.sidebar_bg)
+        .opacity(0.62)
+        .hover(|s| s.opacity(1.0).border_color(palette.border).shadow_md())
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .px(px(10.))
+                .pt(px(8.))
+                .pb(px(6.))
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.fg_muted)
+                                .child("ON THIS PAGE"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(palette.fg_muted)
+                                        .child(format!("{progress_pct}%")),
+                                )
+                                .child(
+                                    div()
+                                        .id("floating-toc-hide")
+                                        .p(px(2.))
+                                        .rounded(px(3.))
+                                        .text_color(palette.fg_muted)
+                                        .cursor_pointer()
+                                        .tooltip(tip_action(
+                                            "Hide Floating Table of Contents",
+                                            ToggleFloatingTocAction,
+                                        ))
+                                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_floating_toc(window, cx);
+                                        }))
+                                        .child(Icon::new(IconName::Close).size(px(10.))),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(palette.border_subtle)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(scroll_ratio))
+                                .bg(palette.accent),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .id(("viewer-floating-toc-list", tab.id))
+                .flex_1()
+                .overflow_y_scroll()
+                .py(px(6.))
+                .px(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .children(headings.into_iter().map(|(idx, level, text, block_idx)| {
+                    let is_active = active_heading_idx == Some(idx);
+                    let depth = level.saturating_sub(min_level).min(4) as f32;
+                    let pad_left = 8.0 + depth * 10.0;
+                    div()
+                        .id(("ftoc-item", idx))
+                        .w_full()
+                        .pl(px(pad_left))
+                        .pr(px(6.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .border_l_2()
+                        .border_color(if is_active {
+                            palette.accent
+                        } else {
+                            transparent_black()
+                        })
+                        .bg(if is_active {
+                            palette.accent_soft
+                        } else {
+                            transparent_black()
+                        })
+                        .text_size(px(11.))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_active {
+                            palette.accent
+                        } else {
+                            palette.fg_muted
+                        })
+                        .truncate()
+                        .cursor_pointer()
+                        .tooltip(tip(text.clone()))
+                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.smooth_scroll_viewer_to_block(block_idx, cx);
+                        }))
+                        .child(text)
+                })),
+        )
 }
 
 /// Floating VS Code-style Find-in-View bar (`Ctrl+F`).

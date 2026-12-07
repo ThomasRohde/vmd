@@ -74,7 +74,7 @@
 
 ### Option 1: Windows Installer (Recommended)
 
-Download **`VMD-Setup-1.2.2-x64.exe`** from [**GitHub Releases**](https://github.com/ThomasRohde/vmd/releases/latest) and run it:
+Download **`VMD-Setup-1.3.0-x64.exe`** from [**GitHub Releases**](https://github.com/ThomasRohde/vmd/releases/latest) and run it:
 
 - Per-user install to `%LOCALAPPDATA%\Programs\VMD` (zero UAC prompt, automatically closes running/tray instances on upgrade)
 - Optional **`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx` file associations**
@@ -196,6 +196,7 @@ vmd help --json
 | `Ctrl+1` / `2` / `3` | Switch directly to View / Split / Edit |
 | `F11` / `Ctrl+Alt+Z` | Toggle Distraction-Free Full-Screen (Zen) Mode (View, Split & Edit) |
 | `↑` / `↓` / `PgUp` / `PgDn` / `Home` / `End` | Smooth scroll document in View, Split preview, and Full-Screen (Zen) Mode (`Space` / `Shift+Space` also pages) |
+| `Ctrl+Alt+O` / Double-Click Block | Toggle Floating Table of Contents rail / Edit rendered block at exact source line |
 | `Ctrl+B` | Toggle Primary Sidebar |
 | `Ctrl+O` / `Ctrl+Shift+O` | Open Markdown file(s) / Open folder |
 | `Ctrl+S` / `Ctrl+N` / `Ctrl+W` | Save / New tab / Close tab |

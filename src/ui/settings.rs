@@ -172,6 +172,14 @@ const ALL_SETTINGS: &[SettingMeta] = &[
         description: "Controls visibility of the bottom VS Code-style status bar.",
     },
     SettingMeta {
+        id: "viewer.floatingToc",
+        category: SettingsCategory::Appearance,
+        common: true,
+        prefix: "Appearance",
+        title: "Floating Table of Contents Rail",
+        description: "Show a subtle floating outline rail and reading progress indicator in the right margin during wide View and Full-Screen (Zen) modes (Ctrl+Alt+O).",
+    },
+    SettingMeta {
         id: "zen.centerEditor",
         category: SettingsCategory::Appearance,
         common: true,
@@ -240,10 +248,18 @@ const ALL_SETTINGS: &[SettingMeta] = &[
     SettingMeta {
         id: "editor.syncSplitScroll",
         category: SettingsCategory::Editor,
-        common: false,
+        common: true,
         prefix: "Editor",
-        title: "Synchronize Split Scroll",
-        description: "Keep the live Markdown preview scrolled proportionally with the editor in Split mode.",
+        title: "Bidirectional Split Sync Scroll",
+        description: "Keep the Markdown editor and live preview synchronized bidirectionally by source block in Split mode.",
+    },
+    SettingMeta {
+        id: "editor.doubleClickToEdit",
+        category: SettingsCategory::Editor,
+        common: true,
+        prefix: "Editor",
+        title: "Double-Click Block to Edit at Source Line",
+        description: "Double-click any rendered paragraph, heading, list, code block, or table in View mode to switch to Edit at that exact line (or jump the editor cursor in Split mode).",
     },
     SettingMeta {
         id: "editor.pasteImageObsidianEmbed",
@@ -1210,6 +1226,21 @@ fn render_setting_row(
             .into_any_element(),
             |s| s.show_status_bar = VmdSettings::default().show_status_bar,
         ),
+        "viewer.floatingToc" => (
+            s.viewer_floating_toc != d.viewer_floating_toc,
+            bool_toggle(
+                meta.id,
+                s.viewer_floating_toc,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| {
+                        s.viewer_floating_toc = !s.viewer_floating_toc;
+                    });
+                }),
+            )
+            .into_any_element(),
+            |s| s.viewer_floating_toc = VmdSettings::default().viewer_floating_toc,
+        ),
         "zen.centerEditor" => (
             s.zen_center_editor != d.zen_center_editor,
             bool_toggle(
@@ -1349,6 +1380,21 @@ fn render_setting_row(
             )
             .into_any_element(),
             |s| s.sync_split_scroll = VmdSettings::default().sync_split_scroll,
+        ),
+        "editor.doubleClickToEdit" => (
+            s.double_click_to_edit != d.double_click_to_edit,
+            bool_toggle(
+                meta.id,
+                s.double_click_to_edit,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| {
+                        s.double_click_to_edit = !s.double_click_to_edit;
+                    });
+                }),
+            )
+            .into_any_element(),
+            |s| s.double_click_to_edit = VmdSettings::default().double_click_to_edit,
         ),
         "editor.pasteImageObsidianEmbed" => (
             s.editor_paste_obsidian_embed != d.editor_paste_obsidian_embed,
@@ -2284,6 +2330,8 @@ fn count_modified(s: &VmdSettings, d: &VmdSettings) -> usize {
         s.line_height_pct != d.line_height_pct,
         s.show_breadcrumbs != d.show_breadcrumbs,
         s.show_status_bar != d.show_status_bar,
+        s.viewer_floating_toc != d.viewer_floating_toc,
+        s.zen_center_editor != d.zen_center_editor,
         s.auto_save != d.auto_save,
         s.auto_save_delay_ms != d.auto_save_delay_ms,
         s.restore_session != d.restore_session,
@@ -2292,6 +2340,7 @@ fn count_modified(s: &VmdSettings, d: &VmdSettings) -> usize {
         s.editor_line_numbers != d.editor_line_numbers,
         s.editor_show_whitespaces != d.editor_show_whitespaces,
         s.sync_split_scroll != d.sync_split_scroll,
+        s.double_click_to_edit != d.double_click_to_edit,
         s.editor_paste_obsidian_embed != d.editor_paste_obsidian_embed,
         s.mermaid_preset != d.mermaid_preset,
         s.mermaid_scale_tenths != d.mermaid_scale_tenths,

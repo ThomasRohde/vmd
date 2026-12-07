@@ -194,6 +194,7 @@ pub struct VmdSettings {
     pub line_height_pct: u16,
     pub show_status_bar: bool,
     pub show_breadcrumbs: bool,
+    pub viewer_floating_toc: bool,
     pub zen_center_editor: bool,
 
     // Files & Auto-Save
@@ -214,6 +215,7 @@ pub struct VmdSettings {
     pub editor_line_numbers: bool,
     pub editor_show_whitespaces: bool,
     pub sync_split_scroll: bool,
+    pub double_click_to_edit: bool,
     pub editor_paste_obsidian_embed: bool,
 
     // Spell & Grammar Checking
@@ -260,6 +262,7 @@ impl Default for VmdSettings {
             line_height_pct: 165,
             show_status_bar: true,
             show_breadcrumbs: true,
+            viewer_floating_toc: true,
             zen_center_editor: true,
 
             auto_save: true,
@@ -277,6 +280,7 @@ impl Default for VmdSettings {
             editor_line_numbers: true,
             editor_show_whitespaces: false,
             sync_split_scroll: true,
+            double_click_to_edit: true,
             editor_paste_obsidian_embed: false,
             writing_engine: WritingEngine::Harper,
             writing_spell_check: true,

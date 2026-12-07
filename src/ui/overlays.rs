@@ -318,6 +318,14 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 label: "Toggle Distraction-Free Full Screen (View & Edit)",
             },
             ShortcutRow {
+                keys: "Ctrl+Alt+O",
+                label: "Toggle Floating Table of Contents rail",
+            },
+            ShortcutRow {
+                keys: "Double-Click Block",
+                label: "Edit at source line (View) / Jump editor (Split)",
+            },
+            ShortcutRow {
                 keys: "↑ / ↓ / PgUp / PgDn",
                 label: "Smooth scroll document (View & Full Screen)",
             },

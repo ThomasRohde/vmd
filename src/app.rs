@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::component::input::{Editor, Escape as InputEscape, InputEvent, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
@@ -118,6 +118,8 @@ actions!(
         OpenThemePickerAction,
         ToggleWritingSquiggliesAction,
         ToggleWritingPopoverAction,
+        ToggleFloatingTocAction,
+        ToggleSyncSplitScrollAction,
         ToggleShortcutsHelpAction,
         ToggleShortcutsHelpViewAction,
         OpenSettingsAction,
@@ -141,6 +143,12 @@ actions!(
         QuitApp,
     ]
 );
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitSyncSource {
+    Editor,
+    Viewer,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarTab {
@@ -345,6 +353,9 @@ pub struct VmdApp {
     _ipc_poll_task: Option<Task<()>>,
     pub status_message: Option<String>,
     last_synced_editor_scroll_y: Option<f32>,
+    last_synced_viewer_scroll_y: Option<f32>,
+    last_synced_editor_cursor_line: Option<u32>,
+    split_sync_lock: Option<(SplitSyncSource, Instant)>,
     smooth_scroll_tab_id: Option<u64>,
     smooth_scroll_target_y: Option<f32>,
     smooth_scroll_last_y: Option<f32>,
@@ -509,6 +520,9 @@ impl VmdApp {
             _ipc_poll_task: None,
             status_message: None,
             last_synced_editor_scroll_y: None,
+            last_synced_viewer_scroll_y: None,
+            last_synced_editor_cursor_line: None,
+            split_sync_lock: None,
             smooth_scroll_tab_id: None,
             smooth_scroll_target_y: None,
             smooth_scroll_last_y: None,
@@ -1463,7 +1477,7 @@ impl VmdApp {
             self.frontmatter_edit_input = None;
             self.frontmatter_edit_sub = None;
             self.active_tab_index = Some(idx);
-            self.last_synced_editor_scroll_y = None;
+            self.reset_split_sync_state();
             self.cancel_smooth_scroll();
             if !self.navigating_history
                 && let Some(p) = self.tabs.get(idx).and_then(|t| t.path.clone())
@@ -2080,7 +2094,7 @@ impl VmdApp {
     }
 
     fn finalize_tab_bulk_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.last_synced_editor_scroll_y = None;
+        self.reset_split_sync_state();
         let needs_editor = self
             .active_tab()
             .is_some_and(|t| matches!(t.mode, ViewMode::Edit | ViewMode::Split));
@@ -2185,7 +2199,7 @@ impl VmdApp {
         };
         tab.mode = mode;
         self.settings_open = false;
-        self.last_synced_editor_scroll_y = None;
+        self.reset_split_sync_state();
         self.cancel_smooth_scroll();
         if matches!(mode, ViewMode::Edit | ViewMode::Split) {
             self.ensure_active_editor_subscribed(window, cx);
@@ -4073,6 +4087,8 @@ impl VmdApp {
             }
             PaletteActionKind::SetMode(m) => self.set_view_mode(m, window, cx),
             PaletteActionKind::ToggleZenMode => self.toggle_zen_mode(window, cx),
+            PaletteActionKind::ToggleFloatingToc => self.toggle_floating_toc(window, cx),
+            PaletteActionKind::ToggleSyncSplitScroll => self.toggle_sync_split_scroll(window, cx),
             PaletteActionKind::ToggleWritingSquigglies => self.toggle_writing_squigglies(window, cx),
             PaletteActionKind::ToggleWritingPopover => self.toggle_writing_popover(window, cx),
             PaletteActionKind::ToggleSpellCheck => {
@@ -5101,6 +5117,124 @@ impl VmdApp {
         cx.notify();
     }
 
+    /// Smoothly glides the viewer to `block_index` using the 120 Hz target-chasing animator.
+    pub fn smooth_scroll_viewer_to_block(&mut self, block_index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let tab_id = tab.id;
+        let total = tab.parsed.blocks.len().max(1);
+        let ratio = if total <= 1 {
+            0.0
+        } else {
+            (block_index as f32 / (total.saturating_sub(1)) as f32).clamp(0.0, 1.0)
+        };
+        let cur_y = f32::from(tab.viewer_scroll.offset().y).abs();
+        let max_y = f32::from(tab.viewer_scroll.max_offset().y).abs();
+        if max_y <= 0.5 {
+            self.cancel_smooth_scroll();
+            return;
+        }
+        let target_y = (max_y * ratio).clamp(0.0, max_y);
+        self.start_smooth_scroll_to(tab_id, cur_y, target_y, cx);
+    }
+
+    pub fn toggle_floating_toc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.settings.viewer_floating_toc;
+        self.update_settings(window, cx, |s| s.viewer_floating_toc = next);
+        self.set_status(
+            if next {
+                "Floating Table of Contents enabled"
+            } else {
+                "Floating Table of Contents hidden"
+            },
+            cx,
+        );
+    }
+
+    pub fn toggle_sync_split_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.settings.sync_split_scroll;
+        self.reset_split_sync_state();
+        self.update_settings(window, cx, |s| s.sync_split_scroll = next);
+        self.set_status(
+            if next {
+                "Split sync scroll enabled"
+            } else {
+                "Split sync scroll paused"
+            },
+            cx,
+        );
+    }
+
+    /// Handles double-clicking a rendered Markdown block in View or Split mode.
+    /// - In View mode (when `editor.doubleClickToEdit` is enabled): switches to Edit at `source_line`.
+    /// - In Split mode: jumps and focuses the Editor cursor at `source_line`.
+    pub fn handle_viewer_block_double_click(
+        &mut self,
+        source_line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_open
+            || self.graph_open
+            || self.palette_mode.is_some()
+            || self.lightbox.is_some()
+            || self.review_draft.is_some()
+            || self.shortcuts_help_open
+        {
+            return;
+        }
+        let Some(mode) = self.active_tab().map(|t| t.mode) else {
+            return;
+        };
+        let line_1based = source_line.max(1);
+        match mode {
+            ViewMode::View => {
+                if !self.settings.double_click_to_edit {
+                    return;
+                }
+                self.set_view_mode(ViewMode::Edit, window, cx);
+                self.position_active_editor_at_line(line_1based, window, cx);
+                self.set_status(format!("Editing at line {line_1based}"), cx);
+            }
+            ViewMode::Split => {
+                self.position_active_editor_at_line(line_1based, window, cx);
+                self.split_sync_lock = Some((SplitSyncSource::Editor, Instant::now()));
+                self.set_status(format!("Editor jumped to line {line_1based}"), cx);
+            }
+            ViewMode::Edit => {}
+        }
+    }
+
+    fn position_active_editor_at_line(
+        &mut self,
+        line_1based: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.active_tab_index else {
+            return;
+        };
+        let Some(editor) = self.tabs.get(tab_idx).and_then(|t| t.editor.clone()) else {
+            return;
+        };
+        let line_0based = line_1based.saturating_sub(1) as u32;
+        let pos = lsp_types::Position::new(line_0based, 0);
+        editor.update(cx, |state, cx| {
+            state.set_cursor_position(pos, window, cx);
+            // Position viewport cleanly a few lines above the target line when layout is known
+            let line_h = state.line_height().map(f32::from).unwrap_or(21.0).max(8.0);
+            let desired_top_line = line_0based.saturating_sub(4) as f64;
+            let target_y = -(desired_top_line * line_h as f64);
+            state.set_scroll_y_f64(target_y, cx);
+            state.focus(window, cx);
+        });
+        let cur_editor_y = editor.read(cx).scroll_y_f64() as f32;
+        self.last_synced_editor_scroll_y = Some(cur_editor_y);
+        self.last_synced_editor_cursor_line = Some(line_0based);
+        cx.notify();
+    }
+
     pub fn scroll_to_heading_query(&mut self, query: &str, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab() else {
             return;
@@ -5293,35 +5427,156 @@ impl VmdApp {
         }
     }
 
-    fn sync_split_scroll(&mut self, cx: &App) {
+    fn reset_split_sync_state(&mut self) {
+        self.last_synced_editor_scroll_y = None;
+        self.last_synced_viewer_scroll_y = None;
+        self.last_synced_editor_cursor_line = None;
+        self.split_sync_lock = None;
+    }
+
+    fn sync_split_scroll(&mut self, window: &Window, cx: &mut Context<Self>) {
         if !self.settings.sync_split_scroll {
             return;
         }
-        let Some(tab) = self.active_tab() else {
+        let Some(tab_idx) = self.active_tab_index else {
             return;
         };
-        if tab.mode != ViewMode::Split {
-            return;
-        }
-        let Some(editor) = &tab.editor else {
-            return;
+        let (mode, editor, viewer_scroll, total_lines) = {
+            let Some(tab) = self.tabs.get(tab_idx) else {
+                return;
+            };
+            let Some(editor) = tab.editor.clone() else {
+                return;
+            };
+            (
+                tab.mode,
+                editor,
+                tab.viewer_scroll.clone(),
+                tab.parsed.stats.lines.max(1),
+            )
         };
-        let editor_y = f32::from(editor.read(cx).scroll_offset().y);
-        if self
-            .last_synced_editor_scroll_y
-            .is_some_and(|prev| (prev - editor_y).abs() < 1.0)
-        {
+        if mode != ViewMode::Split {
             return;
         }
-        let line_count = tab.parsed.stats.lines.max(1) as f32;
-        let viewer_scroll = tab.viewer_scroll.clone();
-        self.last_synced_editor_scroll_y = Some(editor_y);
 
-        let approx_editor_max = (line_count * 21.0).max(1.0);
-        let ratio = (editor_y.abs() / approx_editor_max).clamp(0.0, 1.0);
+        let (editor_y, editor_line_h, editor_content_h, visible_rows, cursor_line) = {
+            let ed = editor.read(cx);
+            (
+                ed.scroll_y_f64() as f32,
+                ed.line_height().map(f32::from).unwrap_or(21.0).max(8.0),
+                ed.content_height_f64() as f32,
+                ed.visible_row_range(),
+                ed.cursor_position().line,
+            )
+        };
+        let viewer_y = f32::from(viewer_scroll.offset().y);
         let viewer_max = f32::from(viewer_scroll.max_offset().y).abs();
-        if viewer_max > 1.0 {
-            viewer_scroll.set_offset(point(px(0.), px(-(viewer_max * ratio))));
+        let viewport_h = f32::from(viewer_scroll.bounds().size.height)
+            .max(f32::from(window.viewport_size().height) - if self.zen_mode { 0.0 } else { 110.0 })
+            .max(120.0);
+        let editor_max_scroll = if editor_content_h > viewport_h {
+            (editor_content_h - viewport_h).max(1.0)
+        } else {
+            ((total_lines as f32 * editor_line_h) - viewport_h).max(1.0)
+        };
+
+        // Initialize baseline on first Split frame without causing an unexpected jump.
+        let (Some(prev_editor_y), Some(prev_viewer_y)) = (
+            self.last_synced_editor_scroll_y,
+            self.last_synced_viewer_scroll_y,
+        ) else {
+            self.last_synced_editor_scroll_y = Some(editor_y);
+            self.last_synced_viewer_scroll_y = Some(viewer_y);
+            self.last_synced_editor_cursor_line = Some(cursor_line);
+            return;
+        };
+
+        let now = Instant::now();
+        let lock_active = self.split_sync_lock.and_then(|(src, ts)| {
+            if now.duration_since(ts) < Duration::from_millis(180) {
+                Some(src)
+            } else {
+                None
+            }
+        });
+
+        let editor_moved = (editor_y - prev_editor_y).abs() >= 1.5;
+        let viewer_moved = (viewer_y - prev_viewer_y).abs() >= 1.5;
+        let cursor_jumped = self
+            .last_synced_editor_cursor_line
+            .is_some_and(|prev| prev.abs_diff(cursor_line) >= 3);
+
+        if (editor_moved || cursor_jumped) && lock_active != Some(SplitSyncSource::Viewer) {
+            self.last_synced_editor_scroll_y = Some(editor_y);
+            self.last_synced_editor_cursor_line = Some(cursor_line);
+
+            if viewer_max > 1.0 {
+                let target_line_1based = if editor_moved {
+                    // Blend laid-out top line with bottom-clamp ratio so bottom of editor reaches 100% of preview.
+                    let raw_top_line = if let Some(ref range) = visible_rows {
+                        range.start as f32 + 1.0
+                    } else {
+                        (editor_y.abs() / editor_line_h) + 1.0
+                    };
+                    let scroll_frac = (editor_y.abs() / editor_max_scroll).clamp(0.0, 1.0);
+                    if scroll_frac > 0.85 {
+                        let t = ((scroll_frac - 0.85) / 0.15).clamp(0.0, 1.0);
+                        raw_top_line + (total_lines as f32 - raw_top_line) * t
+                    } else {
+                        raw_top_line
+                    }
+                } else {
+                    (cursor_line + 1) as f32
+                };
+
+                let ratio = {
+                    let Some(tab) = self.tabs.get(tab_idx) else {
+                        return;
+                    };
+                    line_to_viewer_ratio(target_line_1based, &tab.content, &tab.parsed.blocks)
+                };
+                let target_viewer_y = -(viewer_max * ratio);
+                if (target_viewer_y - viewer_y).abs() >= 1.5 {
+                    self.cancel_smooth_scroll();
+                    viewer_scroll.set_offset(point(px(0.), px(target_viewer_y)));
+                    self.last_synced_viewer_scroll_y = Some(target_viewer_y);
+                    self.split_sync_lock = Some((SplitSyncSource::Editor, now));
+                }
+            }
+        } else if viewer_moved && !editor_moved && lock_active != Some(SplitSyncSource::Editor) {
+            self.last_synced_viewer_scroll_y = Some(viewer_y);
+
+            if viewer_max > 1.0 {
+                let viewer_ratio = (viewer_y.abs() / viewer_max).clamp(0.0, 1.0);
+                let target_line_1based = {
+                    let Some(tab) = self.tabs.get(tab_idx) else {
+                        return;
+                    };
+                    viewer_ratio_to_source_line(
+                        viewer_ratio,
+                        &tab.content,
+                        &tab.parsed.blocks,
+                        total_lines,
+                    )
+                };
+                let target_editor_y = if viewer_ratio >= 0.995 {
+                    -editor_max_scroll
+                } else {
+                    -(((target_line_1based - 1.0).max(0.0)) * editor_line_h)
+                        .clamp(0.0, editor_max_scroll)
+                };
+                if (target_editor_y - editor_y).abs() >= 1.5 {
+                    editor.update(cx, |state, cx| {
+                        state.set_scroll_y_f64(target_editor_y as f64, cx);
+                    });
+                    self.last_synced_editor_scroll_y = Some(target_editor_y);
+                    self.split_sync_lock = Some((SplitSyncSource::Viewer, now));
+                }
+            }
+        } else {
+            self.last_synced_editor_scroll_y = Some(editor_y);
+            self.last_synced_viewer_scroll_y = Some(viewer_y);
+            self.last_synced_editor_cursor_line = Some(cursor_line);
         }
     }
 
@@ -5829,6 +6084,24 @@ impl VmdApp {
         self.toggle_writing_popover(window, cx);
     }
 
+    fn on_toggle_floating_toc(
+        &mut self,
+        _: &ToggleFloatingTocAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_floating_toc(window, cx);
+    }
+
+    fn on_toggle_sync_split_scroll(
+        &mut self,
+        _: &ToggleSyncSplitScrollAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_sync_split_scroll(window, cx);
+    }
+
     fn on_apply_writing_fix(
         &mut self,
         action: &ApplyWritingFixAction,
@@ -6084,7 +6357,7 @@ fn collect_complex_inline_math(blocks: &[Block], out: &mut Vec<String>) {
 
 impl Render for VmdApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_split_scroll(cx);
+        self.sync_split_scroll(window, cx);
         let palette = VmdPalette::for_theme(self.settings.app_theme);
 
         let viewport = window.viewport_size();
@@ -6599,6 +6872,8 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_open_theme_picker))
             .on_action(cx.listener(Self::on_toggle_writing_squigglies))
             .on_action(cx.listener(Self::on_toggle_writing_popover))
+            .on_action(cx.listener(Self::on_toggle_floating_toc))
+            .on_action(cx.listener(Self::on_toggle_sync_split_scroll))
             .on_action(cx.listener(Self::on_apply_writing_fix))
             .on_action(cx.listener(Self::on_learn_writing_word))
             .on_action(cx.listener(Self::on_ignore_writing_word))
@@ -6750,6 +7025,8 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-s", ToggleWritingSquiggliesAction, None),
         KeyBinding::new("ctrl-alt-g", ToggleWritingPopoverAction, None),
         KeyBinding::new("cmd-alt-g", ToggleWritingPopoverAction, None),
+        KeyBinding::new("ctrl-alt-o", ToggleFloatingTocAction, None),
+        KeyBinding::new("cmd-alt-o", ToggleFloatingTocAction, None),
         KeyBinding::new("ctrl-/", ToggleShortcutsHelpAction, None),
         KeyBinding::new("cmd-/", ToggleShortcutsHelpAction, None),
         KeyBinding::new("shift-f1", ToggleShortcutsHelpAction, None),
@@ -6845,12 +7122,161 @@ fn recompute_active_index_after_filter(keep_mask: &[bool], active: Option<usize>
     Some(0)
 }
 
+/// Maps a 1-based (possibly fractional) source line in the editor to a `[0.0, 1.0]`
+/// scroll fraction in the rendered Markdown viewer using parsed block `source_range` anchors.
+pub(crate) fn line_to_viewer_ratio(
+    target_line: f32,
+    content: &str,
+    blocks: &[crate::markdown::Block],
+) -> f32 {
+    if blocks.len() <= 1 {
+        return 0.0;
+    }
+    let starts: Vec<f32> = blocks
+        .iter()
+        .map(|b| byte_offset_to_line(content, b.source_range.start) as f32)
+        .collect();
+    if target_line <= starts[0] {
+        return 0.0;
+    }
+    let last_idx = starts.len() - 1;
+    if target_line >= starts[last_idx] {
+        return 1.0;
+    }
+    let mut idx = 0usize;
+    for (i, &line) in starts.iter().enumerate() {
+        if line <= target_line {
+            idx = i;
+        } else {
+            break;
+        }
+    }
+    let idx = idx.min(last_idx - 1);
+    let denom = (starts[idx + 1] - starts[idx]).max(1.0);
+    let frac = ((target_line - starts[idx]) / denom).clamp(0.0, 1.0);
+    ((idx as f32 + frac) / last_idx as f32).clamp(0.0, 1.0)
+}
+
+/// Inverse of [`line_to_viewer_ratio`]: maps a `[0.0, 1.0]` viewer scroll fraction back
+/// to a fractional 1-based editor source line.
+pub(crate) fn viewer_ratio_to_source_line(
+    ratio: f32,
+    content: &str,
+    blocks: &[crate::markdown::Block],
+    total_lines: usize,
+) -> f32 {
+    let r = ratio.clamp(0.0, 1.0);
+    if blocks.is_empty() {
+        return 1.0 + r * total_lines.saturating_sub(1) as f32;
+    }
+    if blocks.len() == 1 {
+        return byte_offset_to_line(content, blocks[0].source_range.start) as f32;
+    }
+    let last_idx = blocks.len() - 1;
+    let pos = r * last_idx as f32;
+    let idx = (pos.floor() as usize).min(last_idx - 1);
+    let frac = (pos - idx as f32).clamp(0.0, 1.0);
+    let l0 = byte_offset_to_line(content, blocks[idx].source_range.start) as f32;
+    let l1 = byte_offset_to_line(content, blocks[idx + 1].source_range.start) as f32;
+    l0 + (l1 - l0) * frac
+}
+
+/// Computes which heading in `headings` is currently active for a viewer `scroll_ratio` (`0..=1`).
+pub(crate) fn compute_active_heading_index(
+    headings: &[crate::markdown::HeadingOutline],
+    block_count: usize,
+    scroll_ratio: f32,
+) -> Option<usize> {
+    if headings.is_empty() {
+        return None;
+    }
+    if block_count <= 1 {
+        return Some(0);
+    }
+    let approx_block =
+        scroll_ratio.clamp(0.0, 1.0) * (block_count.saturating_sub(1) as f32) + 0.35;
+    let mut active = 0usize;
+    for (idx, h) in headings.iter().enumerate() {
+        if (h.block_index as f32) <= approx_block {
+            active = idx;
+        } else {
+            break;
+        }
+    }
+    Some(active)
+}
+
 #[cfg(test)]
 mod tab_bulk_close_tests {
     use super::{
-        compute_page_scroll_delta, compute_smooth_scroll_step,
-        recompute_active_index_after_filter, recompute_active_index_after_truncate,
+        compute_active_heading_index, compute_page_scroll_delta, compute_smooth_scroll_step,
+        line_to_viewer_ratio, recompute_active_index_after_filter,
+        recompute_active_index_after_truncate, viewer_ratio_to_source_line,
     };
+    use crate::markdown::parse_markdown;
+
+    #[test]
+    fn split_sync_line_and_viewer_ratio_roundtrip_with_frontmatter_and_code() {
+        let md = "\
+---
+title: Sync Test
+tags:
+  - alpha
+  - beta
+---
+
+# Intro
+
+First paragraph line.
+
+## Architecture
+
+```rust
+fn main() {
+    println!(\"hello\");
+    println!(\"world\");
+}
+```
+
+## Summary
+
+Closing paragraph.
+";
+        let doc = parse_markdown(md);
+        assert!(doc.blocks.len() >= 5);
+        assert_eq!(doc.headings.len(), 3);
+
+        // Lines inside frontmatter clamp to 0.0
+        assert_eq!(line_to_viewer_ratio(1.0, md, &doc.blocks), 0.0);
+        assert_eq!(line_to_viewer_ratio(5.0, md, &doc.blocks), 0.0);
+
+        // Monotonically increasing across headings and round-tripping cleanly
+        let intro_r = line_to_viewer_ratio(8.0, md, &doc.blocks);
+        let arch_r = line_to_viewer_ratio(12.0, md, &doc.blocks);
+        let summary_r = line_to_viewer_ratio(21.0, md, &doc.blocks);
+        assert!(intro_r < arch_r && arch_r < summary_r);
+        assert!((line_to_viewer_ratio(23.0, md, &doc.blocks) - 1.0).abs() < 0.01);
+
+        let arch_line = viewer_ratio_to_source_line(arch_r, md, &doc.blocks, doc.stats.lines);
+        assert!(
+            (arch_line - 12.0).abs() < 0.1,
+            "expected ~12.0, got {arch_line}"
+        );
+
+        // Active heading advances cleanly as scroll ratio progresses
+        assert_eq!(
+            compute_active_heading_index(&doc.headings, doc.blocks.len(), 0.0),
+            Some(0)
+        );
+        assert_eq!(
+            compute_active_heading_index(&doc.headings, doc.blocks.len(), arch_r),
+            Some(1)
+        );
+        assert_eq!(
+            compute_active_heading_index(&doc.headings, doc.blocks.len(), 1.0),
+            Some(2)
+        );
+    }
 
     #[test]
     fn smooth_scroll_math_converges_cleanly_in_both_directions() {

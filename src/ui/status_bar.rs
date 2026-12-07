@@ -4,8 +4,9 @@ use gpui_kit::*;
 
 use crate::app::{
     OpenThemePickerAction, ToggleFollowAgent, ToggleShortcutsHelpAction,
-    ToggleWritingPopoverAction, VmdApp,
+    ToggleSyncSplitScrollAction, ToggleWritingPopoverAction, VmdApp,
 };
+use crate::state::ViewMode;
 use crate::ui::{VmdPalette, tip, tip_action};
 use crate::updater::UpdateState;
 use crate::workspace::approx_tokens;
@@ -41,6 +42,8 @@ pub fn render_status_bar(
 
     let diagram_count = active_tab.map(|t| t.parsed.stats.diagram_count).unwrap_or(0);
     let math_count = active_tab.map(|t| t.parsed.stats.math_count).unwrap_or(0);
+    let is_split_mode = active_tab.is_some_and(|t| t.mode == ViewMode::Split);
+    let sync_scroll_on = app.settings.sync_split_scroll;
     let status_notice = app.status_message.clone();
 
     // VS Code-style status bar update action pill
@@ -180,6 +183,42 @@ pub fn render_status_bar(
                 })
                 .when_some(stats_text, |el, text| {
                     el.child(div().opacity(0.9).child(text))
+                })
+                .when(is_split_mode, |el| {
+                    el.child(
+                        div()
+                            .id("status-sync-scroll-toggle")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .bg(if sync_scroll_on {
+                                Hsla::from(rgba(0xffffff24))
+                            } else {
+                                transparent_black()
+                            })
+                            .opacity(if sync_scroll_on { 1.0 } else { 0.65 })
+                            .tooltip(tip_action(
+                                if sync_scroll_on {
+                                    "Bidirectional Split Sync Scroll is ON — click to pause"
+                                } else {
+                                    "Split Sync Scroll is paused — click to enable"
+                                },
+                                ToggleSyncSplitScrollAction,
+                            ))
+                            .hover(|s| s.bg(rgba(0xffffff28)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_sync_split_scroll(window, cx);
+                            }))
+                            .child(if sync_scroll_on {
+                                "⇅ Sync"
+                            } else {
+                                "Sync Off"
+                            }),
+                    )
                 })
                 .child(
                     div()

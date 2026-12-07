@@ -24,6 +24,8 @@ pub enum PaletteActionKind {
     JumpToBlock(usize),
     SetMode(ViewMode),
     ToggleZenMode,
+    ToggleFloatingToc,
+    ToggleSyncSplitScroll,
     ToggleWritingSquigglies,
     ToggleWritingPopover,
     ToggleSpellCheck,
@@ -438,6 +440,33 @@ fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
             ),
             shortcut: Some("F11"),
             action: PaletteActionKind::ToggleZenMode,
+        },
+        PaletteItem {
+            icon: IconName::BookOpen,
+            title: if app.settings.viewer_floating_toc {
+                "View: Hide Floating Table of Contents Rail".to_string()
+            } else {
+                "View: Show Floating Table of Contents Rail".to_string()
+            },
+            detail: Some(
+                "Right-margin outline & reading progress in wide View and Full-Screen modes"
+                    .to_string(),
+            ),
+            shortcut: Some("Ctrl+Alt+O"),
+            action: PaletteActionKind::ToggleFloatingToc,
+        },
+        PaletteItem {
+            icon: IconName::RefreshCw,
+            title: if app.settings.sync_split_scroll {
+                "View: Pause Bidirectional Split Sync Scroll".to_string()
+            } else {
+                "View: Enable Bidirectional Split Sync Scroll".to_string()
+            },
+            detail: Some(
+                "Keep Editor and Preview aligned by source block in Split mode".to_string(),
+            ),
+            shortcut: None,
+            action: PaletteActionKind::ToggleSyncSplitScroll,
         },
         PaletteItem {
             icon: IconName::Eye,
