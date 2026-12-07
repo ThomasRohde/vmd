@@ -12,8 +12,9 @@ use lsp_types::{
     Position, Range as LspRange, TextEdit,
 };
 
+use crate::cli::heading_slug;
 use crate::dialects::obsidian::{VaultIndex, VaultTagRow};
-use crate::markdown::parse_markdown;
+use crate::markdown::{ColumnAlign, Inline, Table, parse_markdown};
 
 /// Lightweight snapshot shared between `VmdApp` and every editor's `VmdCompletionProvider`.
 #[derive(Debug, Clone, Default)]
@@ -92,6 +93,11 @@ pub enum TriggerKind {
         query: String,
         needs_closing_paren: bool,
     },
+    /// Floating `/` Slash Command menu at start-of-line or after whitespace (`replace_start` is byte offset of `/`).
+    SlashCommand {
+        replace_start: usize,
+        query: String,
+    },
 }
 
 /// Detects whether the cursor at `offset` (in `text`) is inside a `[[wikilink]]`, `[[note#heading]]`,
@@ -162,10 +168,30 @@ pub fn detect_completion_trigger(text: &str, offset: usize) -> Option<TriggerKin
         }
     }
 
+    // 4. Check for floating `/` Slash Command at start-of-line (with optional indent) or after whitespace
+    if let Some(rel_slash) = line_before.rfind('/') {
+        let valid_boundary = if rel_slash == 0 {
+            true
+        } else {
+            let prev = line_before[..rel_slash].chars().next_back().unwrap_or(' ');
+            prev.is_whitespace()
+        };
+        let after_slash = &line_before[rel_slash + 1..];
+        let valid_cmd_chars = after_slash
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+        if valid_boundary && valid_cmd_chars {
+            return Some(TriggerKind::SlashCommand {
+                replace_start: line_start + rel_slash,
+                query: after_slash.to_string(),
+            });
+        }
+    }
+
     None
 }
 
-fn byte_offset_to_lsp_pos(text: &str, offset: usize) -> Position {
+pub fn byte_offset_to_lsp_pos(text: &str, offset: usize) -> Position {
     let clamped = offset.min(text.len());
     let prefix = &text[..clamped];
     let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
@@ -349,7 +375,168 @@ fn build_completion_items(
             }
             items
         }
+        TriggerKind::SlashCommand {
+            replace_start,
+            query,
+        } => {
+            let start_pos = byte_offset_to_lsp_pos(text, replace_start);
+            let q_low = query.to_ascii_lowercase();
+            let mut items = Vec::new();
+            for cmd in build_slash_commands(text) {
+                let hay = format!("{} {} {}", cmd.name, cmd.detail, cmd.keywords).to_ascii_lowercase();
+                if !q_low.is_empty() && !hay.contains(&q_low) {
+                    continue;
+                }
+                items.push(CompletionItem {
+                    label: format!("/{}", cmd.name),
+                    kind: Some(CompletionItemKind::SNIPPET),
+                    detail: Some(cmd.detail.to_string()),
+                    filter_text: Some(format!("/{} {}", cmd.name, cmd.keywords)),
+                    text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                        range: LspRange::new(start_pos, end_pos),
+                        new_text: cmd.snippet,
+                    })),
+                    ..Default::default()
+                });
+            }
+            items
+        }
     }
+}
+
+struct SlashCommandDef {
+    name: &'static str,
+    detail: &'static str,
+    keywords: &'static str,
+    snippet: String,
+}
+
+fn generate_toc_snippet(doc_text: &str) -> String {
+    let parsed = parse_markdown(doc_text);
+    if parsed.headings.is_empty() {
+        return "## Table of Contents\n\n- [Section 1](#section-1)\n- [Section 2](#section-2)\n"
+            .to_string();
+    }
+    let min_level = parsed
+        .headings
+        .iter()
+        .map(|h| h.level)
+        .min()
+        .unwrap_or(1);
+    let mut out = String::from("## Table of Contents\n\n");
+    for h in &parsed.headings {
+        if h.text.eq_ignore_ascii_case("table of contents") {
+            continue;
+        }
+        let indent = "  ".repeat(h.level.saturating_sub(min_level) as usize);
+        let slug = heading_slug(&h.text);
+        out.push_str(&format!("{indent}- [{}](#{slug})\n", h.text));
+    }
+    out
+}
+
+fn today_iso_date() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn build_slash_commands(doc_text: &str) -> Vec<SlashCommandDef> {
+    let today = today_iso_date();
+    vec![
+        SlashCommandDef {
+            name: "mermaid",
+            detail: "Mermaid flowchart diagram",
+            keywords: "diagram chart flow architecture",
+            snippet: "```mermaid\nflowchart TD\n    A[Start] --> B{Decision}\n    B -->|Yes| C[Done]\n    B -->|No| D[Retry]\n```\n".to_string(),
+        },
+        SlashCommandDef {
+            name: "mermaid-seq",
+            detail: "Mermaid sequence diagram",
+            keywords: "diagram sequence interaction api",
+            snippet: "```mermaid\nsequenceDiagram\n    participant Client\n    participant Service\n    Client->>Service: Request\n    Service-->>Client: Response\n```\n".to_string(),
+        },
+        SlashCommandDef {
+            name: "graphviz",
+            detail: "Graphviz DOT diagram",
+            keywords: "dot graph network nodes edges",
+            snippet: "```dot\ndigraph G {\n    rankdir=LR;\n    Client -> API -> Database;\n}\n```\n".to_string(),
+        },
+        SlashCommandDef {
+            name: "math",
+            detail: "LaTeX display math block",
+            keywords: "latex equation formula stix tex",
+            snippet: "$$\n\\sum_{i=1}^{n} x_i = \\frac{n(n+1)}{2}\n$$\n".to_string(),
+        },
+        SlashCommandDef {
+            name: "callout",
+            detail: "Obsidian / GFM Note callout",
+            keywords: "alert note admonition box info",
+            snippet: "> [!NOTE] Title\n> Write callout details here.\n".to_string(),
+        },
+        SlashCommandDef {
+            name: "callout-tip",
+            detail: "Tip callout block",
+            keywords: "alert hint best practice",
+            snippet: "> [!TIP] Tip\n> Helpful shortcut or best practice.\n".to_string(),
+        },
+        SlashCommandDef {
+            name: "callout-warning",
+            detail: "Warning callout block",
+            keywords: "alert caution danger risk",
+            snippet: "> [!WARNING] Warning\n> Important caveat or breaking change.\n".to_string(),
+        },
+        SlashCommandDef {
+            name: "table",
+            detail: "Aligned 3×3 GFM Markdown table",
+            keywords: "grid matrix columns rows data",
+            snippet: default_markdown_table(3, 2),
+        },
+        SlashCommandDef {
+            name: "toc",
+            detail: "Generate Table of Contents from document headings",
+            keywords: "outline index headings links",
+            snippet: generate_toc_snippet(doc_text),
+        },
+        SlashCommandDef {
+            name: "okf-frontmatter",
+            detail: "OKF v0.2 concept YAML frontmatter",
+            keywords: "yaml metadata knowledge bundle concept properties",
+            snippet: format!(
+                "---\nid: /concepts/new-concept\ntype: system\ntitle: New Concept\nstatus: draft\nverified: unverified\nupdated: {today}\ntags:\n  - architecture\n---\n\n"
+            ),
+        },
+        SlashCommandDef {
+            name: "code",
+            detail: "Fenced code block",
+            keywords: "snippet rust typescript python bash",
+            snippet: "```rust\n\n```\n".to_string(),
+        },
+        SlashCommandDef {
+            name: "tasks",
+            detail: "GFM task checklist",
+            keywords: "todo checkbox list items",
+            snippet: "- [ ] First task\n- [ ] Second task\n- [ ] Third task\n".to_string(),
+        },
+        SlashCommandDef {
+            name: "slide",
+            detail: "Slide break with centered layout hint",
+            keywords: "presentation deck divider hr",
+            snippet: "\n---\n\n<!-- layout: center -->\n\n# Slide Title\n\n".to_string(),
+        },
+    ]
 }
 
 impl CompletionProvider for VmdCompletionProvider {
@@ -550,6 +737,684 @@ pub fn compute_smart_enter(line_start: usize, line_before_cursor: &str) -> Smart
     SmartEnterOutcome::Default
 }
 
+// ============================================================================
+// Smart GFM Markdown Table Tools (Format, Tab Navigation, Sort, CSV/TSV/MD)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableExportFormat {
+    Csv,
+    Tsv,
+    Markdown,
+}
+
+impl TableExportFormat {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Csv => "CSV",
+            Self::Tsv => "TSV",
+            Self::Markdown => "Markdown",
+        }
+    }
+}
+
+/// Generates a clean, pre-aligned GFM Markdown table with `cols` columns and `body_rows` rows.
+pub fn default_markdown_table(cols: usize, body_rows: usize) -> String {
+    let cols = cols.max(1);
+    let rows = body_rows.max(1);
+    let mut raw = String::new();
+    raw.push('|');
+    for c in 1..=cols {
+        raw.push_str(&format!(" Column {c} |"));
+    }
+    raw.push('\n');
+    raw.push('|');
+    for _ in 0..cols {
+        raw.push_str(" --- |");
+    }
+    raw.push('\n');
+    for r in 1..=rows {
+        raw.push('|');
+        for c in 1..=cols {
+            raw.push_str(&format!(" Cell {r},{c} |"));
+        }
+        raw.push('\n');
+    }
+    format_gfm_table_at_cursor(&raw, 0)
+        .map(|(formatted, _, _)| formatted)
+        .unwrap_or(raw)
+}
+
+#[derive(Debug, Clone)]
+struct LineSpan {
+    start: usize,
+    /// Byte offset right before `\r` or `\n`.
+    content_end: usize,
+}
+
+fn collect_line_spans(content: &str) -> Vec<LineSpan> {
+    let bytes = content.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i <= bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+        }
+        let content_end = if i > start && bytes[i - 1] == b'\r' {
+            i - 1
+        } else {
+            i
+        };
+        spans.push(LineSpan { start, content_end });
+        if i >= bytes.len() {
+            break;
+        }
+        i += 1;
+    }
+    spans
+}
+
+fn split_gfm_table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let mut inner = trimmed;
+    if let Some(rest) = inner.strip_prefix('|') {
+        inner = rest;
+    }
+    if inner.ends_with('|') && !inner.ends_with("\\|") {
+        inner = &inner[..inner.len() - 1];
+    }
+
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut chars = inner.chars().peekable();
+    let mut in_code = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                if let Some(&next) = chars.peek() {
+                    cur.push('\\');
+                    cur.push(next);
+                    chars.next();
+                } else {
+                    cur.push('\\');
+                }
+            }
+            '`' => {
+                in_code = !in_code;
+                cur.push('`');
+            }
+            '|' if !in_code => {
+                cells.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    cells.push(cur.trim().to_string());
+    cells
+}
+
+fn parse_delimiter_cell(cell: &str) -> Option<ColumnAlign> {
+    let t = cell.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let left = t.starts_with(':');
+    let right = t.ends_with(':');
+    let mid = t.trim_start_matches(':').trim_end_matches(':');
+    if mid.is_empty() || !mid.chars().all(|c| c == '-') {
+        return None;
+    }
+    Some(match (left, right) {
+        (true, true) => ColumnAlign::Center,
+        (true, false) => ColumnAlign::Left,
+        (false, true) => ColumnAlign::Right,
+        (false, false) => ColumnAlign::None,
+    })
+}
+
+fn parse_delimiter_row(line: &str) -> Option<Vec<ColumnAlign>> {
+    if !line.contains('|') {
+        return None;
+    }
+    let cells = split_gfm_table_cells(line);
+    if cells.is_empty() {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(cells.len());
+    for cell in &cells {
+        aligns.push(parse_delimiter_cell(cell)?);
+    }
+    Some(aligns)
+}
+
+fn is_pipe_table_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty() && trimmed.contains('|')
+}
+
+/// Finds all `(start_line_idx, end_line_idx_exclusive)` GFM table blocks outside fenced code blocks.
+fn find_gfm_table_blocks(content: &str, spans: &[LineSpan]) -> Vec<(usize, usize)> {
+    let mut blocks = Vec::new();
+    let mut in_fence = false;
+    let mut fence_char = b'`';
+    let mut i = 0;
+
+    while i < spans.len() {
+        let line = &content[spans[i].start..spans[i].content_end];
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let fc = trimmed.as_bytes()[0];
+            if !in_fence {
+                in_fence = true;
+                fence_char = fc;
+            } else if fc == fence_char {
+                in_fence = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_fence {
+            i += 1;
+            continue;
+        }
+
+        if i + 1 < spans.len()
+            && is_pipe_table_line(line)
+            && parse_delimiter_row(&content[spans[i + 1].start..spans[i + 1].content_end]).is_some()
+        {
+            let start = i;
+            let mut end = i + 2;
+            while end < spans.len() {
+                let row_line = &content[spans[end].start..spans[end].content_end];
+                if !is_pipe_table_line(row_line) {
+                    break;
+                }
+                end += 1;
+            }
+            blocks.push((start, end));
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+
+    blocks
+}
+
+fn format_table_lines(lines: &[&str], nl: &str) -> String {
+    if lines.len() < 2 {
+        return lines.join(nl);
+    }
+    let indent_len = lines[0].len() - lines[0].trim_start().len();
+    let indent = &lines[0][..indent_len];
+
+    let aligns = parse_delimiter_row(lines[1]).unwrap_or_default();
+    let mut parsed_rows: Vec<Vec<String>> = Vec::with_capacity(lines.len() - 1);
+    parsed_rows.push(split_gfm_table_cells(lines[0]));
+    for &row in &lines[2..] {
+        parsed_rows.push(split_gfm_table_cells(row));
+    }
+
+    let col_count = aligns
+        .len()
+        .max(parsed_rows.iter().map(|r| r.len()).max().unwrap_or(0))
+        .max(1);
+
+    let mut widths = vec![3usize; col_count];
+    for row in &parsed_rows {
+        for (c, cell) in row.iter().enumerate() {
+            widths[c] = widths[c].max(cell.chars().count());
+        }
+    }
+
+    let format_row = |cells: &[String]| -> String {
+        let mut s = String::from(indent);
+        s.push('|');
+        for (c, &w) in widths.iter().enumerate() {
+            let cell = cells.get(c).map(String::as_str).unwrap_or("");
+            let cell_len = cell.chars().count();
+            let pad = w.saturating_sub(cell_len);
+            let align = aligns.get(c).copied().unwrap_or(ColumnAlign::None);
+            s.push(' ');
+            match align {
+                ColumnAlign::Right => {
+                    for _ in 0..pad {
+                        s.push(' ');
+                    }
+                    s.push_str(cell);
+                }
+                ColumnAlign::Center => {
+                    let left_pad = pad / 2;
+                    let right_pad = pad - left_pad;
+                    for _ in 0..left_pad {
+                        s.push(' ');
+                    }
+                    s.push_str(cell);
+                    for _ in 0..right_pad {
+                        s.push(' ');
+                    }
+                }
+                ColumnAlign::Left | ColumnAlign::None => {
+                    s.push_str(cell);
+                    for _ in 0..pad {
+                        s.push(' ');
+                    }
+                }
+            }
+            s.push_str(" |");
+        }
+        s
+    };
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+    out_lines.push(format_row(&parsed_rows[0]));
+
+    // Delimiter row matching exact column widths and alignments
+    let mut delim = String::from(indent);
+    delim.push('|');
+    for (c, &w) in widths.iter().enumerate() {
+        let align = aligns.get(c).copied().unwrap_or(ColumnAlign::None);
+        delim.push(' ');
+        match align {
+            ColumnAlign::Left => {
+                delim.push(':');
+                for _ in 0..w.saturating_sub(1).max(2) {
+                    delim.push('-');
+                }
+            }
+            ColumnAlign::Right => {
+                for _ in 0..w.saturating_sub(1).max(2) {
+                    delim.push('-');
+                }
+                delim.push(':');
+            }
+            ColumnAlign::Center => {
+                delim.push(':');
+                for _ in 0..w.saturating_sub(2).max(1) {
+                    delim.push('-');
+                }
+                delim.push(':');
+            }
+            ColumnAlign::None => {
+                for _ in 0..w.max(3) {
+                    delim.push('-');
+                }
+            }
+        }
+        delim.push_str(" |");
+    }
+    out_lines.push(delim);
+
+    for row in &parsed_rows[1..] {
+        out_lines.push(format_row(row));
+    }
+
+    out_lines.join(nl)
+}
+
+/// Returns `true` if `cursor_byte` is located on a line belonging to a GFM Markdown table.
+pub fn is_cursor_in_markdown_table(content: &str, cursor_byte: usize) -> bool {
+    let clamped = cursor_byte.min(content.len());
+    let spans = collect_line_spans(content);
+    let tables = find_gfm_table_blocks(content, &spans);
+    tables.iter().any(|&(s, e)| {
+        let block_start = spans[s].start;
+        let block_end = spans[e - 1].content_end;
+        clamped >= block_start && clamped <= block_end
+    })
+}
+
+/// Auto-formats and aligns the GFM Markdown table containing `cursor_byte`, or all GFM tables
+/// in the document when the cursor is outside any table. Preserves UTF-8 BOM and CRLF/LF.
+/// Returns `Some((updated_text, new_cursor_byte, formatted_table_count))`.
+pub fn format_gfm_table_at_cursor(
+    content: &str,
+    cursor_byte: usize,
+) -> Option<(String, usize, usize)> {
+    let (bom, body) = if let Some(stripped) = content.strip_prefix('\u{feff}') {
+        ("\u{feff}", stripped)
+    } else {
+        ("", content)
+    };
+    let nl = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let body_cursor = cursor_byte.saturating_sub(bom.len()).min(body.len());
+
+    let spans = collect_line_spans(body);
+    let tables = find_gfm_table_blocks(body, &spans);
+    if tables.is_empty() {
+        return None;
+    }
+
+    let cursor_table = tables.iter().copied().find(|&(s, e)| {
+        body_cursor >= spans[s].start && body_cursor <= spans[e - 1].content_end
+    });
+    let targets: Vec<(usize, usize)> = if let Some(single) = cursor_table {
+        vec![single]
+    } else {
+        tables
+    };
+
+    let mut out = String::with_capacity(content.len() + 64);
+    out.push_str(bom);
+    let mut prev_byte = 0usize;
+    let mut new_cursor = cursor_byte.min(content.len());
+    let mut cursor_delta: isize = 0;
+
+    for &(s, e) in &targets {
+        let block_start = spans[s].start;
+        let block_end = spans[e - 1].content_end;
+        out.push_str(&body[prev_byte..block_start]);
+        let lines: Vec<&str> = (s..e)
+            .map(|li| &body[spans[li].start..spans[li].content_end])
+            .collect();
+        let formatted = format_table_lines(&lines, nl);
+
+        if body_cursor > block_end {
+            cursor_delta += formatted.len() as isize - (block_end - block_start) as isize;
+        } else if body_cursor >= block_start && body_cursor <= block_end {
+            let rel = body_cursor - block_start;
+            new_cursor = bom.len() + block_start + rel.min(formatted.len());
+            cursor_delta = 0;
+        }
+
+        out.push_str(&formatted);
+        prev_byte = block_end;
+    }
+    out.push_str(&body[prev_byte..]);
+
+    if cursor_table.is_none() {
+        new_cursor = (cursor_byte as isize + cursor_delta)
+            .clamp(0, out.len() as isize) as usize;
+    }
+    while new_cursor > 0 && !out.is_char_boundary(new_cursor) {
+        new_cursor -= 1;
+    }
+
+    Some((out, new_cursor, targets.len()))
+}
+
+/// Finds byte ranges of individual cells on a single GFM pipe line (absolute offsets in `content`).
+fn table_line_cell_ranges(content: &str, line_start: usize, content_end: usize) -> Vec<Range<usize>> {
+    let line = &content[line_start..content_end];
+    let mut pipes: Vec<usize> = Vec::new();
+    let mut in_code = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '`' => in_code = !in_code,
+            '|' if !in_code => pipes.push(line_start + idx),
+            _ => {}
+        }
+    }
+    if pipes.len() < 2 {
+        return Vec::new();
+    }
+    let mut ranges = Vec::with_capacity(pipes.len() - 1);
+    for w in pipes.windows(2) {
+        let mut s = w[0] + 1;
+        let mut e = w[1];
+        if s < e && content.as_bytes()[s] == b' ' {
+            s += 1;
+        }
+        if e > s && content.as_bytes()[e - 1] == b' ' {
+            e -= 1;
+        }
+        ranges.push(s..e);
+    }
+    ranges
+}
+
+/// Moves the cursor to the next (`Tab`) or previous (`Shift+Tab`) cell inside a GFM table.
+/// Pressing `Tab` on the final cell of the last row appends a new empty aligned row automatically.
+/// Returns `None` when the cursor is not inside a Markdown table.
+pub fn navigate_table_cell(
+    content: &str,
+    cursor_byte: usize,
+    forward: bool,
+) -> Option<(String, usize)> {
+    let clamped = cursor_byte.min(content.len());
+    let spans = collect_line_spans(content);
+    let tables = find_gfm_table_blocks(content, &spans);
+    let (s, e) = tables.iter().copied().find(|&(s, e)| {
+        clamped >= spans[s].start && clamped <= spans[e - 1].content_end
+    })?;
+
+    // Collect navigable cells (header row `s` and body rows `s+2..e`, skipping delimiter `s+1`).
+    let mut all_cells: Vec<(usize, Range<usize>)> = Vec::new();
+    for (li, span) in spans.iter().enumerate().take(e).skip(s) {
+        if li == s + 1 {
+            continue;
+        }
+        for r in table_line_cell_ranges(content, span.start, span.content_end) {
+            all_cells.push((li, r));
+        }
+    }
+    if all_cells.is_empty() {
+        return None;
+    }
+
+    // Determine current cell index
+    let cur_idx = all_cells
+        .iter()
+        .position(|(_, r)| clamped >= r.start.saturating_sub(1) && clamped <= r.end + 1)
+        .unwrap_or_else(|| {
+            // If cursor sits on delimiter line `s+1`, snap to first body cell or last header cell
+            if forward {
+                all_cells
+                    .iter()
+                    .position(|(li, _)| *li >= s + 2)
+                    .unwrap_or(0)
+                    .saturating_sub(1)
+            } else {
+                all_cells.len().saturating_sub(1)
+            }
+        });
+
+    if forward {
+        if cur_idx + 1 < all_cells.len() {
+            let target = &all_cells[cur_idx + 1].1;
+            let trimmed_start = content[target.clone()]
+                .find(|c: char| !c.is_whitespace())
+                .map_or(target.start, |o| target.start + o);
+            return Some((content.to_string(), trimmed_start));
+        }
+        // At the very last cell of the table: append a fresh empty row and place cursor in its 1st cell!
+        let nl = if content.contains("\r\n") { "\r\n" } else { "\n" };
+        let header_line = &content[spans[s].start..spans[s].content_end];
+        let indent_len = header_line.len() - header_line.trim_start().len();
+        let indent = &header_line[..indent_len];
+        let col_count = split_gfm_table_cells(header_line).len().max(1);
+        let mut new_row = String::from(nl);
+        new_row.push_str(indent);
+        new_row.push('|');
+        for _ in 0..col_count {
+            new_row.push_str("     |");
+        }
+        let insert_at = spans[e - 1].content_end;
+        let mut updated = String::with_capacity(content.len() + new_row.len());
+        updated.push_str(&content[..insert_at]);
+        updated.push_str(&new_row);
+        updated.push_str(&content[insert_at..]);
+
+        // Re-align the table cleanly and find first cell of the newly appended last row
+        let (formatted, _, _) = format_gfm_table_at_cursor(&updated, insert_at + nl.len())
+            .unwrap_or((updated, insert_at + nl.len() + indent.len() + 2, 1));
+        let new_spans = collect_line_spans(&formatted);
+        let new_last_li = e.min(new_spans.len().saturating_sub(1));
+        let new_cursor = table_line_cell_ranges(
+            &formatted,
+            new_spans[new_last_li].start,
+            new_spans[new_last_li].content_end,
+        )
+        .first()
+        .map_or(insert_at + nl.len() + indent.len() + 2, |r| r.start);
+        return Some((formatted, new_cursor));
+    }
+
+    // Shift+Tab: move to previous cell
+    let prev_idx = cur_idx.saturating_sub(1);
+    let target = &all_cells[prev_idx].1;
+    let trimmed_start = content[target.clone()]
+        .find(|c: char| !c.is_whitespace())
+        .map_or(target.start, |o| target.start + o);
+    Some((content.to_string(), trimmed_start))
+}
+
+fn parse_numeric_cell(s: &str) -> Option<f64> {
+    let cleaned: String = s
+        .trim()
+        .trim_start_matches(['$', '€', '£', '¥', '~', '+'])
+        .trim_end_matches(['%', 'x', 'X'])
+        .replace([',', '_', ' '], "");
+    if cleaned.is_empty() {
+        return None;
+    }
+    cleaned.parse::<f64>().ok()
+}
+
+/// Returns row indices sorted by `col` using numeric-aware comparison when both cells parse as numbers.
+pub fn sort_table_row_indices(table: &Table, col: usize, ascending: bool) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..table.rows.len()).collect();
+    let keys: Vec<(Option<f64>, String)> = table
+        .rows
+        .iter()
+        .map(|row| {
+            let text = row
+                .get(col)
+                .map(|c| Inline::plain_text(c))
+                .unwrap_or_default();
+            let num = parse_numeric_cell(&text);
+            (num, text.trim().to_ascii_lowercase())
+        })
+        .collect();
+
+    indices.sort_by(|&a, &b| {
+        let (na, sa) = &keys[a];
+        let (nb, sb) = &keys[b];
+        let ord = match (na, nb) {
+            (Some(fa), Some(fb)) => fa.partial_cmp(fb).unwrap_or(std::cmp::Ordering::Equal),
+            _ => sa.cmp(sb),
+        };
+        if ascending { ord } else { ord.reverse() }
+    });
+    indices
+}
+
+fn csv_escape_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Serializes a parsed Markdown `Table` (in `row_order`) to RFC-4180 CSV.
+pub fn table_to_csv(table: &Table, row_order: &[usize]) -> String {
+    let mut out = String::new();
+    if !table.headers.is_empty() {
+        let hdr: Vec<String> = table
+            .headers
+            .iter()
+            .map(|c| csv_escape_field(Inline::plain_text(c).trim()))
+            .collect();
+        out.push_str(&hdr.join(","));
+        out.push('\n');
+    }
+    for &r_idx in row_order {
+        if let Some(row) = table.rows.get(r_idx) {
+            let cells: Vec<String> = row
+                .iter()
+                .map(|c| csv_escape_field(Inline::plain_text(c).trim()))
+                .collect();
+            out.push_str(&cells.join(","));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Serializes a parsed Markdown `Table` (in `row_order`) to tab-separated values (TSV).
+pub fn table_to_tsv(table: &Table, row_order: &[usize]) -> String {
+    let clean = |s: &str| s.replace(['\t', '\r', '\n'], " ");
+    let mut out = String::new();
+    if !table.headers.is_empty() {
+        let hdr: Vec<String> = table
+            .headers
+            .iter()
+            .map(|c| clean(Inline::plain_text(c).trim()))
+            .collect();
+        out.push_str(&hdr.join("\t"));
+        out.push('\n');
+    }
+    for &r_idx in row_order {
+        if let Some(row) = table.rows.get(r_idx) {
+            let cells: Vec<String> = row
+                .iter()
+                .map(|c| clean(Inline::plain_text(c).trim()))
+                .collect();
+            out.push_str(&cells.join("\t"));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Serializes a parsed Markdown `Table` (in `row_order`) to cleanly aligned GFM Markdown.
+pub fn table_to_markdown(table: &Table, row_order: &[usize]) -> String {
+    let esc = |s: &str| s.replace('|', "\\|").replace(['\r', '\n'], " ");
+    let col_count = table
+        .headers
+        .len()
+        .max(table.alignments.len())
+        .max(table.rows.iter().map(|r| r.len()).max().unwrap_or(0))
+        .max(1);
+    let mut raw = String::new();
+    raw.push('|');
+    for c in 0..col_count {
+        let txt = table
+            .headers
+            .get(c)
+            .map(|cell| esc(Inline::plain_text(cell).trim()))
+            .unwrap_or_default();
+        raw.push_str(&format!(" {txt} |"));
+    }
+    raw.push('\n');
+    raw.push('|');
+    for c in 0..col_count {
+        let d = match table.alignments.get(c).copied().unwrap_or(ColumnAlign::None) {
+            ColumnAlign::Left => ":---",
+            ColumnAlign::Center => ":---:",
+            ColumnAlign::Right => "---:",
+            ColumnAlign::None => "---",
+        };
+        raw.push_str(&format!(" {d} |"));
+    }
+    raw.push('\n');
+    for &r_idx in row_order {
+        if let Some(row) = table.rows.get(r_idx) {
+            raw.push('|');
+            for c in 0..col_count {
+                let txt = row
+                    .get(c)
+                    .map(|cell| esc(Inline::plain_text(cell).trim()))
+                    .unwrap_or_default();
+                raw.push_str(&format!(" {txt} |"));
+            }
+            raw.push('\n');
+        }
+    }
+    format_gfm_table_at_cursor(&raw, 0)
+        .map(|(f, _, _)| f)
+        .unwrap_or(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,5 +1504,90 @@ mod tests {
             compute_smart_enter(0, "> Quote line"),
             SmartEnterOutcome::Continue("> ".into())
         );
+    }
+
+    #[test]
+    fn detects_slash_commands_and_generates_dynamic_toc() {
+        let doc = "# Overview\n\n## Architecture\n\n/mer";
+        assert_eq!(
+            detect_completion_trigger(doc, doc.len()),
+            Some(TriggerKind::SlashCommand {
+                replace_start: doc.len() - 4,
+                query: "mer".into(),
+            })
+        );
+        // Should NOT trigger on URLs like https://example.com/foo
+        let url = "Visit https://example.com/foo";
+        assert_eq!(detect_completion_trigger(url, url.len()), None);
+
+        let snap = CompletionSnapshot::default();
+        let items = build_completion_items(doc, doc.len(), &snap);
+        assert!(items.iter().any(|it| it.label == "/mermaid"));
+        assert!(items.iter().any(|it| it.label == "/mermaid-seq"));
+
+        let toc_doc = "# Intro\n\n## Deep Dive\n\n/toc";
+        let toc_items = build_completion_items(toc_doc, toc_doc.len(), &snap);
+        let toc = toc_items.iter().find(|it| it.label == "/toc").unwrap();
+        let Some(CompletionTextEdit::Edit(edit)) = &toc.text_edit else {
+            panic!("expected text edit");
+        };
+        assert!(edit.new_text.contains("- [Intro](#intro)"));
+        assert!(edit.new_text.contains("  - [Deep Dive](#deep-dive)"));
+    }
+
+    #[test]
+    fn formats_gfm_table_and_navigates_cells_with_tab_append() {
+        let raw = "\u{feff}# Budget\r\n\r\n| Item | Cost | Notes |\r\n| :--- | ---: | :---: |\r\n| Cloud | $120 | `a|b` |\r\n| Domain | $15 | ok |\r\n";
+        let table_pos = raw.find("Cloud").unwrap();
+        assert!(is_cursor_in_markdown_table(raw, table_pos));
+        assert!(!is_cursor_in_markdown_table(raw, 5));
+
+        let (formatted, _, count) = format_gfm_table_at_cursor(raw, table_pos).unwrap();
+        assert_eq!(count, 1);
+        assert!(formatted.starts_with('\u{feff}'));
+        assert!(formatted.contains("\r\n"));
+        assert!(formatted.contains("| Item   | Cost | Notes |\r\n"));
+        assert!(formatted.contains("| :----- | ---: | :---: |\r\n"));
+        assert!(formatted.contains("| Cloud  | $120 | `a|b` |\r\n"));
+        assert!(formatted.contains("| Domain |  $15 |  ok   |\r\n"));
+
+        // Tab from `Cloud` -> `$120`
+        let cloud_pos = formatted.find("Cloud").unwrap();
+        let (_, next_pos) = navigate_table_cell(&formatted, cloud_pos, true).unwrap();
+        assert!(formatted[next_pos..].starts_with("$120"));
+
+        // Shift+Tab back to `Cloud`
+        let (_, back_pos) = navigate_table_cell(&formatted, next_pos, false).unwrap();
+        assert!(formatted[back_pos..].starts_with("Cloud"));
+
+        // Tab from very last cell `ok` appends a new aligned row!
+        let ok_pos = formatted.find("ok").unwrap();
+        let (with_row, new_row_pos) = navigate_table_cell(&formatted, ok_pos, true).unwrap();
+        assert_eq!(with_row.lines().count(), formatted.lines().count() + 1);
+        assert!(new_row_pos > ok_pos);
+    }
+
+    #[test]
+    fn sorts_table_numerically_and_exports_csv_tsv_markdown() {
+        let md = "| Name | Score |\n| --- | ---: |\n| Beta | $120 |\n| Alpha | $25 |\n| Gamma | $1,000 |\n";
+        let doc = parse_markdown(md);
+        let crate::markdown::BlockKind::Table(table) = &doc.blocks[0].kind else {
+            panic!("expected table");
+        };
+
+        let asc = sort_table_row_indices(table, 1, true);
+        assert_eq!(asc, vec![1, 0, 2]); // $25, $120, $1,000
+        let desc = sort_table_row_indices(table, 1, false);
+        assert_eq!(desc, vec![2, 0, 1]);
+
+        let csv = table_to_csv(table, &asc);
+        assert_eq!(csv, "Name,Score\nAlpha,$25\nBeta,$120\nGamma,\"$1,000\"\n");
+
+        let tsv = table_to_tsv(table, &asc);
+        assert_eq!(tsv, "Name\tScore\nAlpha\t$25\nBeta\t$120\nGamma\t$1,000\n");
+
+        let exported_md = table_to_markdown(table, &asc);
+        assert!(exported_md.contains("| Alpha |    $25 |"));
+        assert!(exported_md.contains("| Gamma | $1,000 |"));
     }
 }

@@ -22,6 +22,20 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.8.0] - 2026-12-07
+
+### Added
+
+- **Floating `/` Slash Command Menu (`src/editor_tools.rs`)**:
+  - Integrated into VMD's native caret-anchored LSP completion menu with live fuzzy keyword filtering across 13 structured commands: `/mermaid`, `/mermaid-seq`, `/graphviz`, `/math`, `/callout`, `/callout-tip`, `/callout-warning`, `/table`, dynamic `/toc` (built automatically from the current document's headings), `/okf-frontmatter` (with today's ISO date), `/code`, `/tasks`, and `/slide`.
+- **Smart GFM Markdown Table Tools (`Alt+Shift+F`, `Tab` / `Shift+Tab`, `src/editor_tools.rs`, `src/app.rs`, `src/ui/viewer.rs`)**:
+  - Auto-format and align GFM tables via `Alt+Shift+F` or Command Palette (`Edit: Format / Align Markdown Table`), preserving column alignments (`:---`, `:---:`, `---:`), escaped pipes, inline code spans, UTF-8 BOM, and CRLF/LF line endings.
+  - `Tab` / `Shift+Tab` cell navigation inside GFM table lines without hijacking completion menus or normal indentation outside tables; pressing `Tab` on the final cell automatically appends a fresh aligned row.
+  - `Edit: Insert Markdown Table (3×3)` Command Palette helper.
+  - View mode interactive tables with clickable column header sorting (numeric-aware Asc / Desc / Original) and one-click **Copy Table as CSV / TSV / Markdown** preserving current sort order, plus updated GitHub Pages documentation.
+
+---
+
 ## [1.7.0] - 2026-12-07
 
 ### Added

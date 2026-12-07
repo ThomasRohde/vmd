@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -136,6 +136,8 @@ actions!(
         FocusPrimaryPaneAction,
         FocusSecondaryPaneAction,
         ToggleDualSyncScrollAction,
+        FormatTableAction,
+        InsertTableAction,
         ToggleShortcutsHelpAction,
         ToggleShortcutsHelpViewAction,
         OpenSettingsAction,
@@ -363,6 +365,8 @@ pub struct VmdApp {
     pub diff_loading: bool,
     pub diff_error: Option<String>,
     pub diff_scroll: ScrollHandle,
+    /// Per-table sort state keyed by `(tab.id, block_idx) -> (column_index, ascending)`.
+    pub table_sorts: HashMap<(u64, usize), (usize, bool)>,
     pub graph_scope: GraphScope,
     pub graph_hide_orphans: bool,
     pub graph_hide_indexes: bool,
@@ -557,6 +561,7 @@ impl VmdApp {
             diff_loading: false,
             diff_error: None,
             diff_scroll: ScrollHandle::new(),
+            table_sorts: HashMap::new(),
             graph_scope: GraphScope::Global,
             graph_hide_orphans: false,
             graph_hide_indexes: false,
@@ -4801,6 +4806,229 @@ impl VmdApp {
         true
     }
 
+    // ========================================================================
+    // Smart GFM Markdown Table Tools (Sort, Copy CSV/TSV/MD, Format, Tab Nav)
+    // ========================================================================
+
+    pub fn toggle_table_sort(
+        &mut self,
+        tab_id: u64,
+        block_idx: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (tab_id, block_idx);
+        let next = match self.table_sorts.get(&key).copied() {
+            Some((c, true)) if c == col => Some((col, false)),
+            Some((c, false)) if c == col => None,
+            _ => Some((col, true)),
+        };
+        if let Some(state) = next {
+            self.table_sorts.insert(key, state);
+        } else {
+            self.table_sorts.remove(&key);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_table_sort(&mut self, tab_id: u64, block_idx: usize, cx: &mut Context<Self>) {
+        if self.table_sorts.remove(&(tab_id, block_idx)).is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn copy_table_export(
+        &mut self,
+        table: &crate::markdown::Table,
+        row_order: &[usize],
+        format: crate::editor_tools::TableExportFormat,
+        cx: &mut Context<Self>,
+    ) {
+        let text = match format {
+            crate::editor_tools::TableExportFormat::Csv => {
+                crate::editor_tools::table_to_csv(table, row_order)
+            }
+            crate::editor_tools::TableExportFormat::Tsv => {
+                crate::editor_tools::table_to_tsv(table, row_order)
+            }
+            crate::editor_tools::TableExportFormat::Markdown => {
+                crate::editor_tools::table_to_markdown(table, row_order)
+            }
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.set_status(format!("Copied table as {}", format.label()), cx);
+    }
+
+    fn focused_tab_index(&self) -> Option<usize> {
+        if self.active_pane == ActivePane::Secondary && self.secondary_tab_index.is_some() {
+            self.secondary_tab_index
+        } else {
+            self.active_tab_index
+        }
+    }
+
+    pub fn format_table_in_focused_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.focused_tab_index() else {
+            return;
+        };
+        let (content, cursor_byte) = {
+            let Some(tab) = self.tabs.get(tab_idx) else {
+                return;
+            };
+            if let Some(editor) = &tab.editor {
+                let st = editor.read(cx);
+                (st.value().to_string(), st.cursor())
+            } else {
+                (tab.content.clone(), 0)
+            }
+        };
+
+        let Some((formatted, new_cursor, count)) =
+            crate::editor_tools::format_gfm_table_at_cursor(&content, cursor_byte)
+        else {
+            self.set_status("No GFM Markdown table found to format", cx);
+            return;
+        };
+
+        let opts = self.settings.dialect_options();
+        let editor_opt = if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            tab.update_content_and_reparse_with_options(formatted.clone(), opts);
+            tab.sync_editor_value(window, cx);
+            tab.editor.clone()
+        } else {
+            None
+        };
+        if let Some(editor) = editor_opt {
+            let pos = crate::editor_tools::byte_offset_to_lsp_pos(&formatted, new_cursor);
+            editor.update(cx, |st, cx| {
+                st.set_cursor_position(pos, window, cx);
+            });
+        }
+        if self.auto_save && self.tabs.get(tab_idx).is_some_and(|t| t.path.is_some()) {
+            self.schedule_autosave(cx);
+        }
+        self.set_status(
+            format!(
+                "Formatted {} Markdown table{}",
+                count,
+                if count == 1 { "" } else { "s" }
+            ),
+            cx,
+        );
+    }
+
+    pub fn insert_table_in_focused_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.focused_tab_index() else {
+            return;
+        };
+        let in_secondary =
+            self.active_pane == ActivePane::Secondary && self.secondary_tab_index == Some(tab_idx);
+        if in_secondary {
+            if self.secondary_mode == ViewMode::View {
+                self.set_secondary_mode(ViewMode::Edit, window, cx);
+            }
+        } else if self
+            .tabs
+            .get(tab_idx)
+            .is_some_and(|t| t.mode == ViewMode::View)
+        {
+            self.set_view_mode(ViewMode::Split, window, cx);
+        }
+        self.ensure_editor_subscribed_for_tab(tab_idx, window, cx);
+
+        let Some(editor) = self.tabs.get(tab_idx).and_then(|t| t.editor.clone()) else {
+            return;
+        };
+        let (content, cursor_byte) = {
+            let st = editor.read(cx);
+            (st.value().to_string(), st.cursor())
+        };
+        let clamped = cursor_byte.min(content.len());
+        let needs_leading_nl = clamped > 0 && !content[..clamped].ends_with('\n');
+        let table_md = crate::editor_tools::default_markdown_table(3, 2);
+        let snippet = if needs_leading_nl {
+            format!("\n\n{table_md}\n")
+        } else {
+            format!("{table_md}\n")
+        };
+        let mut updated = String::with_capacity(content.len() + snippet.len());
+        updated.push_str(&content[..clamped]);
+        updated.push_str(&snippet);
+        updated.push_str(&content[clamped..]);
+
+        // Place caret inside first header cell (`| Column 1 |`)
+        let new_cursor = clamped + if needs_leading_nl { 4 } else { 2 };
+        let opts = self.settings.dialect_options();
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            tab.update_content_and_reparse_with_options(updated.clone(), opts);
+            tab.sync_editor_value(window, cx);
+        }
+        let pos = crate::editor_tools::byte_offset_to_lsp_pos(&updated, new_cursor);
+        editor.update(cx, |st, cx| {
+            st.set_cursor_position(pos, window, cx);
+            st.focus(window, cx);
+        });
+        if self.auto_save && self.tabs.get(tab_idx).is_some_and(|t| t.path.is_some()) {
+            self.schedule_autosave(cx);
+        }
+        self.set_status("Inserted 3×3 Markdown table", cx);
+    }
+
+    pub fn navigate_focused_table_cell(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab_idx) = self.focused_tab_index() else {
+            return false;
+        };
+        let Some(editor) = self.tabs.get(tab_idx).and_then(|t| t.editor.clone()) else {
+            return false;
+        };
+        let (content, cursor_byte) = {
+            let st = editor.read(cx);
+            (st.value().to_string(), st.cursor())
+        };
+        // Do not hijack Tab when an autocomplete trigger (`[[`, `#`, `/`, `](/`) is active
+        if crate::editor_tools::detect_completion_trigger(&content, cursor_byte).is_some() {
+            return false;
+        }
+        if !crate::editor_tools::is_cursor_in_markdown_table(&content, cursor_byte) {
+            return false;
+        }
+        let Some((updated, new_cursor)) =
+            crate::editor_tools::navigate_table_cell(&content, cursor_byte, forward)
+        else {
+            return false;
+        };
+
+        if updated != content {
+            let opts = self.settings.dialect_options();
+            if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                tab.update_content_and_reparse_with_options(updated.clone(), opts);
+                tab.sync_editor_value(window, cx);
+            }
+            if self.auto_save && self.tabs.get(tab_idx).is_some_and(|t| t.path.is_some()) {
+                self.schedule_autosave(cx);
+            }
+        }
+        let pos = crate::editor_tools::byte_offset_to_lsp_pos(&updated, new_cursor);
+        editor.update(cx, |st, cx| {
+            st.set_cursor_position(pos, window, cx);
+        });
+        cx.notify();
+        true
+    }
+
     pub fn reparse_all_tabs_with_current_dialects(&mut self, cx: &mut Context<Self>) {
         let opts = self.settings.dialect_options();
         for tab in &mut self.tabs {
@@ -4951,6 +5179,8 @@ impl VmdApp {
             PaletteActionKind::CloseSidePane => self.close_side_pane(window, cx),
             PaletteActionKind::SwapPanes => self.swap_panes(window, cx),
             PaletteActionKind::ToggleDualSyncScroll => self.toggle_dual_sync_scroll(window, cx),
+            PaletteActionKind::FormatTable => self.format_table_in_focused_editor(window, cx),
+            PaletteActionKind::InsertTable => self.insert_table_in_focused_editor(window, cx),
             PaletteActionKind::ToggleWritingSquigglies => self.toggle_writing_squigglies(window, cx),
             PaletteActionKind::ToggleWritingPopover => self.toggle_writing_popover(window, cx),
             PaletteActionKind::ToggleSpellCheck => {
@@ -7420,6 +7650,24 @@ impl VmdApp {
         self.toggle_dual_sync_scroll(window, cx);
     }
 
+    fn on_format_table(
+        &mut self,
+        _: &FormatTableAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.format_table_in_focused_editor(window, cx);
+    }
+
+    fn on_insert_table(
+        &mut self,
+        _: &InsertTableAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_table_in_focused_editor(window, cx);
+    }
+
     fn on_apply_writing_fix(
         &mut self,
         action: &ApplyWritingFixAction,
@@ -7764,6 +8012,21 @@ impl Render for VmdApp {
                             let col_w = (self.settings.reader_max_width.max(760) + 120) as f32;
                             div()
                                 .key_context("VmdEditor")
+                                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                    if ev.keystroke.key == "tab"
+                                        && !ev.keystroke.modifiers.control
+                                        && !ev.keystroke.modifiers.alt
+                                        && !ev.keystroke.modifiers.platform
+                                        && this.navigate_focused_table_cell(
+                                            !ev.keystroke.modifiers.shift,
+                                            window,
+                                            cx,
+                                        )
+                                    {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    }
+                                }))
                                 .size_full()
                                 .bg(palette.editor_bg)
                                 .flex()
@@ -7788,6 +8051,21 @@ impl Render for VmdApp {
                         } else if self.zen_mode {
                             div()
                                 .key_context("VmdEditor")
+                                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                    if ev.keystroke.key == "tab"
+                                        && !ev.keystroke.modifiers.control
+                                        && !ev.keystroke.modifiers.alt
+                                        && !ev.keystroke.modifiers.platform
+                                        && this.navigate_focused_table_cell(
+                                            !ev.keystroke.modifiers.shift,
+                                            window,
+                                            cx,
+                                        )
+                                    {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    }
+                                }))
                                 .size_full()
                                 .bg(palette.editor_bg)
                                 .pt(px(32.))
@@ -7802,6 +8080,21 @@ impl Render for VmdApp {
                         } else {
                             div()
                                 .key_context("VmdEditor")
+                                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                    if ev.keystroke.key == "tab"
+                                        && !ev.keystroke.modifiers.control
+                                        && !ev.keystroke.modifiers.alt
+                                        && !ev.keystroke.modifiers.platform
+                                        && this.navigate_focused_table_cell(
+                                            !ev.keystroke.modifiers.shift,
+                                            window,
+                                            cx,
+                                        )
+                                    {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    }
+                                }))
                                 .size_full()
                                 .bg(palette.editor_bg)
                                 .on_mouse_down(
@@ -7824,6 +8117,21 @@ impl Render for VmdApp {
                         let writing_shared = tab.writing_shared.clone();
                         div()
                             .key_context("VmdEditor")
+                            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                if ev.keystroke.key == "tab"
+                                    && !ev.keystroke.modifiers.control
+                                    && !ev.keystroke.modifiers.alt
+                                    && !ev.keystroke.modifiers.platform
+                                    && this.navigate_focused_table_cell(
+                                        !ev.keystroke.modifiers.shift,
+                                        window,
+                                        cx,
+                                    )
+                                {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                }
+                            }))
                             .size_full()
                             .bg(palette.editor_bg)
                             .on_mouse_down(
@@ -7912,6 +8220,21 @@ impl Render for VmdApp {
                         let writing_shared = sec_tab.writing_shared.clone();
                         div()
                             .key_context("VmdEditor")
+                            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                if ev.keystroke.key == "tab"
+                                    && !ev.keystroke.modifiers.control
+                                    && !ev.keystroke.modifiers.alt
+                                    && !ev.keystroke.modifiers.platform
+                                    && this.navigate_focused_table_cell(
+                                        !ev.keystroke.modifiers.shift,
+                                        window,
+                                        cx,
+                                    )
+                                {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                }
+                            }))
                             .size_full()
                             .bg(palette.editor_bg)
                             .on_mouse_down(
@@ -8741,6 +9064,8 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_focus_primary_pane))
             .on_action(cx.listener(Self::on_focus_secondary_pane))
             .on_action(cx.listener(Self::on_toggle_dual_sync_scroll))
+            .on_action(cx.listener(Self::on_format_table))
+            .on_action(cx.listener(Self::on_insert_table))
             .on_action(cx.listener(Self::on_apply_writing_fix))
             .on_action(cx.listener(Self::on_learn_writing_word))
             .on_action(cx.listener(Self::on_ignore_writing_word))
@@ -8929,6 +9254,7 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-alt-right", FocusSecondaryPaneAction, None),
         KeyBinding::new("ctrl-alt-y", ToggleDualSyncScrollAction, None),
         KeyBinding::new("cmd-alt-y", ToggleDualSyncScrollAction, None),
+        KeyBinding::new("alt-shift-f", FormatTableAction, None),
         KeyBinding::new("ctrl-/", ToggleShortcutsHelpAction, None),
         KeyBinding::new("cmd-/", ToggleShortcutsHelpAction, None),
         KeyBinding::new("shift-f1", ToggleShortcutsHelpAction, None),

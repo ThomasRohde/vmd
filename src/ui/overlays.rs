@@ -420,6 +420,18 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 label: "Paste clipboard image as PNG",
             },
             ShortcutRow {
+                keys: "/ (Editor)",
+                label: "Open Slash Commands (/mermaid, /graphviz, /math, /callout, /table, /toc, /okf-frontmatter)",
+            },
+            ShortcutRow {
+                keys: "Alt+Shift+F",
+                label: "Auto-format & align GFM Markdown table(s)",
+            },
+            ShortcutRow {
+                keys: "Tab / Shift+Tab (Table)",
+                label: "Jump next / previous table cell (Tab at end appends row)",
+            },
+            ShortcutRow {
                 keys: "Ctrl+.",
                 label: "Quick-fix spelling & grammar suggestions",
             },

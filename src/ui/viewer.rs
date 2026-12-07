@@ -2108,7 +2108,7 @@ pub(crate) fn render_block(
         .into_any_element(),
 
         BlockKind::Table(table) => {
-            render_table(app, block_idx, table, palette, base_font, code_font, cx)
+            render_table(app, tab.id, block_idx, table, palette, base_font, code_font, cx)
                 .into_any_element()
         }
 
@@ -3065,8 +3065,10 @@ fn render_diagram_block(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_table(
     app: &VmdApp,
+    tab_id: u64,
     block_idx: usize,
     table: &Table,
     palette: &VmdPalette,
@@ -3092,6 +3094,21 @@ fn render_table(
             .unwrap_or(ColumnAlign::None)
     };
 
+    let active_sort = app.table_sorts.get(&(tab_id, block_idx)).copied();
+    let row_order: Vec<usize> = match active_sort {
+        Some((sort_col, asc)) => {
+            crate::editor_tools::sort_table_row_indices(table, sort_col, asc)
+        }
+        None => (0..table.rows.len()).collect(),
+    };
+
+    let table_for_csv = table.clone();
+    let table_for_tsv = table.clone();
+    let table_for_md = table.clone();
+    let order_csv = row_order.clone();
+    let order_tsv = row_order.clone();
+    let order_md = row_order.clone();
+
     div()
         .w_full()
         .rounded(px(6.))
@@ -3100,6 +3117,132 @@ fn render_table(
         .overflow_hidden()
         .flex()
         .flex_col()
+        // Compact table utility bar (row count, active sort reset, Copy CSV / TSV / Markdown)
+        .child(
+            div()
+                .w_full()
+                .px(px(10.))
+                .py(px(4.))
+                .bg(palette.code_header_bg)
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(10.))
+                        .text_color(palette.fg_muted)
+                        .child(format!(
+                            "{} row{} · {} col{}",
+                            table.rows.len(),
+                            if table.rows.len() == 1 { "" } else { "s" },
+                            col_count,
+                            if col_count == 1 { "" } else { "s" }
+                        ))
+                        .when_some(active_sort, |el, (col, asc)| {
+                            let col_name = table
+                                .headers
+                                .get(col)
+                                .map(|c| Inline::plain_text(c))
+                                .unwrap_or_else(|| format!("Col {}", col + 1));
+                            el.child(
+                                div()
+                                    .id(("tbl-clear-sort", block_idx))
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(palette.accent_soft)
+                                    .text_color(palette.accent)
+                                    .cursor_pointer()
+                                    .tooltip(tip("Click to reset original row order"))
+                                    .hover(|s| s.opacity(0.85))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.clear_table_sort(tab_id, block_idx, cx);
+                                    }))
+                                    .child(format!(
+                                        "Sorted by {} {} ×",
+                                        col_name,
+                                        if asc { "▲" } else { "▼" }
+                                    )),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(px(10.))
+                        .child(
+                            div()
+                                .id(("tbl-copy-csv", block_idx))
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .text_color(palette.fg_muted)
+                                .cursor_pointer()
+                                .tooltip(tip("Copy table as CSV (preserving current sort)"))
+                                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_table_export(
+                                        &table_for_csv,
+                                        &order_csv,
+                                        crate::editor_tools::TableExportFormat::Csv,
+                                        cx,
+                                    );
+                                }))
+                                .child("CSV"),
+                        )
+                        .child(
+                            div()
+                                .id(("tbl-copy-tsv", block_idx))
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .text_color(palette.fg_muted)
+                                .cursor_pointer()
+                                .tooltip(tip("Copy table as TSV (Excel / Sheets ready)"))
+                                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_table_export(
+                                        &table_for_tsv,
+                                        &order_tsv,
+                                        crate::editor_tools::TableExportFormat::Tsv,
+                                        cx,
+                                    );
+                                }))
+                                .child("TSV"),
+                        )
+                        .child(
+                            div()
+                                .id(("tbl-copy-md", block_idx))
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .text_color(palette.fg_muted)
+                                .cursor_pointer()
+                                .tooltip(tip("Copy table as aligned GFM Markdown"))
+                                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_table_export(
+                                        &table_for_md,
+                                        &order_md,
+                                        crate::editor_tools::TableExportFormat::Markdown,
+                                        cx,
+                                    );
+                                }))
+                                .child("Markdown"),
+                        ),
+                ),
+        )
         .when(!table.headers.is_empty(), |el| {
             el.child(
                 div()
@@ -3110,29 +3253,60 @@ fn render_table(
                     .border_color(palette.border)
                     .children((0..col_count).map(|c| {
                         let cell = table.headers.get(c).map(Vec::as_slice).unwrap_or(&[]);
+                        let is_sorted_col = active_sort.is_some_and(|(sc, _)| sc == c);
+                        let sort_indicator = match active_sort {
+                            Some((sc, true)) if sc == c => Some("▲"),
+                            Some((sc, false)) if sc == c => Some("▼"),
+                            _ => None,
+                        };
                         let text_el = render_interactive_inlines(
                             app,
                             ("th", block_idx * 50 + c),
                             cell,
                             &bold_font,
                             code_font,
-                            palette.fg_heading,
+                            if is_sorted_col {
+                                palette.accent
+                            } else {
+                                palette.fg_heading
+                            },
                             palette,
                             cx,
                         );
                         table_cell_div(align_of(c), c + 1 < col_count, palette)
+                            .id(("th-sort", block_idx * 64 + c))
                             .text_size(px(13.))
+                            .gap(px(5.))
+                            .cursor_pointer()
+                            .tooltip(tip("Click to sort by this column (Asc / Desc / Original)"))
+                            .hover(|s| s.bg(palette.hover_bg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_table_sort(tab_id, block_idx, c, cx);
+                            }))
                             .child(text_el)
+                            .when_some(sort_indicator, |cell_div, ind| {
+                                cell_div.child(
+                                    div()
+                                        .text_size(px(9.))
+                                        .text_color(palette.accent)
+                                        .flex_shrink_0()
+                                        .child(ind),
+                                )
+                            })
                     })),
             )
         })
-        .children(table.rows.iter().enumerate().map(|(r_idx, row)| {
-            let striped = r_idx % 2 == 1;
+        .children(row_order.into_iter().enumerate().map(|(vis_idx, r_idx)| {
+            let striped = vis_idx % 2 == 1;
+            let row = table.rows.get(r_idx).map(Vec::as_slice).unwrap_or(&[]);
             div()
                 .w_full()
                 .flex()
                 .when(striped, |el| el.bg(palette.table_stripe_bg))
-                .when(r_idx + 1 < table.rows.len(), |el| {
+                .when(vis_idx + 1 < table.rows.len(), |el| {
                     el.border_b_1().border_color(palette.border_subtle)
                 })
                 .children((0..col_count).map(|c| {

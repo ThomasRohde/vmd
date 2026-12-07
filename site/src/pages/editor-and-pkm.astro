@@ -12,7 +12,7 @@ const toc = [
   { id: 'review-bridge', label: 'Out-of-band Review Bridge' },
   { id: 'vault-crud', label: 'Explorer CRUD, Git Badges, and Link-Safe Rename' },
   { id: 'pkm-workflows', label: 'Navigation, Bookmarks, Tags, Daily Notes' },
-  { id: 'editor-ergonomics', label: 'Autocomplete, Hotkeys, and Image Paste' },
+  { id: 'editor-ergonomics', label: 'Slash Commands, Smart Tables, Autocomplete, Image Paste' },
   { id: 'vault-graph', label: 'Interactive GPU Vault Graph' },
 ];
 ---
@@ -132,8 +132,10 @@ const toc = [
     <li><strong>Interactive YAML Properties</strong>: Add, update, or remove frontmatter keys directly from View mode without breaking multi-line YAML lists.</li>
   </ul>
 
-  <h2 id="editor-ergonomics">Autocomplete, Hotkeys, and Image Paste</h2>
+  <h2 id="editor-ergonomics">Slash Commands, Smart Tables, Autocomplete, and Image Paste</h2>
   <ul>
+    <li><strong>Floating <code>/</code> Slash Command Menu</strong>: Type <code>/</code> in Edit or Split mode to insert structured blocks at the cursor with live fuzzy filtering: <code>/mermaid</code>, <code>/mermaid-seq</code>, <code>/graphviz</code>, <code>/math</code>, <code>/callout</code>, <code>/callout-tip</code>, <code>/callout-warning</code>, <code>/table</code>, dynamic <code>/toc</code> (built automatically from the current document's headings), <code>/okf-frontmatter</code>, <code>/code</code>, <code>/tasks</code>, and <code>/slide</code>.</li>
+    <li><strong>Smart GFM Markdown Table Tools</strong>: Press <kbd>Alt+Shift+F</kbd> to auto-format and align GFM table columns (preserving alignments, escaped pipes, inline code, UTF-8 BOM, and CRLF/LF); use <kbd>Tab</kbd> / <kbd>Shift+Tab</kbd> to move across table cells (pressing <kbd>Tab</kbd> on the final cell appends a fresh aligned row automatically); and in View mode click any column header to sort numerically or alphabetically (Asc / Desc / Original) or copy any table as <strong>CSV</strong>, <strong>TSV</strong>, or aligned <strong>Markdown</strong>.</li>
     <li><strong>Native Caret Autocomplete</strong>: Typing <code>[[</code>, <code>[[Note#</code>, <code>#tag</code>, or <code>](/</code> (inside OKF bundles) opens instant LSP-backed completions directly at the cursor. Press <kbd>Ctrl+Space</kbd> anytime to trigger manually.</li>
     <li><strong>Markdown Formatting Hotkeys</strong>: While focused in the editor, press <kbd>Ctrl+B</kbd> (bold), <kbd>Ctrl+I</kbd> (italic), <kbd>Ctrl+K</kbd> (link), <kbd>Ctrl+Shift+K</kbd> (inline code), or <kbd>Ctrl+Shift+X</kbd> (toggle task checkbox on the active line).</li>
     <li><strong>Smart List Continuation</strong>: Pressing <kbd>Enter</kbd> continues bulleted lists, numbered lists, and <code>- [ ]</code> task items automatically.</li>

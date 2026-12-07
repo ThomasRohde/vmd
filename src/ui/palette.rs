@@ -36,6 +36,8 @@ pub enum PaletteActionKind {
     CloseSidePane,
     SwapPanes,
     ToggleDualSyncScroll,
+    FormatTable,
+    InsertTable,
     ToggleWritingSquigglies,
     ToggleWritingPopover,
     ToggleSpellCheck,
@@ -688,6 +690,26 @@ fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
             detail: Some("Proportionally synchronize scrolling across side-by-side panes".to_string()),
             shortcut: Some("Ctrl+Alt+Y"),
             action: PaletteActionKind::ToggleDualSyncScroll,
+        },
+        PaletteItem {
+            icon: IconName::LayoutDashboard,
+            title: "Edit: Format / Align Markdown Table".to_string(),
+            detail: Some(
+                "Auto-align GFM table columns at cursor (or all tables in active document)"
+                    .to_string(),
+            ),
+            shortcut: Some("Alt+Shift+F"),
+            action: PaletteActionKind::FormatTable,
+        },
+        PaletteItem {
+            icon: IconName::Plus,
+            title: "Edit: Insert Markdown Table (3×3)".to_string(),
+            detail: Some(
+                "Insert a pre-aligned GFM Markdown table at the cursor (or type /table in editor)"
+                    .to_string(),
+            ),
+            shortcut: None,
+            action: PaletteActionKind::InsertTable,
         },
         PaletteItem {
             icon: IconName::ChevronLeft,

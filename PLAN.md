@@ -10,7 +10,7 @@
 | 3 | Native Slide Deck / Presentation Mode (`Shift+F5`) | `Done` | Presentations & Zen Mode |
 | 4 | Rich Git Diff Mode & Per-Block Accept/Revert for Agent Edits | `Done` | Git & Agentic Sidecar |
 | 5 | Side-by-Side Document Comparison (Dual-File Split Tabs) | `Done` | Multi-Document Workspace |
-| 6 | Smart Markdown Table Tools & Editor Slash Commands (`/`) | `Planned` | Authoring Experience |
+| 6 | Smart Markdown Table Tools & Editor Slash Commands (`/`) | `Done` | Authoring Experience |
 | 7 | Live Embedded OKF/Vault Query Tables (Dataview-Lite) & Health Dashboard | `Planned` | OKF & Vault PKM |
 | 8 | Workspace Find & Replace (`Ctrl+Shift+H`), Drag-and-Drop & Smart Paste | `Planned` | Vault Productivity |
 
@@ -91,11 +91,11 @@
 
 ## Feature 6: Smart Markdown Table Tools & Editor Slash Commands (`/`)
 
-**Status:** `Planned`
+**Status:** `Done`
 
-- [ ] Auto-format/align GFM tables (`Alt+Shift+F`), `Tab`/`Shift+Tab` cell movement, and `Insert Table` helper.
-- [ ] Clickable column header sorting (asc/desc) and **Copy Table as CSV / TSV / Markdown** in View mode.
-- [ ] Floating `/` Slash Command menu in Edit mode (`/mermaid`, `/graphviz`, `/math`, `/callout`, `/table`, `/toc`, `/okf-frontmatter`).
+- [x] Auto-format/align GFM tables (`Alt+Shift+F`), `Tab`/`Shift+Tab` cell movement, and `Insert Table` helper.
+- [x] Clickable column header sorting (asc/desc) and **Copy Table as CSV / TSV / Markdown** in View mode.
+- [x] Floating `/` Slash Command menu in Edit mode (`/mermaid`, `/graphviz`, `/math`, `/callout`, `/table`, `/toc`, `/okf-frontmatter`).
 
 ---
 
