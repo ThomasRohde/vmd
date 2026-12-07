@@ -223,6 +223,9 @@ pub fn render_markdown_viewer(
                 .size_full()
                 .overflow_y_scroll()
                 .track_scroll(&tab.viewer_scroll)
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    this.focus_viewer_surface(window, cx);
+                }))
                 .px(px(36.))
                 .pt(px(if app.zen_mode { 48. } else { 28. }))
                 .pb(px(if app.zen_mode { 44. } else { 28. }))

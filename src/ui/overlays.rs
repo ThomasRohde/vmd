@@ -318,6 +318,14 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 label: "Toggle Distraction-Free Full Screen (View & Edit)",
             },
             ShortcutRow {
+                keys: "↑ / ↓ / PgUp / PgDn",
+                label: "Smooth scroll document (View & Full Screen)",
+            },
+            ShortcutRow {
+                keys: "Home / End / Space",
+                label: "Smooth scroll to top, bottom, or next page",
+            },
+            ShortcutRow {
                 keys: "Alt+P",
                 label: "Expand / Collapse Properties card",
             },

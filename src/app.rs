@@ -94,6 +94,12 @@ actions!(
         NavForwardAction,
         NavBackViewAction,
         NavForwardViewAction,
+        ScrollViewUpAction,
+        ScrollViewDownAction,
+        ScrollViewPageUpAction,
+        ScrollViewPageDownAction,
+        ScrollViewTopAction,
+        ScrollViewBottomAction,
         ToggleBookmarkAction,
         TogglePropertiesAction,
         ZoomInAction,
@@ -339,6 +345,10 @@ pub struct VmdApp {
     _ipc_poll_task: Option<Task<()>>,
     pub status_message: Option<String>,
     last_synced_editor_scroll_y: Option<f32>,
+    smooth_scroll_tab_id: Option<u64>,
+    smooth_scroll_target_y: Option<f32>,
+    smooth_scroll_last_y: Option<f32>,
+    smooth_scroll_task: Option<Task<()>>,
 }
 
 const BUILTIN_SHOWCASE: &str = include_str!("../examples/showcase.md");
@@ -499,6 +509,10 @@ impl VmdApp {
             _ipc_poll_task: None,
             status_message: None,
             last_synced_editor_scroll_y: None,
+            smooth_scroll_tab_id: None,
+            smooth_scroll_target_y: None,
+            smooth_scroll_last_y: None,
+            smooth_scroll_task: None,
         };
 
         match gui_opts.target {
@@ -1389,6 +1403,7 @@ impl VmdApp {
             self.frontmatter_edit_sub = None;
             self.active_tab_index = Some(idx);
             self.last_synced_editor_scroll_y = None;
+            self.cancel_smooth_scroll();
             if !self.navigating_history
                 && let Some(p) = self.tabs.get(idx).and_then(|t| t.path.clone())
             {
@@ -2116,8 +2131,11 @@ impl VmdApp {
         tab.mode = mode;
         self.settings_open = false;
         self.last_synced_editor_scroll_y = None;
+        self.cancel_smooth_scroll();
         if matches!(mode, ViewMode::Edit | ViewMode::Split) {
             self.ensure_active_editor_subscribed(window, cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
         }
         if matches!(mode, ViewMode::View | ViewMode::Split) {
             self.queue_diagrams_for_active_tab(cx);
@@ -4836,12 +4854,167 @@ impl VmdApp {
             && !self.frontmatter_add_open
             && self.frontmatter_edit_key.is_none()
             && !self.global_shortcut_editing
+            && !self.languagetool_url_editing
             && self.explorer_prompt.is_none()
             && !self.theme_picker_open
+            && !self.writing_popover_open
             && !self.shortcuts_help_open
             && self
                 .active_tab()
                 .is_some_and(|t| matches!(t.mode, ViewMode::View))
+    }
+
+    fn is_view_scroll_active(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
+            && !self.settings_open
+            && !self.graph_open
+            && self.palette_mode.is_none()
+            && self.lightbox.is_none()
+            && self.review_draft.is_none()
+            && !self.frontmatter_add_open
+            && self.frontmatter_edit_key.is_none()
+            && !self.global_shortcut_editing
+            && !self.languagetool_url_editing
+            && self.explorer_prompt.is_none()
+            && !self.theme_picker_open
+            && !self.writing_popover_open
+            && !self.shortcuts_help_open
+            && self
+                .active_tab()
+                .is_some_and(|t| matches!(t.mode, ViewMode::View | ViewMode::Split))
+    }
+
+    pub fn focus_viewer_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    fn cancel_smooth_scroll(&mut self) {
+        self.smooth_scroll_task = None;
+        self.smooth_scroll_target_y = None;
+        self.smooth_scroll_last_y = None;
+        self.smooth_scroll_tab_id = None;
+    }
+
+    fn smooth_scroll_viewer_by(&mut self, delta_y: f32, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let tab_id = tab.id;
+        let cur_y = f32::from(tab.viewer_scroll.offset().y).abs();
+        let max_y = f32::from(tab.viewer_scroll.max_offset().y).abs();
+        if max_y <= 0.5 {
+            self.cancel_smooth_scroll();
+            return;
+        }
+        let base_y = if self.smooth_scroll_tab_id == Some(tab_id)
+            && self
+                .smooth_scroll_last_y
+                .is_none_or(|last| (cur_y - last).abs() <= 3.0)
+        {
+            self.smooth_scroll_target_y.unwrap_or(cur_y)
+        } else {
+            cur_y
+        };
+        let target_y = (base_y + delta_y).clamp(0.0, max_y);
+        self.start_smooth_scroll_to(tab_id, cur_y, target_y, cx);
+    }
+
+    fn smooth_scroll_viewer_to_edge(&mut self, to_bottom: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let tab_id = tab.id;
+        let cur_y = f32::from(tab.viewer_scroll.offset().y).abs();
+        let max_y = f32::from(tab.viewer_scroll.max_offset().y).abs();
+        if max_y <= 0.5 {
+            self.cancel_smooth_scroll();
+            return;
+        }
+        let target_y = if to_bottom { max_y } else { 0.0 };
+        self.start_smooth_scroll_to(tab_id, cur_y, target_y, cx);
+    }
+
+    fn viewer_page_height(&self, window: &Window) -> f32 {
+        let scroll_bounds_h = self
+            .active_tab()
+            .map(|t| f32::from(t.viewer_scroll.bounds().size.height))
+            .unwrap_or(0.0);
+        if scroll_bounds_h > 80.0 {
+            return scroll_bounds_h;
+        }
+        let win_h = f32::from(window.viewport_size().height);
+        let chrome_h = if self.zen_mode { 0.0 } else { 110.0 };
+        (win_h - chrome_h).max(200.0)
+    }
+
+    fn start_smooth_scroll_to(
+        &mut self,
+        tab_id: u64,
+        cur_y: f32,
+        target_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if (target_y - cur_y).abs() <= 0.5 {
+            self.cancel_smooth_scroll();
+            return;
+        }
+        self.smooth_scroll_tab_id = Some(tab_id);
+        self.smooth_scroll_target_y = Some(target_y);
+        self.smooth_scroll_last_y = Some(cur_y);
+
+        if self.smooth_scroll_task.is_some() {
+            return;
+        }
+
+        let bg = cx.background_executor().clone();
+        self.smooth_scroll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                bg.timer(Duration::from_millis(8)).await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        let Some(active_tab) = app.active_tab() else {
+                            app.cancel_smooth_scroll();
+                            return false;
+                        };
+                        if app.smooth_scroll_tab_id != Some(active_tab.id) {
+                            app.cancel_smooth_scroll();
+                            return false;
+                        }
+                        let Some(target) = app.smooth_scroll_target_y else {
+                            app.cancel_smooth_scroll();
+                            return false;
+                        };
+                        let cur = f32::from(active_tab.viewer_scroll.offset().y).abs();
+                        if let Some(last) = app.smooth_scroll_last_y
+                            && (cur - last).abs() > 3.5
+                        {
+                            // User manually scrolled via mouse wheel or scrollbar — yield immediately.
+                            app.cancel_smooth_scroll();
+                            return false;
+                        }
+                        let max_y = f32::from(active_tab.viewer_scroll.max_offset().y).abs();
+                        let clamped_target = target.clamp(0.0, max_y);
+                        let (next_y, done) = compute_smooth_scroll_step(cur, clamped_target);
+                        active_tab
+                            .viewer_scroll
+                            .set_offset(point(px(0.), px(-next_y)));
+                        app.smooth_scroll_last_y = Some(next_y);
+                        cx.notify();
+                        if done {
+                            app.cancel_smooth_scroll();
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
     }
 
     pub fn scroll_viewer_to_block(&mut self, block_index: usize, cx: &mut Context<Self>) {
@@ -5246,6 +5419,74 @@ impl VmdApp {
     ) {
         if self.is_view_reader_active(window) {
             self.navigate_forward(window, cx);
+        }
+    }
+
+    fn on_scroll_view_up(
+        &mut self,
+        _: &ScrollViewUpAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_view_scroll_active(window) {
+            self.smooth_scroll_viewer_by(-ARROW_SCROLL_STEP_PX, cx);
+        }
+    }
+
+    fn on_scroll_view_down(
+        &mut self,
+        _: &ScrollViewDownAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_view_scroll_active(window) {
+            self.smooth_scroll_viewer_by(ARROW_SCROLL_STEP_PX, cx);
+        }
+    }
+
+    fn on_scroll_view_page_up(
+        &mut self,
+        _: &ScrollViewPageUpAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_view_scroll_active(window) {
+            let delta = compute_page_scroll_delta(self.viewer_page_height(window));
+            self.smooth_scroll_viewer_by(-delta, cx);
+        }
+    }
+
+    fn on_scroll_view_page_down(
+        &mut self,
+        _: &ScrollViewPageDownAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_view_scroll_active(window) {
+            let delta = compute_page_scroll_delta(self.viewer_page_height(window));
+            self.smooth_scroll_viewer_by(delta, cx);
+        }
+    }
+
+    fn on_scroll_view_top(
+        &mut self,
+        _: &ScrollViewTopAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_view_scroll_active(window) {
+            self.smooth_scroll_viewer_to_edge(false, cx);
+        }
+    }
+
+    fn on_scroll_view_bottom(
+        &mut self,
+        _: &ScrollViewBottomAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_view_scroll_active(window) {
+            self.smooth_scroll_viewer_to_edge(true, cx);
         }
     }
 
@@ -6266,6 +6507,12 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_nav_forward))
             .on_action(cx.listener(Self::on_nav_back_view))
             .on_action(cx.listener(Self::on_nav_forward_view))
+            .on_action(cx.listener(Self::on_scroll_view_up))
+            .on_action(cx.listener(Self::on_scroll_view_down))
+            .on_action(cx.listener(Self::on_scroll_view_page_up))
+            .on_action(cx.listener(Self::on_scroll_view_page_down))
+            .on_action(cx.listener(Self::on_scroll_view_top))
+            .on_action(cx.listener(Self::on_scroll_view_bottom))
             .on_action(cx.listener(Self::on_toggle_bookmark))
             .on_action(cx.listener(Self::on_toggle_properties))
             .on_action(cx.listener(Self::on_zoom_in))
@@ -6394,6 +6641,14 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("alt-]", NavForwardAction, None),
         KeyBinding::new("left", NavBackViewAction, Some("VmdWorkspace")),
         KeyBinding::new("right", NavForwardViewAction, Some("VmdWorkspace")),
+        KeyBinding::new("up", ScrollViewUpAction, Some("VmdWorkspace && !Input")),
+        KeyBinding::new("down", ScrollViewDownAction, Some("VmdWorkspace && !Input")),
+        KeyBinding::new("pageup", ScrollViewPageUpAction, Some("VmdWorkspace && !Input")),
+        KeyBinding::new("pagedown", ScrollViewPageDownAction, Some("VmdWorkspace && !Input")),
+        KeyBinding::new("shift-space", ScrollViewPageUpAction, Some("VmdWorkspace && !Input")),
+        KeyBinding::new("space", ScrollViewPageDownAction, Some("VmdWorkspace && !Input")),
+        KeyBinding::new("home", ScrollViewTopAction, Some("VmdWorkspace && !Input")),
+        KeyBinding::new("end", ScrollViewBottomAction, Some("VmdWorkspace && !Input")),
         KeyBinding::new("alt-p", TogglePropertiesAction, None),
         KeyBinding::new("ctrl-=", ZoomInAction, None),
         KeyBinding::new("ctrl-+", ZoomInAction, None),
@@ -6464,6 +6719,37 @@ pub fn bind_app_keys(cx: &mut App) {
     ]);
 }
 
+const ARROW_SCROLL_STEP_PX: f32 = 96.0;
+const PAGE_SCROLL_VIEWPORT_FRACTION: f32 = 0.85;
+const SMOOTH_SCROLL_EASE_FACTOR: f32 = 0.24;
+const SMOOTH_SCROLL_SNAP_EPSILON: f32 = 0.75;
+
+fn compute_page_scroll_delta(viewport_height: f32) -> f32 {
+    (viewport_height * PAGE_SCROLL_VIEWPORT_FRACTION).max(180.0)
+}
+
+fn compute_smooth_scroll_step(current_y: f32, target_y: f32) -> (f32, bool) {
+    let diff = target_y - current_y;
+    if diff.abs() <= SMOOTH_SCROLL_SNAP_EPSILON {
+        return (target_y, true);
+    }
+    let raw_step = diff * SMOOTH_SCROLL_EASE_FACTOR;
+    let step = if raw_step.abs() < 1.0 {
+        diff.signum() * diff.abs().min(1.0)
+    } else {
+        raw_step
+    };
+    let next = current_y + step;
+    if (target_y - next).abs() <= SMOOTH_SCROLL_SNAP_EPSILON
+        || (diff > 0.0 && next >= target_y)
+        || (diff < 0.0 && next <= target_y)
+    {
+        (target_y, true)
+    } else {
+        (next, false)
+    }
+}
+
 fn recompute_active_index_after_truncate(active: Option<usize>, new_len: usize) -> Option<usize> {
     if new_len == 0 {
         None
@@ -6493,7 +6779,45 @@ fn recompute_active_index_after_filter(keep_mask: &[bool], active: Option<usize>
 
 #[cfg(test)]
 mod tab_bulk_close_tests {
-    use super::{recompute_active_index_after_filter, recompute_active_index_after_truncate};
+    use super::{
+        compute_page_scroll_delta, compute_smooth_scroll_step,
+        recompute_active_index_after_filter, recompute_active_index_after_truncate,
+    };
+
+    #[test]
+    fn smooth_scroll_math_converges_cleanly_in_both_directions() {
+        assert!((compute_page_scroll_delta(1000.0) - 850.0).abs() < 0.01);
+        assert!((compute_page_scroll_delta(100.0) - 180.0).abs() < 0.01);
+
+        // Scroll down smoothly to 850 px without overshooting
+        let mut y = 0.0f32;
+        let mut steps = 0usize;
+        loop {
+            let (next, done) = compute_smooth_scroll_step(y, 850.0);
+            assert!(next > y && next <= 850.0, "step {steps}: y={y} -> next={next}");
+            y = next;
+            steps += 1;
+            if done {
+                break;
+            }
+            assert!(steps < 120, "smooth scroll took too many frames");
+        }
+        assert_eq!(y, 850.0);
+
+        // Scroll back up smoothly to 0 px without undershooting
+        let mut up_steps = 0usize;
+        loop {
+            let (next, done) = compute_smooth_scroll_step(y, 0.0);
+            assert!(next < y && next >= 0.0, "step {up_steps}: y={y} -> next={next}");
+            y = next;
+            up_steps += 1;
+            if done {
+                break;
+            }
+            assert!(up_steps < 120, "smooth scroll up took too many frames");
+        }
+        assert_eq!(y, 0.0);
+    }
 
     #[test]
     fn truncate_clamps_active_index() {

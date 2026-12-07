@@ -22,6 +22,14 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.2.1] - 2026-12-07
+
+### Added
+
+- **Smooth Keyboard Scrolling in Normal & Full-Screen (Zen) Mode (`src/app.rs`, `src/ui/viewer.rs`, `src/ui/overlays.rs`)**: Added 120 Hz target-chasing smooth scrolling in rendered View and Split preview panes (including Distraction-Free Full-Screen Zen Mode) via **`↑` / `↓`** (`96 px` step), **`PgUp` / `PgDn`** and **`Shift+Space` / `Space`** (`85%` viewport height), and **`Home` / `End`** (document top/bottom). Scoped strictly to `VmdWorkspace && !Input` so typing and cursor navigation in Editor, Find, Command Palette, and Settings are unaffected, with automatic focus restoration when switching into View mode or clicking the document surface and instant cancellation on manual mouse-wheel or scrollbar input.
+
+---
+
 ## [1.2.0] - 2026-12-07
 
 ### Added
