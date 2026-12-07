@@ -8,7 +8,7 @@
 | 1 | Standalone HTML, Rich-Copy & Print/PDF Export | `Done` | Export, CLI & MCP |
 | 2 | Bidirectional Split-Pane Sync Scroll, Double-Click-to-Edit & Floating Sticky TOC | `Done` | Reading & Authoring Flow |
 | 3 | Native Slide Deck / Presentation Mode (`Shift+F5`) | `Done` | Presentations & Zen Mode |
-| 4 | Rich Git Diff Mode & Per-Block Accept/Revert for Agent Edits | `Planned` | Git & Agentic Sidecar |
+| 4 | Rich Git Diff Mode & Per-Block Accept/Revert for Agent Edits | `Done` | Git & Agentic Sidecar |
 | 5 | Side-by-Side Document Comparison (Dual-File Split Tabs) | `Planned` | Multi-Document Workspace |
 | 6 | Smart Markdown Table Tools & Editor Slash Commands (`/`) | `Planned` | Authoring Experience |
 | 7 | Live Embedded OKF/Vault Query Tables (Dataview-Lite) & Health Dashboard | `Planned` | OKF & Vault PKM |
@@ -70,12 +70,12 @@
 
 ## Feature 4: Rich Git Diff Mode & Per-Block Accept/Revert for Agent Edits
 
-**Status:** `Planned`
+**Status:** `Done`
 
-- [ ] Rendered Markdown Git Diff view (`Compare with HEAD` / recent commits) displaying added, modified, and removed blocks (including before/after Mermaid/diagram previews).
-- [ ] Per-block **Accept / Revert Hunk** controls for live agent edits and uncommitted changes.
-- [ ] Subtle Git status badges (`M`, `A`, `?`) in the Explorer tree and current Git branch indicator in the Status Bar.
-- [ ] Unit tests for Markdown block diffing and surgical hunk revert preserving untouched bytes.
+- [x] Rendered Markdown Git Diff view (`Compare with HEAD` / recent commits) displaying added, modified, and removed blocks (including before/after Mermaid/diagram previews).
+- [x] Per-block **Accept / Revert Hunk** controls for live agent edits and uncommitted changes.
+- [x] Subtle Git status badges (`M`, `A`, `?`) in the Explorer tree and current Git branch indicator in the Status Bar.
+- [x] Unit tests for Markdown block diffing and surgical hunk revert preserving untouched bytes.
 
 ---
 

@@ -175,11 +175,96 @@ pub fn render_markdown_viewer(
                 }),
             )
             .when_some(diff_kind, |el, kind| {
-                let bar_color = match kind {
-                    BlockChangeKind::Added => palette.success,
-                    BlockChangeKind::Modified => palette.warning,
+                let (bar_color, label) = match kind {
+                    BlockChangeKind::Added => (palette.success, "+ Agent Added"),
+                    BlockChangeKind::Modified => (palette.warning, "~ Agent Modified"),
                 };
-                el.pl(px(10.)).border_l_3().border_color(bar_color)
+                let can_revert = tab.last_accepted_content.is_some();
+                el.pl(px(10.)).border_l_3().border_color(bar_color).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .pb(px(2.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(bar_color)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .id(("inline-accept-block", block_idx))
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .bg(rgba(0x3fb95022))
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.success)
+                                        .cursor_pointer()
+                                        .tooltip(tip("Accept this live edit and clear its diff marker"))
+                                        .hover(|s| s.opacity(0.85))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.accept_live_block_change(block_idx, cx);
+                                        }))
+                                        .child("Accept"),
+                                )
+                                .when(can_revert, |row| {
+                                    row.child(
+                                        div()
+                                            .id(("inline-revert-block", block_idx))
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(3.))
+                                            .bg(rgba(0xf14c4c22))
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.danger)
+                                            .cursor_pointer()
+                                            .tooltip(tip("Revert only this block back to pre-agent content"))
+                                            .hover(|s| s.opacity(0.85))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.revert_live_block_change(block_idx, window, cx);
+                                            }))
+                                            .child("Revert"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(("inline-open-diff", block_idx))
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .bg(palette.code_bg)
+                                        .border_1()
+                                        .border_color(palette.border_subtle)
+                                        .text_size(px(10.))
+                                        .text_color(palette.fg_muted)
+                                        .cursor_pointer()
+                                        .tooltip(tip("Open full Rich Diff view (Ctrl+Alt+D)"))
+                                        .hover(|s| s.border_color(palette.accent).text_color(palette.fg))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_diff_view(
+                                                Some(crate::git::DiffBaseline::LiveAgent),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Diff"),
+                                ),
+                        ),
+                )
             })
             .when(is_find_match, |el| {
                 el.px(px(8.))

@@ -3,7 +3,7 @@ import ManualLayout from '../layouts/ManualLayout.astro';
 
 const toc = [
   { id: 'mcp-setup', label: 'Connecting VMD as an MCP server' },
-  { id: 'mcp-tools', label: 'All 16 MCP tools and 2 resources' },
+  { id: 'mcp-tools', label: 'All 17 MCP tools and 2 resources' },
   { id: 'cli-reference', label: 'Complete CLI command reference' },
   { id: 'validation-ci', label: 'Using VMD in CI pipelines' },
 ];
@@ -38,9 +38,9 @@ const toc = [
     You can also copy the configuration with one click inside VMD under <strong>Settings &gt; Agentic Sidecar &amp; MCP</strong>.
   </p>
 
-  <h2 id="mcp-tools">All 16 MCP tools and 2 resources</h2>
+  <h2 id="mcp-tools">All 17 MCP tools and 2 resources</h2>
   <p>
-    Running <code>vmd mcp</code> exposes 16 structural document, knowledge graph, OKF, and live sidecar tools plus 2 live resources (<code>vmd://active</code> and <code>vmd://reviews</code>):
+    Running <code>vmd mcp</code> exposes 17 structural document, export, knowledge graph, OKF, and live sidecar tools plus 2 live resources (<code>vmd://active</code> and <code>vmd://reviews</code>):
   </p>
 
   <div class="table-wrap">
@@ -116,6 +116,10 @@ const toc = [
           <td><code>vmd_okf_query_concepts</code></td>
           <td>Progressive-disclosure concept query filtered by <code>type</code>, <code>tag</code>, <code>status</code>, <code>stale_only</code>, <code>unindexed_only</code>, or text query.</td>
         </tr>
+        <tr>
+          <td><code>vmd_export</code></td>
+          <td>Export a Markdown file to a self-contained single-file HTML document (with inline Mermaid/Graphviz/LaTeX SVGs and active theme CSS) or print-ready vector PDF.</td>
+        </tr>
       </tbody>
     </table>
   </div>
@@ -185,6 +189,10 @@ const toc = [
         <tr>
           <td><code>vmd render-diagram &lt;file&gt; -o &lt;out.svg|png&gt;</code></td>
           <td>Render Mermaid, Graphviz DOT, or LaTeX Math blocks to SVG or HiDPI PNG headlessly.</td>
+        </tr>
+        <tr>
+          <td><code>vmd export &lt;file|-&gt; [--to html|pdf] [--out &lt;path&gt;] [--theme &lt;name&gt;] [--json]</code></td>
+          <td>Export a Markdown document (or stdin) to a self-contained single-file HTML page or print-ready vector PDF with embedded SVGs and theme CSS.</td>
         </tr>
         <tr>
           <td><code>vmd context [dir] [--budget &lt;tokens&gt;]</code></td>

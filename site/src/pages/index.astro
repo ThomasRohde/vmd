@@ -11,7 +11,7 @@ import {
 
 <BaseLayout
   title="VMD"
-  description="Official manual for VMD 1.0.0: a GPU-accelerated Rust Markdown viewer, editor, OKF knowledge workbench, pure-Rust diagram engine, and embedded MCP server."
+  description="Official manual for VMD: a GPU-accelerated Rust Markdown viewer, editor, Slide Deck presenter, Rich Git Diff reviewer, OKF knowledge workbench, pure-Rust diagram engine, HTML/PDF exporter, and embedded MCP server."
   activeNav="overview"
 >
   <section class="hero-band">
@@ -119,9 +119,9 @@ import {
           Every first-party visual dialect compiles directly inside the native binary without Node.js, headless Chromium, or Python. Diagrams rasterize asynchronously at 2x or 3x HiDPI while text renders on frame one.
         </p>
         <ul>
-          <li>Mermaid diagrams across six Dark+ and Light+ presets with zoom lightbox and SVG/PNG export.</li>
+          <li>Mermaid diagrams across six Dark+ and Light+ presets with zoom lightbox, SVG/PNG export, and single-file HTML/PDF publishing.</li>
           <li>LaTeX math using Knuth TeX box layout and embedded STIX Two Math fonts, plus all eight Graphviz DOT layout engines.</li>
-          <li>Obsidian wikilinks, transclusions, foldable callouts, hierarchical tags, Daily Notes, templates, and link-safe note renaming.</li>
+          <li>Obsidian wikilinks, transclusions, foldable callouts, hierarchical tags, Daily Notes, templates, link-safe note renaming, and native Slide Deck presentation mode (<code>Shift+F5</code>).</li>
         </ul>
         <a href={`${SITE_BASE}/dialects/`}>Read the Multi-Dialect guide</a>
       </div>
@@ -133,7 +133,7 @@ import {
       <div class="editorial-copy">
         <h2>Bidirectional sidecar for AI coding agents</h2>
         <p>
-          Pin VMD beside your terminal or IDE with Follow Agent enabled. As Antigravity, Claude Code, Codex, or Cursor edits specs and architecture docs, VMD reloads live, marks changed blocks in the diff gutter, and serves 16 structural MCP tools from the same executable.
+          Pin VMD beside your terminal or IDE with Follow Agent enabled. As Antigravity, Claude Code, Codex, or Cursor edits specs and architecture docs, VMD reloads live, highlights changed blocks with inline <strong>Accept / Revert</strong> controls, opens a full <strong>Rich Git Diff</strong> view (<code>Ctrl+Alt+D</code>) with before/after diagram previews, and serves 17 structural MCP tools from the same executable.
         </p>
         <div class="code-block">
           <button class="copy-code-btn" type="button">Copy</button>
@@ -146,7 +146,7 @@ import {
   }
 }`}</code></pre>
         </div>
-        <a href={`${SITE_BASE}/cli-and-mcp/`}>See all CLI commands and 16 MCP tools</a>
+        <a href={`${SITE_BASE}/cli-and-mcp/`}>See all CLI commands and 17 MCP tools</a>
       </div>
       <figure class="editorial-shot">
         <img

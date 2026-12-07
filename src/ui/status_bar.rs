@@ -3,7 +3,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{
-    OpenThemePickerAction, ToggleFollowAgent, ToggleShortcutsHelpAction,
+    OpenThemePickerAction, ToggleDiffViewAction, ToggleFollowAgent, ToggleShortcutsHelpAction,
     ToggleSyncSplitScrollAction, ToggleWritingPopoverAction, VmdApp,
 };
 use crate::state::ViewMode;
@@ -44,6 +44,10 @@ pub fn render_status_bar(
     let math_count = active_tab.map(|t| t.parsed.stats.math_count).unwrap_or(0);
     let is_split_mode = active_tab.is_some_and(|t| t.mode == ViewMode::Split);
     let sync_scroll_on = app.settings.sync_split_scroll;
+    let git_pill = app
+        .git_info
+        .as_ref()
+        .map(|g| (g.branch.clone(), g.dirty_count()));
     let status_notice = app.status_message.clone();
 
     // VS Code-style status bar update action pill
@@ -106,6 +110,50 @@ pub fn render_status_bar(
                         }))
                         .child(mode_label),
                 )
+                .when_some(git_pill, |el, (branch, dirty_count)| {
+                    el.child(
+                        div()
+                            .id("status-git-branch")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .bg(if app.diff_view_open {
+                                Hsla::from(rgba(0xffffff30))
+                            } else {
+                                transparent_black()
+                            })
+                            .cursor_pointer()
+                            .tooltip(tip_action(
+                                if dirty_count > 0 {
+                                    format!(
+                                        "Git branch `{branch}` ({dirty_count} changed file(s)) — click to open Rich Git Diff"
+                                    )
+                                } else {
+                                    format!(
+                                        "Git branch `{branch}` (clean) — click to compare file with HEAD"
+                                    )
+                                },
+                                ToggleDiffViewAction,
+                            ))
+                            .hover(|s| s.bg(rgba(0xffffff28)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_diff_view(window, cx);
+                            }))
+                            .child(div().text_size(px(11.)).child("⎇"))
+                            .child(branch)
+                            .when(dirty_count > 0, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .opacity(0.85)
+                                        .child(format!("· {dirty_count}")),
+                                )
+                            }),
+                    )
+                })
                 .child(
                     div()
                         .id("status-file-path")

@@ -433,6 +433,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 label: "Jump to Next / Previous external change",
             },
             ShortcutRow {
+                keys: "Ctrl+Alt+D",
+                label: "Toggle Rich Git Diff & per-block Accept / Revert",
+            },
+            ShortcutRow {
                 keys: "Ctrl+Shift+C",
                 label: "Copy @Section reference for AI agent",
             },

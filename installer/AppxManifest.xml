@@ -12,7 +12,7 @@
   <Identity
     Name="ThomasRohde.VMD.ShellExtension"
     Publisher="CN=ThomasRohde"
-    Version="1.5.0.0"
+    Version="1.6.0.0"
     ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>VMD</DisplayName>

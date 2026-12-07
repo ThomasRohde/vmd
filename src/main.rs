@@ -10,6 +10,7 @@ mod diagrams;
 mod dialects;
 mod editor_tools;
 mod export;
+mod git;
 mod ipc;
 mod markdown;
 mod mcp;

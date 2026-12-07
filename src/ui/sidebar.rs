@@ -1121,6 +1121,50 @@ fn render_explorer_body(
                                     )
                                 })
                                 .child(div().flex_1().truncate().child(row.name))
+                                .when(!row.is_dir, |el| {
+                                    let badge = app
+                                        .git_info
+                                        .as_ref()
+                                        .and_then(|g| g.status_for_path(&row.path));
+                                    el.when_some(badge, |d, b| {
+                                        let color = match b {
+                                            crate::git::GitFileBadge::Modified => palette.warning,
+                                            crate::git::GitFileBadge::Added => palette.success,
+                                            crate::git::GitFileBadge::Untracked => palette.success,
+                                            crate::git::GitFileBadge::Renamed => palette.accent,
+                                            crate::git::GitFileBadge::Conflict => palette.danger,
+                                        };
+                                        d.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "git-badge-{}",
+                                                    row.path.display()
+                                                )))
+                                                .flex_shrink_0()
+                                                .px(px(3.))
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(color)
+                                                .tooltip(tip(format!("Git: {}", b.label())))
+                                                .child(b.code()),
+                                        )
+                                    })
+                                })
+                                .when(row.is_dir, |el| {
+                                    let dirty = app
+                                        .git_info
+                                        .as_ref()
+                                        .is_some_and(|g| g.dir_has_changes(&row.path));
+                                    el.when(dirty, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .size(px(5.))
+                                                .rounded_full()
+                                                .bg(palette.warning),
+                                        )
+                                    })
+                                })
                         })),
                 )
             }

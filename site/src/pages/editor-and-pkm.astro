@@ -3,10 +3,14 @@ import ManualLayout from '../layouts/ManualLayout.astro';
 import { SITE_BASE } from '../data/manual';
 
 const toc = [
-  { id: 'modes', label: 'View, Split, and Edit modes' },
-  { id: 'sidecar', label: 'Follow Agent and Live Diff Gutter' },
+  { id: 'modes', label: 'View, Split, Edit, and Zen modes' },
+  { id: 'reading-flow', label: 'Sync Scroll, Double-Click Edit, Floating TOC' },
+  { id: 'sidecar', label: 'Follow Agent, Live Diff Gutter, and Rich Git Diff' },
+  { id: 'slides', label: 'Native Slide Deck Mode (Shift+F5)' },
+  { id: 'export', label: 'Standalone HTML, Rich Copy, and PDF Export' },
+  { id: 'writing-checks', label: 'Offline Spell & Grammar Checking' },
   { id: 'review-bridge', label: 'Out-of-band Review Bridge' },
-  { id: 'vault-crud', label: 'Explorer CRUD and Link-Safe Rename' },
+  { id: 'vault-crud', label: 'Explorer CRUD, Git Badges, and Link-Safe Rename' },
   { id: 'pkm-workflows', label: 'Navigation, Bookmarks, Tags, Daily Notes' },
   { id: 'editor-ergonomics', label: 'Autocomplete, Hotkeys, and Image Paste' },
   { id: 'vault-graph', label: 'Interactive GPU Vault Graph' },
@@ -19,9 +23,9 @@ const toc = [
   description="Use VMD as a daily Markdown workspace, personal knowledge base, and live engineering sidecar with View/Split/Edit modes, link-safe refactoring, and GPU graph navigation."
   toc={toc}
 >
-  <h2 id="modes">View, Split, and Edit modes</h2>
+  <h2 id="modes">View, Split, Edit, and Zen modes</h2>
   <p>
-    Switch between reading, side-by-side writing, and full-width editing at any moment using the toolbar pills or keyboard shortcuts <kbd>Ctrl+1</kbd> (View), <kbd>Ctrl+2</kbd> (Split), and <kbd>Ctrl+3</kbd> (Edit). In Split mode, scrolling the Tree-sitter editor synchronizes smoothly with the rendered GPU preview.
+    Switch between reading, side-by-side writing, and full-width editing at any moment using the toolbar pills or keyboard shortcuts <kbd>Ctrl+1</kbd> (View), <kbd>Ctrl+2</kbd> (Split), and <kbd>Ctrl+3</kbd> (Edit). Press <kbd>F11</kbd> or <kbd>Ctrl+Alt+Z</kbd> to enter distraction-free <strong>Full-Screen Zen Mode</strong>, hiding chrome while keeping a whisper-quiet floating HUD and optional centered reading/editing column. Smooth 120 Hz keyboard scrolling (<kbd>↑</kbd>/<kbd>↓</kbd>, <kbd>PgUp</kbd>/<kbd>PgDn</kbd>, <kbd>Space</kbd>, <kbd>Home</kbd>/<kbd>End</kbd>) works in both standard View and Zen Mode.
   </p>
 
   <figure class="manual-figure">
@@ -52,15 +56,48 @@ const toc = [
     </figcaption>
   </figure>
 
-  <h2 id="sidecar">Follow Agent and Live Diff Gutter</h2>
+  <h2 id="reading-flow">Sync Scroll, Double-Click Edit, and Floating TOC</h2>
+  <ul>
+    <li><strong>Bidirectional Block-Accurate Split Sync</strong>: In Split mode, scrolling either the Tree-sitter editor or the rendered preview maps directly to exact Markdown block source ranges without feedback-loop jitter (configurable via <code>editor.syncScroll</code>).</li>
+    <li><strong>Double-Click-to-Edit</strong>: Double-clicking any rendered heading, paragraph, list, table, callout, code block, or diagram jumps straight into Edit/Split mode with your cursor positioned on that exact source line, while preserving normal single-click links, checkboxes, and copy/zoom actions.</li>
+    <li><strong>Floating Sticky Outline / TOC Rail (<kbd>Ctrl+Alt+O</kbd>)</strong>: In wide View and Zen Mode, a translucent right-margin Table of Contents displays a live reading progress indicator, tracks the active heading as you scroll, and jumps smoothly on click.</li>
+  </ul>
+
+  <h2 id="sidecar">Follow Agent, Live Diff Gutter, and Rich Git Diff</h2>
   <p>
-    VMD continuously watches open files on disk. Whenever an AI coding agent or external tool updates a file, VMD hot-reloads the buffer cleanly without losing scroll position and marks newly added blocks (<code>+</code>) and modified blocks (<code>~</code>) in the <strong>Live Diff Gutter</strong>.
+    VMD continuously watches open files on disk. Whenever an AI coding agent or external tool updates a file, VMD hot-reloads the buffer cleanly without losing scroll position and marks newly added blocks (<code>+</code>) and modified blocks (<code>~</code>) in the <strong>Live Diff Gutter</strong> with inline <strong>Accept</strong>, <strong>Revert</strong>, and <strong>Diff</strong> controls.
   </p>
   <ul>
+    <li><strong>Rich Markdown Git Diff (<kbd>Ctrl+Alt+D</kbd>)</strong>: Open a rendered block-level diff comparing the active note against <code>HEAD</code>, recent commits for that file, or the pre-agent <strong>Live Agent Baseline</strong>. Modified sections display side-by-side Before/After blocks—including rendered before/after Mermaid, Graphviz DOT, and LaTeX diagrams—with surgical per-hunk <strong>Accept</strong> and <strong>Revert / Restore</strong> buttons that preserve UTF-8 BOM and CRLF/LF line endings.</li>
+    <li><strong>Git Branch Pill &amp; Explorer Status Badges</strong>: Inside any Git repository, the Status Bar shows a clickable branch pill (<code>⎇ branch · N</code>) that opens Rich Diff directly, while the Explorer highlights modified (<code>M</code>), added (<code>A</code>), untracked (<code>?</code>), renamed (<code>R</code>), and conflicted (<code>!</code>) files plus subtle dirty dots on parent folders.</li>
     <li><strong>Follow Agent (<kbd>Ctrl+Shift+L</kbd>)</strong>: Automatically scrolls the viewport to follow external edits as an agent drafts a plan or specification.</li>
     <li><strong>Always-on-Top (<kbd>Ctrl+Shift+A</kbd>)</strong>: Pins VMD cleanly beside your IDE or terminal window.</li>
     <li><strong>System Tray (<kbd>Esc</kbd>)</strong>: Minimizes VMD into the Windows System Tray until you wake it with a file open or <code>vmd present</code>.</li>
     <li><strong>Conflict Protection</strong>: If you have unsaved local edits when a file changes on disk, VMD displays a non-destructive conflict banner offering <strong>Reload from Disk</strong> or <strong>Keep My Edits</strong>.</li>
+  </ul>
+
+  <h2 id="slides">Native Slide Deck Mode (<kbd>Shift+F5</kbd>)</h2>
+  <p>
+    Present any Markdown document as a full-screen GPU slide deck with zero external tooling. Separate slides with standard <code>---</code> thematic breaks and optionally customize individual slides with HTML comment hints (<code>&lt;!-- slide: layout=center|split|title --&gt;</code>).
+  </p>
+  <ul>
+    <li>Auto-scales typography cleanly across resolutions while rendering native Mermaid, Graphviz DOT, LaTeX Math, and syntax-highlighted code blocks live.</li>
+    <li>Navigate effortlessly with <kbd>←</kbd>/<kbd>→</kbd>, <kbd>Space</kbd>, <kbd>PgUp</kbd>/<kbd>PgDn</kbd>, <kbd>Home</kbd>/<kbd>End</kbd>, press <kbd>G</kbd> to jump directly to any slide number, and press <kbd>Esc</kbd> to exit.</li>
+  </ul>
+
+  <h2 id="export">Standalone HTML, Rich Copy, and PDF Export</h2>
+  <ul>
+    <li><strong>Standalone Single-File HTML (<kbd>Ctrl+Shift+E</kbd>)</strong>: Pure-Rust exporter bundling the active theme CSS, syntax-highlighted code, foldable callouts, OKF Concept Cards, embedded local images, and inline vector SVGs for Mermaid, Graphviz DOT, and LaTeX Math into one portable <code>.html</code> file.</li>
+    <li><strong>Print-Ready Vector PDF (<kbd>Ctrl+Alt+P</kbd>)</strong>: Exports a clean print-styled PDF preserving crisp vector diagrams and math typography via headless Edge/Chrome (also available headlessly via <code>vmd export --to pdf</code> and MCP <code>vmd_export</code>).</li>
+    <li><strong>Copy as Rich HTML (<kbd>Ctrl+Alt+C</kbd>)</strong>: Places native Windows <code>CF_HTML</code> rich markup plus plain-text fallback onto the clipboard so headings, tables, callouts, and code blocks paste cleanly into Word, Outlook, Confluence, Notion, and Slack.</li>
+  </ul>
+
+  <h2 id="writing-checks">Offline Spell &amp; Grammar Checking</h2>
+  <p>
+    Built-in writing diagnostics check prose while automatically skipping code fences, inline code, URLs, YAML frontmatter, and math/diagram blocks. Choose between instant 100% offline <strong>Harper</strong> (embedded pure-Rust engine supporting American, British, Canadian, and Australian English) or a local/custom <strong>LanguageTool</strong> server in Settings.
+  </p>
+  <ul>
+    <li>Toggle spell check (<kbd>Ctrl+Alt+S</kbd>) or grammar check (<kbd>Ctrl+Alt+G</kbd>) anytime, and press <kbd>Ctrl+.</kbd> in the editor (or click any squiggly underline) to apply one-click quick fixes or add terms to your personal dictionary.</li>
   </ul>
 
   <h2 id="review-bridge">Out-of-band Review Bridge</h2>
@@ -73,7 +110,7 @@ const toc = [
     <li>Click <strong>@Section</strong> beside any heading or <strong>@Copy</strong> (<kbd>Ctrl+Shift+C</kbd>) to copy a token-estimated reference for surgical context handoff.</li>
   </ul>
 
-  <h2 id="vault-crud">Explorer CRUD and Link-Safe Rename</h2>
+  <h2 id="vault-crud">Explorer CRUD, Git Badges, and Link-Safe Rename</h2>
   <p>
     Right-click any file or folder in the Explorer sidebar (or any open tab in the tab bar) for full vault management:
   </p>

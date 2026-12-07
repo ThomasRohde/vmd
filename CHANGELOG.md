@@ -22,6 +22,21 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.6.0] - 2026-12-07
+
+### Added
+
+- **Rich Markdown Git Diff Mode (`Ctrl+Alt+D`, `src/git.rs`, `src/ui/diff.rs`, `src/app.rs`)**:
+  - Pure-Rust, zero-extra-crate Git backend querying active branch, `git status --porcelain=v1 -z` working-tree status, recent commits per file, and historical file contents (`HEAD` or commit SHA) without console flicker (`CREATE_NO_WINDOW`).
+  - Exact block-level LCS diff view comparing the active Markdown file against **`HEAD`**, **Live Agent Baseline**, or recent commits with `+N / ~M / -K` summary pills, **`Changes Only` / `Full Document`** toggle, side-by-side Before/After rendered blocks (including rendered before/after Mermaid, Graphviz DOT, and LaTeX diagrams), and surgical per-hunk **`Accept` / `Revert` / `Restore`** actions preserving UTF-8 BOM and CRLF/LF line endings.
+- **Per-Block Accept / Revert for Live Agent Edits (`src/state/document.rs`, `src/ui/viewer.rs`, `src/app.rs`)**:
+  - Snapshots pre-agent document content on external reload (`last_accepted_content`) and displays inline **`Accept`**, **`Revert`**, and **`Diff`** controls directly on `+ Agent Added` and `~ Agent Modified` blocks in View mode.
+- **Explorer Git Status Badges & Status Bar Branch Pill (`src/ui/sidebar.rs`, `src/ui/status_bar.rs`)**:
+  - Displays subtle right-aligned Git status badges (`M`, `A`, `?`, `R`, `!`) on changed files and dirty dots on parent folders in the Explorer tree, plus a clickable `⎇ branch · N` Status Bar pill that opens Rich Git Diff directly and refreshes off-thread after saves.
+- **Updated GitHub Pages Manual (`site/src/pages/*.astro`, `site/src/data/manual.ts`)**: Documented Zen Mode, smooth 120 Hz scrolling, bidirectional split sync scroll, Double-Click-to-Edit, Floating Sticky TOC, offline Harper/LanguageTool spell & grammar checking, standalone HTML/PDF/Rich Copy export, Slide Deck mode, Rich Git Diff mode, `vmd export`, and all 17 MCP tools.
+
+---
+
 ## [1.5.0] - 2026-12-07
 
 ### Added

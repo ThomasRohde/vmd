@@ -7,10 +7,10 @@ export interface ManualChapter {
 }
 
 export const SITE_BASE = '/vmd';
-export const RELEASE_VERSION = '1.5.0';
+export const RELEASE_VERSION = '1.6.0';
 export const RELEASE_URL = 'https://github.com/ThomasRohde/vmd/releases/latest';
 export const INSTALLER_URL =
-  'https://github.com/ThomasRohde/vmd/releases/download/v1.5.0/VMD-Setup-1.5.0-x64.exe';
+  'https://github.com/ThomasRohde/vmd/releases/download/v1.6.0/VMD-Setup-1.6.0-x64.exe';
 export const REPO_URL = 'https://github.com/ThomasRohde/vmd';
 
 export const MANUAL_CHAPTERS: ManualChapter[] = [
@@ -28,7 +28,7 @@ export const MANUAL_CHAPTERS: ManualChapter[] = [
     title: 'Reading, Editing, and Vault PKM',
     navLabel: 'Editor & PKM',
     summary:
-      'Work across View, Split, and Edit modes with Follow Agent diff gutters, out-of-band reviews, link-safe refactoring, Daily Notes, and Backlinks.',
+      'Work across View, Split, Edit, Zen, Slide Deck, and Rich Git Diff modes with Follow Agent per-block Accept/Revert, offline spell/grammar checks, HTML/PDF export, link-safe refactoring, and Backlinks.',
   },
   {
     slug: 'dialects',
@@ -52,7 +52,7 @@ export const MANUAL_CHAPTERS: ManualChapter[] = [
     title: 'CLI, Sidecar IPC, and MCP Server',
     navLabel: 'CLI & MCP',
     summary:
-      'Drive VMD from terminals and AI coding agents using headless JSON subcommands, localhost IPC presentation, and 16 built-in MCP tools.',
+      'Drive VMD from terminals and AI coding agents using headless JSON subcommands, standalone HTML/PDF export, localhost IPC presentation, and 17 built-in MCP tools.',
   },
   {
     slug: 'shortcuts-and-settings',
@@ -60,7 +60,7 @@ export const MANUAL_CHAPTERS: ManualChapter[] = [
     title: 'Shortcuts and Settings',
     navLabel: 'Shortcuts',
     summary:
-      'Search every keyboard shortcut, open the built-in shortcuts help modal, pick from 11 app themes, and inspect all 37 live settings.',
+      'Search every keyboard shortcut, open the built-in shortcuts help modal, pick from 11 app themes, and browse every live setting category.',
   },
 ];
 
@@ -151,7 +151,7 @@ export const SHOWCASE_SLIDES: ShowcaseSlide[] = [
     label: 'Live Settings',
     title: 'VS Code-Style Settings, Global Hotkey, Auto-Updater, and MCP Config',
     caption:
-      'Search 37 live settings including 11 app themes, a configurable Windows Global Shortcut, one-click MCP configs, Windows 11 Explorer shell integration, and SHA-256 verified updates.',
+      'Search live settings including 11 app themes, Zen Mode, Floating TOC, offline Harper/LanguageTool spell & grammar checks, a configurable Windows Global Shortcut, one-click MCP configs, and SHA-256 verified updates.',
     src: `${SITE_BASE}/screenshots/settings-dark.png`,
     alt: 'VMD Settings overlay showing searchable live preferences, dialects, auto-updater, and MCP configuration',
   },

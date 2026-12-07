@@ -93,6 +93,8 @@ pub struct DocumentTab {
     pub changed_block_indices: Vec<usize>,
     pub change_cursor: usize,
     pub external_reload_count: usize,
+    /// Snapshot of content before live external (AI agent) edits for per-block Accept/Revert.
+    pub last_accepted_content: Option<String>,
     /// Non-destructive external disk conflict flag when file changed on disk while tab had unsaved edits.
     pub disk_conflict: bool,
     /// Latest spelling, grammar & style diagnostics for this tab.
@@ -155,6 +157,7 @@ impl DocumentTab {
             changed_block_indices: Vec::new(),
             change_cursor: 0,
             external_reload_count: 0,
+            last_accepted_content: None,
             disk_conflict: false,
             writing_issues: Vec::new(),
             writing_shared: Arc::new(RwLock::new(TabWritingShared::default())),
@@ -219,6 +222,9 @@ impl DocumentTab {
         stamp: Option<DiskStamp>,
         dialect_opts: DialectOptions,
     ) {
+        if self.last_accepted_content.is_none() {
+            self.last_accepted_content = Some(self.content.clone());
+        }
         let old_block_hashes: HashSet<u64> = self
             .parsed
             .blocks

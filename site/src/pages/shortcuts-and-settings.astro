@@ -6,19 +6,24 @@ const toc = [
   { id: 'shortcuts', label: 'Searchable keyboard shortcuts' },
   { id: 'theme-picker', label: 'Status bar Theme Picker (11 themes)' },
   { id: 'settings-ui', label: 'Live Settings overlay' },
-  { id: 'settings-categories', label: 'All 37 live settings by category' },
+  { id: 'settings-categories', label: 'Live settings by category' },
 ];
 
 const shortcuts = [
   { keys: 'Ctrl+/ or ? (View)', action: 'Open or close the built-in Keyboard Shortcuts Help pop-up modal', category: 'Help' },
   { keys: 'Alt+← / ← (View)', action: 'Navigate Back across visited notes and headings (also Alt+[)', category: 'Navigation' },
   { keys: 'Alt+→ / → (View)', action: 'Navigate Forward across visited notes and headings (also Alt+])', category: 'Navigation' },
+  { keys: '↑ / ↓ / PgUp / PgDn / Space / Home / End', action: 'Smooth 120 Hz keyboard scrolling in View and Full-Screen Zen Mode', category: 'Navigation' },
   { keys: 'Ctrl+P', action: 'Quick Open workspace files (prefix @ for in-document headings)', category: 'Navigation' },
   { keys: 'Ctrl+Shift+P / F1', action: 'Open Command Palette', category: 'Navigation' },
   { keys: 'Ctrl+Tab / Ctrl+Shift+Tab', action: 'Cycle Next / Previous open tab (also Ctrl+PgDn / Ctrl+PgUp)', category: 'Navigation' },
   { keys: 'Ctrl+Shift+G', action: 'Toggle Interactive GPU Vault Graph View', category: 'Navigation' },
   { keys: 'Ctrl+D', action: 'Bookmark or unbookmark the active note', category: 'Navigation' },
   { keys: 'Ctrl+1 / Ctrl+2 / Ctrl+3', action: 'Switch between View, Split, and Edit modes', category: 'Workspace' },
+  { keys: 'F11 / Ctrl+Alt+Z', action: 'Toggle distraction-free Full-Screen (Zen) Mode', category: 'Workspace' },
+  { keys: 'Shift+F5', action: 'Start or exit Native Slide Deck Presentation Mode (←/→/Space navigate, G jumps to slide)', category: 'Presentation' },
+  { keys: 'Ctrl+Alt+O', action: 'Toggle Floating Sticky Table of Contents & Reading Progress Rail', category: 'Workspace' },
+  { keys: 'Double-Click Block (View / Split)', action: 'Jump straight to that exact block\'s source line in the editor', category: 'Workspace' },
   { keys: 'Alt+P', action: 'Expand or collapse the YAML Properties card (collapsed by default on OKF pages)', category: 'Workspace' },
   { keys: 'Ctrl+= / Ctrl+- / Ctrl+0', action: 'Zoom In, Zoom Out, or Reset reader font size', category: 'Workspace' },
   { keys: 'Ctrl+Alt+T', action: 'Open Status Bar App Theme & Color Picker (11 Dark & Light themes)', category: 'Appearance' },
@@ -26,18 +31,24 @@ const shortcuts = [
   { keys: 'Ctrl+B (outside editor)', action: 'Toggle primary Explorer / Outline / Search sidebar', category: 'Workspace' },
   { keys: 'Ctrl+,', action: 'Open searchable Live Settings overlay', category: 'Workspace' },
   { keys: 'Ctrl+O / Ctrl+S / Ctrl+W', action: 'Open file, Save active note, Close active tab', category: 'Workspace' },
+  { keys: 'Ctrl+Shift+E', action: 'Export standalone single-file HTML (with theme CSS & inline SVGs)', category: 'Export' },
+  { keys: 'Ctrl+Alt+P', action: 'Export print-ready vector PDF', category: 'Export' },
+  { keys: 'Ctrl+Alt+C', action: 'Copy document as Rich HTML (CF_HTML) for Word, Outlook, Confluence & Notion', category: 'Export' },
   { keys: 'Ctrl+F / F3 / Shift+F3', action: 'Find inside active document and jump Next / Previous match', category: 'Search' },
   { keys: 'Ctrl+Shift+F', action: 'Search across workspace Markdown with heading breadcrumbs', category: 'Search' },
-  { keys: 'Ctrl+Shift+L', action: 'Toggle Follow Agent auto-scroll mode', category: 'Sidecar' },
-  { keys: 'Ctrl+Shift+A', action: 'Toggle Pin Always-on-Top window state', category: 'Sidecar' },
-  { keys: 'Ctrl+Shift+R', action: 'Copy structured Human-to-Agent Review Prompt', category: 'Sidecar' },
-  { keys: 'Ctrl+Shift+C', action: 'Copy @Context reference with line range and token count', category: 'Sidecar' },
-  { keys: 'Esc', action: 'Close active overlay or minimize VMD to Windows System Tray (preserving maximized state)', category: 'Sidecar' },
+  { keys: 'Ctrl+Alt+D', action: 'Toggle Rich Markdown Git Diff Mode (compare vs HEAD, commits, or Live Agent Baseline)', category: 'Git & Sidecar' },
+  { keys: 'Ctrl+Shift+L', action: 'Toggle Follow Agent auto-scroll mode', category: 'Git & Sidecar' },
+  { keys: 'Ctrl+Shift+A', action: 'Toggle Pin Always-on-Top window state', category: 'Git & Sidecar' },
+  { keys: 'Ctrl+Shift+R', action: 'Copy structured Human-to-Agent Review Prompt', category: 'Git & Sidecar' },
+  { keys: 'Ctrl+Shift+C', action: 'Copy @Context reference with line range and token count', category: 'Git & Sidecar' },
+  { keys: 'Esc', action: 'Exit Slide Deck / Rich Diff / Zen Mode / active overlay, or minimize VMD to System Tray', category: 'Git & Sidecar' },
   { keys: 'Ctrl+Shift+N', action: 'Create a new note in the active vault folder', category: 'Vault PKM' },
   { keys: 'F2', action: 'Link-safe rename of selected Explorer note or folder', category: 'Vault PKM' },
   { keys: 'Ctrl+Shift+D', action: 'Open or create today\'s Daily Note', category: 'Vault PKM' },
   { keys: 'Ctrl+Shift+I', action: 'Open Templates picker and expand variables at cursor', category: 'Vault PKM' },
   { keys: 'Ctrl+Space', action: 'Trigger native [[wikilink]], #tag, or OKF ](/ path autocomplete', category: 'Editor' },
+  { keys: 'Ctrl+. (Editor)', action: 'Open spell & grammar Quick Fix suggestions at cursor', category: 'Writing' },
+  { keys: 'Ctrl+Alt+S / Ctrl+Alt+G', action: 'Toggle Spell Check or Grammar Check live', category: 'Writing' },
   { keys: 'Ctrl+B / Ctrl+I', action: 'Wrap or unwrap bold (**text**) or italic (*text*) in editor', category: 'Editor' },
   { keys: 'Ctrl+K / Ctrl+Shift+K', action: 'Insert Markdown link or wrap inline code (`code`) in editor', category: 'Editor' },
   { keys: 'Ctrl+Shift+X', action: 'Toggle task checkbox (- [ ] / - [x]) on cursor line', category: 'Editor' },
@@ -48,7 +59,7 @@ const shortcuts = [
 <ManualLayout
   slug="shortcuts-and-settings"
   title="Shortcuts and Settings"
-  description="Filter every VMD keyboard shortcut instantly, explore all 11 built-in app themes, and browse all 37 live settings."
+  description="Filter every VMD keyboard shortcut instantly, explore all 11 built-in app themes, and browse every live setting category."
   toc={toc}
 >
   <h2 id="shortcuts">Searchable keyboard shortcuts</h2>
@@ -136,7 +147,7 @@ const shortcuts = [
     </figcaption>
   </figure>
 
-  <h2 id="settings-categories">All 37 live settings by category</h2>
+  <h2 id="settings-categories">Live settings by category</h2>
 
   <div class="table-wrap">
     <table>
@@ -149,7 +160,7 @@ const shortcuts = [
       <tbody>
         <tr>
           <td><strong>Appearance &amp; Reader</strong></td>
-          <td>11 App Themes (Dark+, Tokyo Night, Catppuccin Mocha/Latte, Nord, One Dark Pro, Gruvbox Dark, Dracula, Light+, GitHub Light, Solarized Light), reader font size, code font size, reader max width, line height percentage, status bar visibility, breadcrumbs visibility.</td>
+          <td>11 App Themes (Dark+, Tokyo Night, Catppuccin Mocha/Latte, Nord, One Dark Pro, Gruvbox Dark, Dracula, Light+, GitHub Light, Solarized Light), reader font size, code font size, reader max width, line height percentage, status bar visibility, breadcrumbs visibility, Floating Sticky TOC rail, Zen Mode centered editor column.</td>
         </tr>
         <tr>
           <td><strong>Files &amp; Session</strong></td>
@@ -157,11 +168,15 @@ const shortcuts = [
         </tr>
         <tr>
           <td><strong>Agentic Sidecar &amp; MCP</strong></td>
-          <td>Live file watching, Follow Agent auto-scroll, Live Diff Gutter visibility, single-instance localhost IPC reuse, Pin Always-on-Top, one-click Copy MCP Config.</td>
+          <td>Live file watching, Follow Agent auto-scroll, Live Diff Gutter visibility (with per-block Accept/Revert &amp; Rich Git Diff), single-instance localhost IPC reuse, Pin Always-on-Top, one-click Copy MCP Config.</td>
         </tr>
         <tr>
           <td><strong>Editor Ergonomics</strong></td>
-          <td>Word wrap, line numbers, visible whitespace, synchronized split scrolling, Obsidian embed syntax for pasted clipboard images, Daily Notes folder, Templates folder.</td>
+          <td>Word wrap, line numbers, visible whitespace, bidirectional block-accurate split scrolling, Double-Click-to-Edit in View mode, Obsidian embed syntax for pasted clipboard images, Daily Notes folder, Templates folder.</td>
+        </tr>
+        <tr>
+          <td><strong>Spell &amp; Grammar Checking</strong></td>
+          <td>Writing engine (offline pure-Rust Harper or LanguageTool HTTP server), spell check toggle, grammar check toggle, inline squiggly underlines, English dialect (American / British / Canadian / Australian), LanguageTool server URL and language code.</td>
         </tr>
         <tr>
           <td><strong>Markdown &amp; Diagrams</strong></td>

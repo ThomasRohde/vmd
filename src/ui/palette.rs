@@ -31,6 +31,7 @@ pub enum PaletteActionKind {
     ExportPdf,
     CopyRichHtml,
     PrintDocument,
+    ToggleDiffView,
     ToggleWritingSquigglies,
     ToggleWritingPopover,
     ToggleSpellCheck,
@@ -629,6 +630,20 @@ fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
             detail: Some("Open print-styled single-file HTML in default browser print dialog".to_string()),
             shortcut: None,
             action: PaletteActionKind::PrintDocument,
+        },
+        PaletteItem {
+            icon: IconName::Network,
+            title: if app.diff_view_open {
+                "Git: Close Rich Markdown Diff".to_string()
+            } else {
+                "Git: Compare Active File with HEAD (Rich Diff)".to_string()
+            },
+            detail: Some(
+                "Rendered Markdown diff with before/after diagrams and per-block Accept / Revert"
+                    .to_string(),
+            ),
+            shortcut: Some("Ctrl+Alt+D"),
+            action: PaletteActionKind::ToggleDiffView,
         },
         PaletteItem {
             icon: IconName::ChevronLeft,

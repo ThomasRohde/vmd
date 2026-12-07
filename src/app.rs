@@ -129,6 +129,7 @@ actions!(
         ExportHtmlAction,
         ExportPdfAction,
         CopyRichHtmlAction,
+        ToggleDiffViewAction,
         ToggleShortcutsHelpAction,
         ToggleShortcutsHelpViewAction,
         OpenSettingsAction,
@@ -330,6 +331,17 @@ pub struct VmdApp {
     // Interactive GPU Vault Graph View (Milestone 5)
     pub graph_open: bool,
     pub vault_graph: Option<VaultGraphLayout>,
+
+    // Git Status & Rendered Rich Markdown Diff Mode
+    pub git_info: Option<crate::git::WorkspaceGitInfo>,
+    pub diff_view_open: bool,
+    pub diff_baseline: crate::git::DiffBaseline,
+    pub diff_base_content: Option<String>,
+    pub diff_recent_commits: Vec<crate::git::GitCommitSummary>,
+    pub diff_changes_only: bool,
+    pub diff_loading: bool,
+    pub diff_error: Option<String>,
+    pub diff_scroll: ScrollHandle,
     pub graph_scope: GraphScope,
     pub graph_hide_orphans: bool,
     pub graph_hide_indexes: bool,
@@ -507,6 +519,15 @@ impl VmdApp {
             languagetool_url_sub: None,
             graph_open: false,
             vault_graph: None,
+            git_info: None,
+            diff_view_open: false,
+            diff_baseline: crate::git::DiffBaseline::head(),
+            diff_base_content: None,
+            diff_recent_commits: Vec::new(),
+            diff_changes_only: false,
+            diff_loading: false,
+            diff_error: None,
+            diff_scroll: ScrollHandle::new(),
             graph_scope: GraphScope::Global,
             graph_hide_orphans: false,
             graph_hide_indexes: false,
@@ -2865,8 +2886,377 @@ impl VmdApp {
     pub fn clear_active_diff_markers(&mut self, cx: &mut Context<Self>) {
         if let Some(tab) = self.active_tab_mut() {
             tab.clear_diff_markers();
+            tab.last_accepted_content = None;
             cx.notify();
         }
+    }
+
+    pub fn open_diff_view(
+        &mut self,
+        preferred_baseline: Option<crate::git::DiffBaseline>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab() else {
+            self.set_status("Open a Markdown file first to view Rich Diff", cx);
+            return;
+        };
+        let baseline = preferred_baseline.unwrap_or_else(|| {
+            if tab.path.is_some() {
+                crate::git::DiffBaseline::head()
+            } else if tab.last_accepted_content.is_some() {
+                crate::git::DiffBaseline::LiveAgent
+            } else {
+                crate::git::DiffBaseline::head()
+            }
+        });
+        self.settings_open = false;
+        self.graph_open = false;
+        self.slide_mode = false;
+        self.diff_view_open = true;
+        self.diff_baseline = baseline.clone();
+        self.diff_error = None;
+        self.diff_scroll.set_offset(point(px(0.), px(0.)));
+        window.focus(&self.focus_handle, cx);
+        self.load_diff_baseline_async(baseline, cx);
+        cx.notify();
+    }
+
+    pub fn close_diff_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.diff_view_open {
+            return;
+        }
+        self.diff_view_open = false;
+        self.diff_loading = false;
+        self.diff_error = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_diff_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.diff_view_open {
+            self.close_diff_view(window, cx);
+        } else {
+            self.open_diff_view(None, window, cx);
+        }
+    }
+
+    pub fn select_diff_baseline(
+        &mut self,
+        baseline: crate::git::DiffBaseline,
+        cx: &mut Context<Self>,
+    ) {
+        self.diff_baseline = baseline.clone();
+        self.diff_error = None;
+        self.load_diff_baseline_async(baseline, cx);
+        cx.notify();
+    }
+
+    fn load_diff_baseline_async(
+        &mut self,
+        baseline: crate::git::DiffBaseline,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let file_path = tab.path.clone();
+        let live_snapshot = tab.last_accepted_content.clone();
+
+        if matches!(baseline, crate::git::DiffBaseline::LiveAgent) {
+            self.diff_loading = false;
+            if let Some(base) = live_snapshot {
+                self.diff_base_content = Some(base.clone());
+                self.diff_error = None;
+                self.queue_diagrams_for_markdown_source(&base, cx);
+            } else {
+                self.diff_base_content = None;
+                self.diff_error = Some(
+                    "No live external agent edits recorded for this tab yet. Compare against Git HEAD instead."
+                        .to_string(),
+                );
+            }
+            cx.notify();
+            return;
+        }
+
+        let Some(path) = file_path else {
+            self.diff_loading = false;
+            self.diff_base_content = None;
+            self.diff_recent_commits.clear();
+            self.diff_error = Some("Untitled buffer has no Git history on disk yet.".to_string());
+            cx.notify();
+            return;
+        };
+
+        let git_ref = match &baseline {
+            crate::git::DiffBaseline::GitRef { git_ref, .. } => git_ref.clone(),
+            crate::git::DiffBaseline::LiveAgent => return,
+        };
+
+        self.diff_loading = true;
+        self.diff_error = None;
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let (base_res, commits) = bg
+                .spawn(async move {
+                    let base = crate::git::read_file_at_git_ref(&path, &git_ref);
+                    let commits = crate::git::list_recent_commits_for_file(&path, 8);
+                    (base, commits)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.diff_loading = false;
+                this.diff_recent_commits = commits;
+                match base_res {
+                    Ok(base_md) => {
+                        this.diff_base_content = Some(base_md.clone());
+                        this.diff_error = None;
+                        this.queue_diagrams_for_markdown_source(&base_md, cx);
+                    }
+                    Err(err) => {
+                        this.diff_base_content = None;
+                        this.diff_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn queue_diagrams_for_markdown_source(&mut self, markdown: &str, cx: &mut Context<Self>) {
+        let parsed = crate::markdown::parse_markdown_with_options(
+            markdown,
+            self.settings.dialect_options(),
+        );
+        let mut jobs: Vec<(DiagramDialect, String, u64)> = Vec::new();
+        let mut inline_math_jobs: Vec<String> = Vec::new();
+        collect_diagrams(&parsed.blocks, &mut jobs);
+        collect_complex_inline_math(&parsed.blocks, &mut inline_math_jobs);
+
+        let dark_mode = self.dark_mode;
+        let preset = self.settings.mermaid_preset;
+        let scale_tenths = self.settings.mermaid_scale_tenths;
+        let scale = self.settings.mermaid_scale();
+        let ext_plugins = self.settings.dialect_external_plugins;
+
+        for (dialect, source, content_hash) in jobs {
+            let key = DiagramCacheKey::new(&dialect, content_hash, dark_mode, preset, scale_tenths);
+            if !self.diagram_cache.begin_render(key) {
+                continue;
+            }
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                let result = bg
+                    .spawn(async move {
+                        render_diagram_blocking(
+                            &dialect,
+                            &source,
+                            preset,
+                            dark_mode,
+                            scale,
+                            ext_plugins,
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.diagram_cache.finish_render(key, result);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn accept_diff_hunk(&mut self, hunk: &crate::git::DiffHunk, cx: &mut Context<Self>) {
+        // Accepting a hunk promotes the current version of this hunk into our local diff baseline
+        // so it transitions cleanly to Unchanged while leaving other hunks pending for review.
+        let Some(current_md) = self.active_tab().map(|t| t.content.clone()) else {
+            return;
+        };
+        let Some(base_md) = self.diff_base_content.clone() else {
+            return;
+        };
+        // Invert the hunk onto base_md by applying the opposite transformation:
+        // simplest, exact approach: if we revert *all other* hunks? Even simpler: apply forward patch on base_md!
+        let new_base = match hunk {
+            crate::git::DiffHunk::Unchanged { .. } => base_md,
+            crate::git::DiffHunk::Modified {
+                old_range,
+                new_range,
+                ..
+            } => {
+                let fake = crate::git::DiffHunk::Modified {
+                    old_block_idx: 0,
+                    old_range: new_range.clone(),
+                    new_block_idx: 0,
+                    new_range: old_range.clone(),
+                };
+                crate::git::revert_diff_hunk(&current_md, &base_md, &fake)
+            }
+            crate::git::DiffHunk::Removed { old_range, .. } => {
+                let fake = crate::git::DiffHunk::Added {
+                    new_block_idx: 0,
+                    new_range: old_range.clone(),
+                };
+                crate::git::revert_diff_hunk(&current_md, &base_md, &fake)
+            }
+            crate::git::DiffHunk::Added { new_range, .. } => {
+                // Append/insert accepted block into base_md near corresponding position
+                let fake = crate::git::DiffHunk::Removed {
+                    old_block_idx: 0,
+                    old_range: new_range.clone(),
+                    insert_at_new_byte: new_range.start.min(base_md.len()),
+                };
+                crate::git::revert_diff_hunk(&current_md, &base_md, &fake)
+            }
+        };
+        self.diff_base_content = Some(new_base.clone());
+        if matches!(self.diff_baseline, crate::git::DiffBaseline::LiveAgent)
+            && let Some(tab) = self.active_tab_mut()
+        {
+            tab.last_accepted_content = Some(new_base);
+            if let crate::git::DiffHunk::Added { new_block_idx, .. }
+            | crate::git::DiffHunk::Modified { new_block_idx, .. } = hunk
+            {
+                tab.block_changes.remove(new_block_idx);
+                tab.changed_block_indices.retain(|&i| i != *new_block_idx);
+            }
+        }
+        self.set_status("Accepted change hunk", cx);
+    }
+
+    pub fn accept_all_diff_hunks(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut() {
+            let cur = tab.content.clone();
+            tab.clear_diff_markers();
+            tab.last_accepted_content = None;
+            self.diff_base_content = Some(cur);
+            self.set_status("Accepted all changes", cx);
+        }
+    }
+
+    pub fn revert_single_diff_hunk(
+        &mut self,
+        hunk: &crate::git::DiffHunk,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(base_md) = self.diff_base_content.clone() else {
+            return;
+        };
+        let Some(tab_idx) = self.active_tab_index else {
+            return;
+        };
+        let current_md = self.tabs[tab_idx].content.clone();
+        let updated = crate::git::revert_diff_hunk(&base_md, &current_md, hunk);
+        self.apply_programmatic_tab_edit(tab_idx, updated, "Reverted block hunk", window, cx);
+    }
+
+    pub fn revert_all_diff_hunks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(base_md) = self.diff_base_content.clone() else {
+            return;
+        };
+        let Some(tab_idx) = self.active_tab_index else {
+            return;
+        };
+        self.apply_programmatic_tab_edit(
+            tab_idx,
+            base_md,
+            "Reverted document to baseline",
+            window,
+            cx,
+        );
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            tab.clear_diff_markers();
+            tab.last_accepted_content = None;
+        }
+        cx.notify();
+    }
+
+    pub fn accept_live_block_change(&mut self, block_idx: usize, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.block_changes.remove(&block_idx);
+            tab.changed_block_indices.retain(|&i| i != block_idx);
+            if tab.block_changes.is_empty() {
+                tab.last_accepted_content = None;
+            }
+            self.set_status("Accepted block edit", cx);
+        }
+    }
+
+    pub fn revert_live_block_change(
+        &mut self,
+        block_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.active_tab_index else {
+            return;
+        };
+        let Some(base_md) = self.tabs[tab_idx].last_accepted_content.clone() else {
+            self.set_status("No pre-agent baseline available for this block", cx);
+            return;
+        };
+        let current_md = self.tabs[tab_idx].content.clone();
+        let diff = crate::git::diff_markdown_blocks(
+            &base_md,
+            &current_md,
+            &self.tabs[tab_idx].parsed,
+            self.settings.dialect_options(),
+        );
+        let matching_hunk = diff.hunks.into_iter().find(|h| match h {
+            crate::git::DiffHunk::Added { new_block_idx, .. }
+            | crate::git::DiffHunk::Modified { new_block_idx, .. } => *new_block_idx == block_idx,
+            _ => false,
+        });
+        let Some(hunk) = matching_hunk else {
+            self.accept_live_block_change(block_idx, cx);
+            return;
+        };
+        let updated = crate::git::revert_diff_hunk(&base_md, &current_md, &hunk);
+        self.apply_programmatic_tab_edit(
+            tab_idx,
+            updated,
+            "Reverted live agent block",
+            window,
+            cx,
+        );
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            tab.block_changes.remove(&block_idx);
+            tab.changed_block_indices.retain(|&i| i != block_idx);
+            if tab.block_changes.is_empty() {
+                tab.last_accepted_content = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_programmatic_tab_edit(
+        &mut self,
+        tab_idx: usize,
+        new_content: String,
+        status_msg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opts = self.settings.dialect_options();
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        tab.update_content_and_reparse_with_options(new_content.clone(), opts);
+        tab.sync_editor_value(window, cx);
+        if let Some(path) = tab.path.clone()
+            && self.auto_save
+            && std::fs::write(&path, &new_content).is_ok()
+        {
+            tab.mark_saved();
+        }
+        self.queue_diagrams_for_active_tab(cx);
+        self.schedule_writing_check_for_active_tab(250, cx);
+        self.refresh_vault_and_backlinks(cx);
+        self.set_status(status_msg, cx);
     }
 
     pub fn accept_disk_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3440,7 +3830,7 @@ impl VmdApp {
 
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let (vault_index, okf_bundle, okf_entries, backlinks, unlinked, tags) = bg
+            let (vault_index, okf_bundle, okf_entries, backlinks, unlinked, tags, git_info) = bg
                 .spawn(async move {
                     let index = VaultIndex::build(&root);
                     let okf = if okf_enabled {
@@ -3461,7 +3851,8 @@ impl VmdApp {
                         .map(|target| collect_unlinked_mentions(&root, target))
                         .unwrap_or_default();
                     let tags = collect_vault_tags(&root);
-                    (index, okf, okf_entries, links, mentions, tags)
+                    let git_info = crate::git::query_workspace_git_info(&root);
+                    (index, okf, okf_entries, links, mentions, tags, git_info)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -3475,6 +3866,7 @@ impl VmdApp {
                 this.active_backlinks = backlinks;
                 this.active_unlinked_mentions = unlinked;
                 this.vault_tags = tags;
+                this.git_info = git_info;
                 cx.notify();
             });
         })
@@ -3819,6 +4211,7 @@ impl VmdApp {
     pub fn toggle_graph_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.graph_open = !self.graph_open;
         if self.graph_open {
+            self.diff_view_open = false;
             self.settings_open = false;
             if self.graph_filter_input.is_none() {
                 let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter notes…"));
@@ -4225,6 +4618,7 @@ impl VmdApp {
             PaletteActionKind::ExportPdf => self.export_active_tab_pdf(window, cx),
             PaletteActionKind::CopyRichHtml => self.copy_active_tab_rich_html(cx),
             PaletteActionKind::PrintDocument => self.print_active_tab(cx),
+            PaletteActionKind::ToggleDiffView => self.toggle_diff_view(window, cx),
             PaletteActionKind::ToggleWritingSquigglies => self.toggle_writing_squigglies(window, cx),
             PaletteActionKind::ToggleWritingPopover => self.toggle_writing_popover(window, cx),
             PaletteActionKind::ToggleSpellCheck => {
@@ -4456,6 +4850,7 @@ impl VmdApp {
                 if this.auto_save && this.autosave_generation == generation {
                     let saved = this.flush_autosave_sync();
                     if saved > 0 {
+                        this.refresh_git_info_async(cx);
                         this.status_message = Some("Auto-saved".to_string());
                         cx.notify();
                     }
@@ -4742,6 +5137,29 @@ impl VmdApp {
         }
     }
 
+    /// Lightweight off-thread refresh of Git branch & working-tree status badges
+    /// (called after manual saves and auto-saves without re-indexing the full vault).
+    pub fn refresh_git_info_async(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.explorer.root.clone().or_else(|| {
+            self.active_tab()
+                .and_then(|t| t.path.as_ref())
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        }) else {
+            return;
+        };
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let git_info = bg
+                .spawn(async move { crate::git::query_workspace_git_info(&root) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.git_info = git_info;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn save_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab_idx) = self.active_tab_index {
             self.save_tab_at(tab_idx, window, cx);
@@ -4761,6 +5179,7 @@ impl VmdApp {
                     if let Some(tab) = self.tabs.get_mut(tab_idx) {
                         tab.mark_saved();
                     }
+                    self.refresh_git_info_async(cx);
                     self.set_status("Saved", cx);
                 }
                 Err(err) => {
@@ -4806,6 +5225,7 @@ impl VmdApp {
                                 }
                                 this.persist_session_async(None, cx);
                                 this.explorer.refresh();
+                                this.refresh_git_info_async(cx);
                                 this.set_status("Saved", cx);
                             }
                             Err(err) => {
@@ -6507,6 +6927,15 @@ impl VmdApp {
         self.copy_active_tab_rich_html(cx);
     }
 
+    fn on_toggle_diff_view(
+        &mut self,
+        _: &ToggleDiffViewAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_diff_view(window, cx);
+    }
+
     fn on_apply_writing_fix(
         &mut self,
         action: &ApplyWritingFixAction,
@@ -6644,6 +7073,10 @@ impl VmdApp {
             self.settings_open = false;
             window.focus(&self.focus_handle, cx);
             cx.notify();
+            return;
+        }
+        if self.diff_view_open {
+            self.close_diff_view(window, cx);
             return;
         }
         if self.graph_open {
@@ -6807,6 +7240,9 @@ impl Render for VmdApp {
                     self, tab, &palette, viewport, window, cx,
                 )
                 .into_any_element()
+            } else if self.diff_view_open {
+                crate::ui::diff::render_diff_surface(self, tab, &palette, viewport, window, cx)
+                    .into_any_element()
             } else {
                 match tab.mode {
                 ViewMode::View => {
@@ -7330,6 +7766,7 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_export_html))
             .on_action(cx.listener(Self::on_export_pdf))
             .on_action(cx.listener(Self::on_copy_rich_html))
+            .on_action(cx.listener(Self::on_toggle_diff_view))
             .on_action(cx.listener(Self::on_apply_writing_fix))
             .on_action(cx.listener(Self::on_learn_writing_word))
             .on_action(cx.listener(Self::on_ignore_writing_word))
@@ -7504,6 +7941,8 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-p", ExportPdfAction, None),
         KeyBinding::new("ctrl-alt-c", CopyRichHtmlAction, None),
         KeyBinding::new("cmd-alt-c", CopyRichHtmlAction, None),
+        KeyBinding::new("ctrl-alt-d", ToggleDiffViewAction, None),
+        KeyBinding::new("cmd-alt-d", ToggleDiffViewAction, None),
         KeyBinding::new("ctrl-/", ToggleShortcutsHelpAction, None),
         KeyBinding::new("cmd-/", ToggleShortcutsHelpAction, None),
         KeyBinding::new("shift-f1", ToggleShortcutsHelpAction, None),
