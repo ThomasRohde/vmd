@@ -42,7 +42,9 @@ use crate::updater::{
 use crate::ui::graph::{
     GraphScope, VaultGraphLayout, build_vault_graph_layout, render_graph_surface,
 };
-use crate::ui::overlays::{render_shortcuts_help_modal, render_theme_picker_popover};
+use crate::ui::overlays::{
+    render_shortcuts_help_modal, render_theme_picker_popover, render_zen_hud,
+};
 use crate::ui::palette::{PaletteActionKind, PaletteMode, build_palette_items, render_palette_modal};
 use crate::ui::settings::render_settings_surface;
 use crate::ui::sidebar::{
@@ -70,6 +72,7 @@ actions!(
         ModeView,
         ModeSplit,
         ModeEdit,
+        ToggleZenModeAction,
         ToggleSidebar,
         OpenFileAction,
         OpenFolderAction,
@@ -305,6 +308,9 @@ pub struct VmdApp {
 
     // Sidecar Runtime State
     pub dark_mode: bool,
+    pub zen_mode: bool,
+    zen_entered_fullscreen: bool,
+    zen_prev_sidebar_open: bool,
     pub theme_picker_open: bool,
     pub shortcuts_help_open: bool,
     pub auto_save: bool,
@@ -456,6 +462,9 @@ impl VmdApp {
             _update_scheduler_task: None,
             explorer_context_menu_enabled: false,
             dark_mode: effective_dark,
+            zen_mode: false,
+            zen_entered_fullscreen: false,
+            zen_prev_sidebar_open: false,
             theme_picker_open: false,
             shortcuts_help_open: false,
             auto_save,
@@ -573,6 +582,10 @@ impl VmdApp {
 
         if app.sidebar_open && app.sidebar_tab == SidebarTab::Search {
             app.ensure_workspace_search_input(window, cx);
+        }
+
+        if gui_opts.zen_mode == Some(true) {
+            app.enter_zen_mode(window, cx);
         }
 
         // Background-index Vault, OKF bundle metadata, backlinks, and LSP completions on startup
@@ -1017,6 +1030,7 @@ impl VmdApp {
                 open_settings,
                 follow_agent,
                 always_on_top,
+                zen_mode,
                 focus,
             } => {
                 crate::tray::restore_or_focus_window(focus);
@@ -1071,6 +1085,14 @@ impl VmdApp {
 
                 if open_settings && !self.settings_open {
                     self.toggle_settings(window, cx);
+                }
+
+                if let Some(zen) = zen_mode {
+                    if zen {
+                        self.enter_zen_mode(window, cx);
+                    } else {
+                        self.exit_zen_mode(window, cx);
+                    }
                 }
 
                 if section.is_some() || line.is_some() {
@@ -2185,6 +2207,65 @@ impl VmdApp {
             },
             cx,
         );
+    }
+
+    pub fn enter_zen_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zen_mode {
+            return;
+        }
+        self.zen_prev_sidebar_open = self.sidebar_open;
+        self.sidebar_open = false;
+        self.settings_open = false;
+        self.graph_open = false;
+        self.theme_picker_open = false;
+        self.shortcuts_help_open = false;
+        self.tab_context_menu = None;
+        self.explorer_context_menu = None;
+        self.zen_mode = true;
+
+        if !window.is_fullscreen() {
+            window.toggle_fullscreen();
+            self.zen_entered_fullscreen = true;
+        } else {
+            self.zen_entered_fullscreen = false;
+        }
+
+        // Keep keyboard focus in the editor if editing, otherwise focus workspace so shortcuts work immediately.
+        let active_editor = self
+            .active_tab()
+            .filter(|t| matches!(t.mode, ViewMode::Edit | ViewMode::Split))
+            .and_then(|t| t.editor.clone());
+        if let Some(editor) = active_editor {
+            editor.update(cx, |state, cx| state.focus(window, cx));
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+
+        self.set_status("Distraction-Free Full Screen (F11 or Esc to exit)", cx);
+    }
+
+    pub fn exit_zen_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.zen_mode {
+            return;
+        }
+        self.zen_mode = false;
+        self.sidebar_open = self.zen_prev_sidebar_open;
+        if self.sidebar_open {
+            self.ensure_explorer_loaded();
+        }
+        if self.zen_entered_fullscreen && window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        self.zen_entered_fullscreen = false;
+        self.set_status("Exited Full Screen", cx);
+    }
+
+    pub fn toggle_zen_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zen_mode {
+            self.exit_zen_mode(window, cx);
+        } else {
+            self.enter_zen_mode(window, cx);
+        }
     }
 
     pub fn jump_external_change(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -3558,6 +3639,7 @@ impl VmdApp {
                 self.scroll_viewer_to_block(block_idx, cx);
             }
             PaletteActionKind::SetMode(m) => self.set_view_mode(m, window, cx),
+            PaletteActionKind::ToggleZenMode => self.toggle_zen_mode(window, cx),
             PaletteActionKind::ToggleFollowAgent => self.toggle_follow_agent(window, cx),
             PaletteActionKind::ToggleAlwaysOnTop => self.toggle_always_on_top(window, cx),
             PaletteActionKind::ToggleTheme => self.toggle_theme(window, cx),
@@ -4034,6 +4116,9 @@ impl VmdApp {
     }
 
     pub fn minimize_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zen_mode {
+            self.exit_zen_mode(window, cx);
+        }
         self.flush_autosave_sync();
         self.persist_session_async(Some(window), cx);
         if !crate::tray::minimize_to_tray() {
@@ -4477,7 +4562,11 @@ impl VmdApp {
             open_tabs,
             active_tab_index,
             workspace_root: self.explorer.root.clone(),
-            sidebar_open: self.sidebar_open,
+            sidebar_open: if self.zen_mode {
+                self.zen_prev_sidebar_open
+            } else {
+                self.sidebar_open
+            },
             sidebar_tab: match self.sidebar_tab {
                 SidebarTab::Explorer => SavedSidebarTab::Explorer,
                 SidebarTab::Outline => SavedSidebarTab::Outline,
@@ -5022,6 +5111,15 @@ impl VmdApp {
         self.toggle_always_on_top(window, cx);
     }
 
+    fn on_toggle_zen_mode(
+        &mut self,
+        _: &ToggleZenModeAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_zen_mode(window, cx);
+    }
+
     fn on_next_change(
         &mut self,
         _: &NextExternalChange,
@@ -5130,6 +5228,10 @@ impl VmdApp {
             self.graph_open = false;
             window.focus(&self.focus_handle, cx);
             cx.notify();
+            return;
+        }
+        if self.zen_mode {
+            self.exit_zen_mode(window, cx);
             return;
         }
         if self.settings.esc_minimizes_to_tray {
@@ -5247,7 +5349,8 @@ impl Render for VmdApp {
             && self.active_tab().is_some_and(|t| t.disk_conflict);
         let show_create_note =
             !self.settings_open && !self.graph_open && self.pending_create_note.is_some();
-        let show_breadcrumbs = !self.settings_open
+        let show_breadcrumbs = !self.zen_mode
+            && !self.settings_open
             && !self.graph_open
             && self.settings.show_breadcrumbs
             && self.active_tab().is_some();
@@ -5270,28 +5373,56 @@ impl Render for VmdApp {
                 ViewMode::Edit => {
                     if let Some(editor) = &tab.editor {
                         let app_weak = cx.entity().downgrade();
-                        div()
-                            .key_context("VmdEditor")
-                            .size_full()
-                            .bg(palette.editor_bg)
-                            .child(
-                                Editor::new(editor)
-                                    .bordered(false)
-                                    .appearance(false)
-                                    .h_full()
-                                    .w_full()
-                                    .on_paste(move |clip, window, cx| {
-                                        if clip.text().is_some_and(|t| !t.is_empty()) {
-                                            return false;
-                                        }
-                                        app_weak
-                                            .update(cx, |this, cx| {
-                                                this.try_paste_clipboard_image(window, cx)
-                                            })
-                                            .unwrap_or(false)
-                                    }),
-                            )
-                            .into_any_element()
+                        let editor_widget = Editor::new(editor)
+                            .bordered(false)
+                            .appearance(false)
+                            .h_full()
+                            .w_full()
+                            .on_paste(move |clip, window, cx| {
+                                if clip.text().is_some_and(|t| !t.is_empty()) {
+                                    return false;
+                                }
+                                app_weak
+                                    .update(cx, |this, cx| {
+                                        this.try_paste_clipboard_image(window, cx)
+                                    })
+                                    .unwrap_or(false)
+                            });
+                        if self.zen_mode && self.settings.zen_center_editor {
+                            let col_w = (self.settings.reader_max_width.max(760) + 120) as f32;
+                            div()
+                                .key_context("VmdEditor")
+                                .size_full()
+                                .bg(palette.editor_bg)
+                                .flex()
+                                .justify_center()
+                                .px(px(36.))
+                                .pt(px(44.))
+                                .pb(px(32.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(col_w))
+                                        .h_full()
+                                        .child(editor_widget),
+                                )
+                                .into_any_element()
+                        } else if self.zen_mode {
+                            div()
+                                .key_context("VmdEditor")
+                                .size_full()
+                                .bg(palette.editor_bg)
+                                .pt(px(32.))
+                                .child(editor_widget)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .key_context("VmdEditor")
+                                .size_full()
+                                .bg(palette.editor_bg)
+                                .child(editor_widget)
+                                .into_any_element()
+                        }
                     } else {
                         div().size_full().bg(palette.editor_bg).into_any_element()
                     }
@@ -5327,7 +5458,7 @@ impl Render for VmdApp {
                     let viewer_el =
                         render_markdown_viewer(self, tab, &palette, window, cx).into_any_element();
 
-                    h_resizable("vmd-split-pane")
+                    let split = h_resizable("vmd-split-pane")
                         .child(
                             resizable_panel()
                                 .size_range(px(260.)..px(2400.))
@@ -5337,8 +5468,17 @@ impl Render for VmdApp {
                             resizable_panel()
                                 .size_range(px(260.)..px(2400.))
                                 .child(viewer_el),
-                        )
-                        .into_any_element()
+                        );
+                    if self.zen_mode {
+                        div()
+                            .size_full()
+                            .bg(palette.editor_bg)
+                            .pt(px(24.))
+                            .child(split)
+                            .into_any_element()
+                    } else {
+                        split.into_any_element()
+                    }
                 }
             }
         } else {
@@ -5351,7 +5491,9 @@ impl Render for VmdApp {
             .flex_col()
             .overflow_hidden()
             .bg(palette.editor_bg)
-            .child(render_tab_bar(self, &palette, cx))
+            .when(!self.zen_mode, |el| {
+                el.child(render_tab_bar(self, &palette, cx))
+            })
             .when(show_breadcrumbs, |el| {
                 el.child(render_breadcrumb_bar(self, &palette, cx))
             })
@@ -5609,6 +5751,23 @@ impl Render for VmdApp {
                             )
                             .child(
                                 div()
+                                    .id("titlebar-toggle-zen")
+                                    .p(px(4.))
+                                    .rounded(px(4.))
+                                    .text_color(palette.fg_muted)
+                                    .cursor_pointer()
+                                    .tooltip(tip_action(
+                                        "Distraction-Free Full Screen (View & Edit)",
+                                        ToggleZenModeAction,
+                                    ))
+                                    .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_zen_mode(window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::Maximize).size(px(13.))),
+                            )
+                            .child(
+                                div()
                                     .id("titlebar-minimize-tray")
                                     .p(px(4.))
                                     .rounded(px(4.))
@@ -5639,6 +5798,7 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_mode_view))
             .on_action(cx.listener(Self::on_mode_split))
             .on_action(cx.listener(Self::on_mode_edit))
+            .on_action(cx.listener(Self::on_toggle_zen_mode))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_open_file))
             .on_action(cx.listener(Self::on_open_folder))
@@ -5696,21 +5856,25 @@ impl Render for VmdApp {
             .flex_col()
             .bg(palette.editor_bg)
             .text_color(palette.fg)
-            .child(title_bar)
+            .when(!self.zen_mode, |el| el.child(title_bar))
             .child(
                 div()
                     .flex_1()
                     .w_full()
                     .flex()
                     .overflow_hidden()
-                    .child(render_activity_bar(self, &palette, cx))
+                    .when(!self.zen_mode, |el| {
+                        el.child(render_activity_bar(self, &palette, cx))
+                    })
                     .child(div().flex_1().h_full().overflow_hidden().child(body)),
             )
             .children(
-                self.settings
-                    .show_status_bar
+                (!self.zen_mode && self.settings.show_status_bar)
                     .then(|| render_status_bar(self, &palette, cx)),
             )
+            .when(self.zen_mode, |el| {
+                el.child(render_zen_hud(self, &palette, cx))
+            })
             .when(self.theme_picker_open, |el| {
                 el.child(render_theme_picker_popover(self, &palette, cx))
             })
@@ -5741,6 +5905,9 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-1", ModeView, None),
         KeyBinding::new("ctrl-2", ModeSplit, None),
         KeyBinding::new("ctrl-3", ModeEdit, None),
+        KeyBinding::new("f11", ToggleZenModeAction, None),
+        KeyBinding::new("ctrl-alt-z", ToggleZenModeAction, None),
+        KeyBinding::new("cmd-alt-z", ToggleZenModeAction, None),
         KeyBinding::new("ctrl-b", ToggleSidebar, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-o", OpenFileAction, None),

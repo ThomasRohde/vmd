@@ -28,7 +28,9 @@ sources:
 
 Running `vmd mcp` serves a zero-dependency JSON-RPC 2.0 Model Context Protocol server over stdin/stdout directly from the single VMD executable[^mcp-rs].
 
-## Windows Pipe Hardening
+## Windows Pipe Hardening & Direct Executable Dispatch
+
+`vmd mcp-config` points `command` directly at `<VMD>\vmd.exe` rather than the `<VMD>\bin\vmd.exe` console wrapper: `vmd.exe` dispatches `mcp` before touching GPUI (zero GUI window, zero console flash, and no double-process launcher hop)[^mcp-rs].
 
 On startup, `disable_stdio_handle_inheritance()` clears `HANDLE_FLAG_INHERIT` on `STD_INPUT_HANDLE`, `STD_OUTPUT_HANDLE`, and `STD_ERROR_HANDLE` so detached GUI processes spawned by `vmd_present` never inherit the MCP host's stdio pipes or block EOF after `vmd mcp` exits[^mcp-rs].
 

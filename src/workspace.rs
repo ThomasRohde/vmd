@@ -93,6 +93,8 @@ pub fn mutate_section(
     };
 
     let nl = detect_newline(content);
+    let had_trailing_nl = content.ends_with('\n');
+    let has_bom = content.starts_with('\u{feff}');
     let target = &doc.headings[matched_idx];
     let sec_start = target.source_range.start.min(content.len());
     let heading_line_end = content[sec_start..]
@@ -120,6 +122,9 @@ pub fn mutate_section(
                 out.push_str(&clean);
             } else {
                 out.push_str(&content[..heading_line_end]);
+                if !content[..heading_line_end].ends_with('\n') {
+                    out.push_str(nl);
+                }
                 out.push_str(nl);
                 if !clean.is_empty() {
                     out.push_str(&clean);
@@ -129,7 +134,7 @@ pub fn mutate_section(
                 out.push_str(nl);
                 out.push_str(nl);
                 out.push_str(content[sec_end..].trim_start_matches(['\r', '\n']));
-            } else {
+            } else if had_trailing_nl {
                 out.push_str(nl);
             }
             (out, "replace")
@@ -149,7 +154,7 @@ pub fn mutate_section(
                 out.push_str(nl);
                 out.push_str(nl);
                 out.push_str(content[sec_end..].trim_start_matches(['\r', '\n']));
-            } else {
+            } else if had_trailing_nl {
                 out.push_str(nl);
             }
             (out, "append")
@@ -159,6 +164,9 @@ pub fn mutate_section(
             let body_rest = content[heading_line_end..sec_end].trim_matches(['\r', '\n']);
             let mut out = String::with_capacity(content.len() + clean.len() + 8);
             out.push_str(&content[..heading_line_end]);
+            if !content[..heading_line_end].ends_with('\n') {
+                out.push_str(nl);
+            }
             if !clean.is_empty() {
                 out.push_str(nl);
                 out.push_str(&clean);
@@ -172,7 +180,7 @@ pub fn mutate_section(
                 out.push_str(nl);
                 out.push_str(nl);
                 out.push_str(content[sec_end..].trim_start_matches(['\r', '\n']));
-            } else {
+            } else if had_trailing_nl {
                 out.push_str(nl);
             }
             (out, "prepend")
@@ -192,22 +200,26 @@ pub fn mutate_section(
                 out.push_str(nl);
                 out.push_str(nl);
                 out.push_str(content[sec_end..].trim_start_matches(['\r', '\n']));
-            } else {
+            } else if had_trailing_nl {
                 out.push_str(nl);
             }
             (out, "insert_after")
         }
         SectionWriteOp::Delete => {
-            let before = content[..sec_start].trim_end_matches(['\r', '\n']);
+            let before_raw = content[..sec_start].trim_end_matches(['\r', '\n']);
+            let before_no_bom = before_raw.strip_prefix('\u{feff}').unwrap_or(before_raw);
             let after = content[sec_end..].trim_start_matches(['\r', '\n']);
             let mut out = String::with_capacity(content.len());
-            if !before.is_empty() {
-                out.push_str(before);
+            if has_bom {
+                out.push('\u{feff}');
+            }
+            if !before_no_bom.is_empty() {
+                out.push_str(before_no_bom);
                 if !after.is_empty() {
                     out.push_str(nl);
                     out.push_str(nl);
                     out.push_str(after);
-                } else {
+                } else if had_trailing_nl {
                     out.push_str(nl);
                 }
             } else if !after.is_empty() {
@@ -392,6 +404,8 @@ pub fn mutate_frontmatter(
     deletes: &[String],
 ) -> (String, Vec<(String, String)>) {
     let nl = detect_newline(content);
+    let has_bom = content.starts_with('\u{feff}');
+    let had_trailing_nl = content.ends_with('\n');
     let (mut entries, body_rest) = split_frontmatter_entries(content);
 
     for del in deletes {
@@ -440,12 +454,24 @@ pub fn mutate_frontmatter(
         .map(|e| (e.key.clone(), e.display_value.clone()))
         .collect();
 
+    let clean_body_no_bom = body_rest
+        .strip_prefix('\u{feff}')
+        .unwrap_or(body_rest)
+        .trim_start_matches(['\r', '\n']);
+
     if entries.is_empty() {
-        let trimmed_body = body_rest.trim_start_matches(['\r', '\n']).to_string();
-        return (trimmed_body, summary);
+        let mut out = String::with_capacity(clean_body_no_bom.len() + 3);
+        if has_bom {
+            out.push('\u{feff}');
+        }
+        out.push_str(clean_body_no_bom);
+        return (out, summary);
     }
 
     let mut out = String::new();
+    if has_bom {
+        out.push('\u{feff}');
+    }
     out.push_str("---");
     out.push_str(nl);
     for entry in &entries {
@@ -455,11 +481,12 @@ pub fn mutate_frontmatter(
         }
     }
     out.push_str("---");
-    out.push_str(nl);
-    let clean_body = body_rest.trim_start_matches(['\r', '\n']);
-    if !clean_body.is_empty() {
+    if !clean_body_no_bom.is_empty() {
         out.push_str(nl);
-        out.push_str(clean_body);
+        out.push_str(nl);
+        out.push_str(clean_body_no_bom);
+    } else if had_trailing_nl || content.is_empty() {
+        out.push_str(nl);
     }
     (out, summary)
 }
@@ -499,12 +526,10 @@ fn split_frontmatter_entries(content: &str) -> (Vec<RawFrontmatterEntry>, &str) 
     };
 
     let mut offset = 0usize;
-    let mut line_num = 1usize; // Line 1 is the opening `---`
     let mut entries: Vec<RawFrontmatterEntry> = Vec::new();
     let mut current_inline_val = String::new();
 
-    for line in after_open.split_inclusive('\n') {
-        line_num += 1;
+    for (line_num, line) in (2usize..).zip(after_open.split_inclusive('\n')) {
         let line_no_nl = line.trim_end_matches(['\r', '\n']);
         offset += line.len();
         if line_no_nl == "---" || line_no_nl == "..." {
@@ -677,6 +702,7 @@ pub fn add_task_to_content(
     under_heading: Option<&str>,
 ) -> Result<String, String> {
     let nl = detect_newline(content);
+    let had_trailing_nl = content.is_empty() || content.ends_with('\n');
     let clean_task = format!("- [ ] {}", task_text.trim());
 
     if let Some(heading_query) = under_heading {
@@ -709,7 +735,7 @@ pub fn add_task_to_content(
             out.push_str(nl);
             out.push_str(nl);
             out.push_str(content[sec_end..].trim_start_matches(['\r', '\n']));
-        } else {
+        } else if had_trailing_nl {
             out.push_str(nl);
         }
         Ok(out)
@@ -724,24 +750,281 @@ pub fn add_task_to_content(
             }
         }
         out.push_str(&clean_task);
-        out.push_str(nl);
+        if had_trailing_nl {
+            out.push_str(nl);
+        }
         Ok(out)
     }
 }
 
+/// Returns `true` if `name` is an always-ignored directory name (dot-folders and build/vendor outputs).
+pub fn is_always_ignored_dir_name(name: &str) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "bin"
+            | "obj"
+            | "target"
+            | "node_modules"
+            | "dist"
+            | "build"
+            | "out"
+            | "__pycache__"
+            | "vendor"
+    )
+}
+
+#[derive(Debug, Clone)]
+struct GitIgnoreRule {
+    base_dir: PathBuf,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    pattern: String,
+}
+
+fn parse_gitignore_file(base_dir: &Path, path: &Path) -> Vec<GitIgnoreRule> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut rules = Vec::new();
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches(['\r', ' ', '\t']);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (negated, rest) = if let Some(stripped) = line.strip_prefix('!') {
+            (true, stripped)
+        } else {
+            (false, line)
+        };
+        let rest = rest.strip_prefix("\\#").or_else(|| rest.strip_prefix("\\!")).unwrap_or(rest);
+        if rest.is_empty() {
+            continue;
+        }
+        let dir_only = rest.ends_with('/');
+        let without_trailing = rest.trim_end_matches('/');
+        if without_trailing.is_empty() {
+            continue;
+        }
+        let (anchored, pat) = if let Some(stripped) = without_trailing.strip_prefix('/') {
+            (true, stripped)
+        } else {
+            (without_trailing.contains('/'), without_trailing)
+        };
+        rules.push(GitIgnoreRule {
+            base_dir: base_dir.to_path_buf(),
+            negated,
+            dir_only,
+            anchored,
+            pattern: pat.to_string(),
+        });
+    }
+    rules
+}
+
+fn glob_match_segment(pat: &[char], text: &[char]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < pat.len() && pat[pi] == '?' {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == '[' {
+            if let Some((matched, next_pi)) = match_char_class(pat, pi, text[ti])
+                && matched
+            {
+                pi = next_pi;
+                ti += 1;
+                continue;
+            }
+            if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        } else if pi < pat.len() && chars_eq(pat[pi], text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+fn chars_eq(a: char, b: char) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
+
+fn match_char_class(pat: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
+    let mut i = start + 1;
+    if i >= pat.len() {
+        return None;
+    }
+    let invert = pat[i] == '!' || pat[i] == '^';
+    if invert {
+        i += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while i < pat.len() {
+        if pat[i] == ']' && !first {
+            return Some((if invert { !matched } else { matched }, i + 1));
+        }
+        first = false;
+        if i + 2 < pat.len() && pat[i + 1] == '-' && pat[i + 2] != ']' {
+            let lo = pat[i];
+            let hi = pat[i + 2];
+            if (lo..=hi).contains(&ch)
+                || (cfg!(windows)
+                    && (lo.to_ascii_lowercase()..=hi.to_ascii_lowercase())
+                        .contains(&ch.to_ascii_lowercase()))
+            {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if chars_eq(pat[i], ch) {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn glob_match_path(pattern: &str, rel_slash: &str) -> bool {
+    let pat_parts: Vec<&str> = pattern.split('/').collect();
+    let path_parts: Vec<&str> = rel_slash.split('/').collect();
+    match_path_parts(&pat_parts, &path_parts)
+}
+
+fn match_path_parts(pat: &[&str], path: &[&str]) -> bool {
+    if pat.is_empty() {
+        return path.is_empty();
+    }
+    if pat[0] == "**" {
+        if match_path_parts(&pat[1..], path) {
+            return true;
+        }
+        if !path.is_empty() {
+            return match_path_parts(pat, &path[1..]);
+        }
+        return false;
+    }
+    if path.is_empty() {
+        return false;
+    }
+    let p_chars: Vec<char> = pat[0].chars().collect();
+    let t_chars: Vec<char> = path[0].chars().collect();
+    if glob_match_segment(&p_chars, &t_chars) {
+        match_path_parts(&pat[1..], &path[1..])
+    } else {
+        false
+    }
+}
+
+fn is_ignored_by_gitignore(path: &Path, is_dir: bool, rules: &[GitIgnoreRule]) -> bool {
+    let mut ignored = false;
+    for rule in rules {
+        if rule.dir_only && !is_dir {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(&rule.base_dir) else {
+            continue;
+        };
+        let rel_slash = rel.to_string_lossy().replace('\\', "/");
+        if rel_slash.is_empty() {
+            continue;
+        }
+        let matched = if rule.anchored {
+            glob_match_path(&rule.pattern, &rel_slash)
+        } else if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+            let p_chars: Vec<char> = rule.pattern.chars().collect();
+            let t_chars: Vec<char> = file_name.chars().collect();
+            glob_match_segment(&p_chars, &t_chars)
+        } else {
+            false
+        };
+        if matched {
+            ignored = !rule.negated;
+        }
+    }
+    ignored
+}
+
+fn load_ancestor_gitignore_rules(root: &Path) -> Vec<GitIgnoreRule> {
+    let abs = normalize_path(root);
+    let mut ancestors = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(parent) = cur.parent() {
+        ancestors.push(parent.to_path_buf());
+        if parent.join(".git").exists() {
+            break;
+        }
+        cur = parent;
+    }
+    ancestors.reverse();
+    let mut rules = Vec::new();
+    for dir in ancestors {
+        let gi = dir.join(".gitignore");
+        if gi.is_file() {
+            rules.extend(parse_gitignore_file(&dir, &gi));
+        }
+    }
+    rules
+}
+
+/// Shared workspace Markdown file walker used by every directory command
+/// (`context`, `search`, `graph`, `tasks`, `validate`, `backlinks`, `rename`, `okf`).
+///
+/// Honors `.gitignore` files (ancestor up to `.git`, root, and nested subdirectories),
+/// skips dot-folders (`.git`, `.vs`, `.agents`, etc.), and skips standard build/vendor
+/// directories (`bin`, `obj`, `target`, `node_modules`, `dist`, `build`, `out`, `__pycache__`, `vendor`).
 pub fn collect_workspace_markdown_files(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if root.is_file() {
         out.push(root.to_path_buf());
         return out;
     }
-    walk_md_dir(root, &mut out);
+    let norm_root = normalize_path(root);
+    let mut rules = load_ancestor_gitignore_rules(&norm_root);
+    walk_md_dir(&norm_root, &mut rules, &mut out);
     out.sort();
     out
 }
 
-fn walk_md_dir(dir: &Path, out: &mut Vec<PathBuf>) {
+fn walk_md_dir(dir: &Path, rules: &mut Vec<GitIgnoreRule>, out: &mut Vec<PathBuf>) {
+    let saved_len = rules.len();
+    let local_gi = dir.join(".gitignore");
+    if local_gi.is_file() {
+        rules.extend(parse_gitignore_file(dir, &local_gi));
+    }
+
     let Ok(entries) = std::fs::read_dir(dir) else {
+        rules.truncate(saved_len);
         return;
     };
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
@@ -750,16 +1033,15 @@ fn walk_md_dir(dir: &Path, out: &mut Vec<PathBuf>) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with('.')
-            || matches!(
-                name,
-                "target" | "node_modules" | "dist" | "build" | ".git" | "__pycache__" | "vendor"
-            )
-        {
+        let is_dir = path.is_dir();
+        if is_dir && is_always_ignored_dir_name(name) {
             continue;
         }
-        if path.is_dir() {
-            walk_md_dir(&path, out);
+        if is_ignored_by_gitignore(&path, is_dir, rules) {
+            continue;
+        }
+        if is_dir {
+            walk_md_dir(&path, rules, out);
         } else if path
             .extension()
             .and_then(|e| e.to_str())
@@ -773,6 +1055,7 @@ fn walk_md_dir(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+    rules.truncate(saved_len);
 }
 
 pub fn collect_tasks_across_target(target: &Path, todo_only: bool) -> Vec<WorkspaceTaskItem> {
@@ -798,14 +1081,32 @@ pub fn collect_tasks_across_target(target: &Path, todo_only: bool) -> Vec<Worksp
     all
 }
 
+/// Formats `path` consistently as a clean forward-slash path:
+/// - When `base` is provided and `path` lies inside `base`, returns the root-relative POSIX path
+///   (e.g. `external-plugins/Denon.Plugin.AppleTv/README.md`, with no `./` or `.\` prefix).
+/// - Otherwise returns a forward-slash normalized path with any leading `./` stripped.
 pub fn relative_display(path: &Path, base: Option<&Path>) -> String {
-    if let Some(b) = base
-        && let Ok(rel) = path.strip_prefix(b)
-        && !rel.as_os_str().is_empty()
-    {
-        return rel.to_string_lossy().replace('\\', "/");
+    if let Some(b) = base {
+        if let Ok(rel) = path.strip_prefix(b)
+            && !rel.as_os_str().is_empty()
+        {
+            return clean_display_slashes(&rel.to_string_lossy());
+        }
+        let norm_p = normalize_path(path);
+        let norm_b = normalize_path(b);
+        if let Ok(rel) = norm_p.strip_prefix(&norm_b)
+            && !rel.as_os_str().is_empty()
+        {
+            return clean_display_slashes(&rel.to_string_lossy());
+        }
     }
-    path.to_string_lossy().to_string()
+    clean_display_slashes(&path.to_string_lossy())
+}
+
+fn clean_display_slashes(raw: &str) -> String {
+    let forward = raw.replace('\\', "/");
+    let stripped = forward.strip_prefix("./").unwrap_or(&forward);
+    stripped.to_string()
 }
 
 // ============================================================================
@@ -815,6 +1116,7 @@ pub fn relative_display(path: &Path, base: Option<&Path>) -> String {
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchHit {
     pub file: String,
+    #[serde(skip)]
     pub abs_path: PathBuf,
     pub line: usize,
     pub breadcrumb: String,
@@ -1008,7 +1310,8 @@ pub fn build_markdown_graph(root: &Path) -> WorkspaceGraphReport {
     let mut path_to_rel: HashMap<PathBuf, String> = HashMap::new();
     let mut file_slugs: HashMap<PathBuf, HashSet<String>> = HashMap::new();
     let mut node_map: BTreeMap<String, GraphNode> = BTreeMap::new();
-    let mut raw_links_per_file: Vec<(String, PathBuf, Vec<(String, usize)>)> = Vec::new();
+    type RawFileLinks = (String, PathBuf, Vec<(String, usize)>);
+    let mut raw_links_per_file: Vec<RawFileLinks> = Vec::new();
 
     for file in &files {
         let norm = normalize_path(file);
@@ -1211,7 +1514,7 @@ pub fn build_markdown_graph(root: &Path) -> WorkspaceGraphReport {
     let broken_edges = edges.iter().filter(|e| e.broken).count();
 
     WorkspaceGraphReport {
-        root: norm_root.to_string_lossy().to_string(),
+        root: relative_display(&norm_root, None),
         nodes,
         edges,
         orphan_files,
@@ -1419,7 +1722,7 @@ pub fn build_context_pack(target: &Path, token_budget: usize) -> ContextPackRepo
     }
 
     ContextPackReport {
-        root: norm.to_string_lossy().to_string(),
+        root: relative_display(&norm, None),
         token_budget,
         pack_approx_tokens,
         total_repo_doc_tokens,
@@ -1564,5 +1867,109 @@ sources:
         assert!(updated.contains("status: draft\n"));
         assert!(updated.contains("generated:\n  by: machine:antigravity\n  at: 2026-12-06T12:11:00Z\n"));
         assert!(updated.contains("sources:\n  - id: main-rs\n"));
+    }
+
+    #[test]
+    fn shared_walker_respects_gitignore_dot_folders_and_build_outputs() {
+        let dir = std::env::temp_dir().join(format!("vmd_walker_rules_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::create_dir_all(dir.join("external-plugins").join("plugin-a")).unwrap();
+        std::fs::create_dir_all(dir.join("nested").join("secret")).unwrap();
+        std::fs::create_dir_all(dir.join("ignored_dir")).unwrap();
+        std::fs::create_dir_all(dir.join(".agents").join("skills")).unwrap();
+        std::fs::create_dir_all(dir.join(".vs")).unwrap();
+        std::fs::create_dir_all(dir.join("App").join("bin").join("Debug")).unwrap();
+        std::fs::create_dir_all(dir.join("App").join("obj").join("Release")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules").join("pkg")).unwrap();
+
+        std::fs::write(
+            dir.join(".gitignore"),
+            "# Build & generated docs\n[Bb]in/\n[Oo]bj/\n*.generated.md\n!keep.generated.md\nignored_dir/\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("nested").join(".gitignore"), "secret/\n").unwrap();
+
+        // Included Markdown files (6 total)
+        std::fs::write(dir.join("README.md"), "# Root\n\nSee [Guide](docs/guide.md).\n").unwrap();
+        std::fs::write(dir.join("TODO.md"), "# Tasks\n\n- [ ] Ship walker\n").unwrap();
+        std::fs::write(dir.join("docs").join("guide.md"), "# Guide\n\nWalker rules.\n").unwrap();
+        std::fs::write(
+            dir.join("external-plugins").join("plugin-a").join("CHANGELOG.md"),
+            "# Changelog\n\n## [1.0.0]\n\n### Added\n- Initial\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("keep.generated.md"), "# Kept\n\nNegated gitignore rule.\n").unwrap();
+        std::fs::write(dir.join("nested").join("visible.md"), "# Visible\n\nKept.\n").unwrap();
+
+        // Ignored files (must NOT be walked)
+        std::fs::write(dir.join("draft.generated.md"), "# Ignored wildcard\n").unwrap();
+        std::fs::write(dir.join("ignored_dir").join("notes.md"), "# Ignored dir\n").unwrap();
+        std::fs::write(dir.join("nested").join("secret").join("hidden.md"), "# Nested ignored\n")
+            .unwrap();
+        std::fs::write(dir.join(".agents").join("skills").join("SKILL.md"), "# Dot folder\n")
+            .unwrap();
+        std::fs::write(dir.join(".vs").join("notes.md"), "# Dot folder\n").unwrap();
+        std::fs::write(
+            dir.join("App").join("bin").join("Debug").join("README.md"),
+            "# Build output bin\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("App").join("obj").join("Release").join("NOTES.md"),
+            "# Build output obj\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("target").join("doc.md"), "# Rust target\n").unwrap();
+        std::fs::write(
+            dir.join("node_modules").join("pkg").join("README.md"),
+            "# Node modules\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("notes.txt"), "Not markdown\n").unwrap();
+
+        let walked: Vec<String> = collect_workspace_markdown_files(&dir)
+            .iter()
+            .map(|p| relative_display(p, Some(&dir)))
+            .collect();
+        let expected = vec![
+            "README.md".to_string(),
+            "TODO.md".to_string(),
+            "docs/guide.md".to_string(),
+            "external-plugins/plugin-a/CHANGELOG.md".to_string(),
+            "keep.generated.md".to_string(),
+            "nested/visible.md".to_string(),
+        ];
+        assert_eq!(walked, expected);
+
+        // All directory-scoped workspace analyzers agree on the exact same 6 files
+        let ctx = build_context_pack(&dir, 20_000);
+        let search = search_markdown(&dir, "walker", 50);
+        let graph = build_markdown_graph(&dir);
+        let tasks = collect_tasks_across_target(&dir, false);
+        let backlinks =
+            crate::dialects::obsidian::collect_backlinks(&dir, &dir.join("docs").join("guide.md"));
+
+        assert_eq!(ctx.total_markdown_files, 6);
+        assert_eq!(search.files_scanned, 6);
+        assert_eq!(graph.nodes.len(), 6);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].file, "TODO.md");
+        assert_eq!(backlinks.len(), 1);
+        assert_eq!(backlinks[0].source_rel, "README.md");
+
+        // No Windows backslashes or `./` prefixes leak into reported paths
+        assert!(!ctx.root.contains('\\'));
+        assert!(!graph.root.contains('\\'));
+        for doc in &ctx.documents {
+            assert!(!doc.file.contains('\\') && !doc.file.starts_with("./"));
+        }
+        for node in &graph.nodes {
+            assert!(!node.file.contains('\\') && !node.file.starts_with("./"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

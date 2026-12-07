@@ -168,6 +168,14 @@ const ALL_SETTINGS: &[SettingMeta] = &[
         title: "Show Status Bar",
         description: "Controls visibility of the bottom VS Code-style status bar.",
     },
+    SettingMeta {
+        id: "zen.centerEditor",
+        category: SettingsCategory::Appearance,
+        common: true,
+        prefix: "Zen Mode",
+        title: "Center Editor in Distraction-Free Full Screen",
+        description: "Centers the Markdown editor into a comfortable reading/writing column during Full-Screen (Zen) Mode (F11 / Ctrl+Alt+Z).",
+    },
     // Files & Auto-Save
     SettingMeta {
         id: "files.autoSave",
@@ -1141,6 +1149,21 @@ fn render_setting_row(
             )
             .into_any_element(),
             |s| s.show_status_bar = VmdSettings::default().show_status_bar,
+        ),
+        "zen.centerEditor" => (
+            s.zen_center_editor != d.zen_center_editor,
+            bool_toggle(
+                meta.id,
+                s.zen_center_editor,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| {
+                        s.zen_center_editor = !s.zen_center_editor;
+                    });
+                }),
+            )
+            .into_any_element(),
+            |s| s.zen_center_editor = VmdSettings::default().zen_center_editor,
         ),
         "files.autoSave" => (
             s.auto_save != d.auto_save,

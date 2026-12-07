@@ -74,6 +74,8 @@ pub enum IpcRequest {
         open_settings: bool,
         follow_agent: Option<bool>,
         always_on_top: Option<bool>,
+        #[serde(default)]
+        zen_mode: Option<bool>,
         focus: bool,
     },
     GetStatus,

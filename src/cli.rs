@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -14,8 +14,9 @@ use crate::state::{
 };
 use crate::workspace::{
     SectionWriteOp, add_task_to_content, approx_tokens, build_context_pack, build_markdown_graph,
-    collect_tasks_across_target, extract_file_tasks, mutate_frontmatter, mutate_section,
-    search_markdown, set_task_state_in_content,
+    collect_tasks_across_target, collect_workspace_markdown_files, extract_file_tasks,
+    mutate_frontmatter, mutate_section, relative_display, search_markdown,
+    set_task_state_in_content,
 };
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -31,6 +32,7 @@ pub struct GuiLaunchOptions {
     pub line: Option<usize>,
     pub follow_agent: Option<bool>,
     pub always_on_top: Option<bool>,
+    pub zen_mode: Option<bool>,
     pub no_restore: bool,
     pub open_settings: bool,
     pub new_window: bool,
@@ -137,6 +139,7 @@ pub fn handle_cli_args(args: &[String]) -> CliOutcome {
     let mut line = None;
     let mut follow_agent = None;
     let mut always_on_top = None;
+    let mut zen_mode = None;
     let mut no_restore = false;
     let mut open_settings = false;
     let mut new_window = false;
@@ -217,6 +220,9 @@ pub fn handle_cli_args(args: &[String]) -> CliOutcome {
             "--pin" | "--always-on-top" => {
                 always_on_top = Some(true);
             }
+            "--zen" | "--fullscreen" => {
+                zen_mode = Some(true);
+            }
             "--no-restore" | "--new" => {
                 no_restore = true;
             }
@@ -262,6 +268,7 @@ pub fn handle_cli_args(args: &[String]) -> CliOutcome {
         line,
         follow_agent,
         always_on_top,
+        zen_mode,
         no_restore,
         open_settings,
         new_window,
@@ -467,6 +474,7 @@ fn cmd_present(args: &[String]) -> i32 {
     });
     let follow_agent = has_flag(args, "--follow").then_some(true);
     let always_on_top = (has_flag(args, "--pin") || has_flag(args, "--always-on-top")).then_some(true);
+    let zen_mode = (has_flag(args, "--zen") || has_flag(args, "--fullscreen")).then_some(true);
     let focus = !has_flag(args, "--no-focus");
 
     let pos = positional_args(args, &["--section", "--line", "--mode"]);
@@ -495,6 +503,7 @@ fn cmd_present(args: &[String]) -> i32 {
         open_settings: false,
         follow_agent,
         always_on_top,
+        zen_mode,
         focus,
     };
 
@@ -726,7 +735,7 @@ fn cmd_review(args: &[String]) -> i32 {
 
 #[derive(Serialize)]
 struct InspectOutput {
-    source: String,
+    file: String,
     frontmatter: Option<Vec<(String, String)>>,
     stats: InspectStats,
     headings: Vec<HeadingEntry>,
@@ -819,7 +828,7 @@ fn cmd_inspect(args: &[String]) -> i32 {
     let doc = parse_markdown(&content);
     let output = build_inspect_output(
         path.as_ref()
-            .map(|p| p.to_string_lossy().to_string())
+            .map(|p| relative_display(p, None))
             .unwrap_or_else(|| "<stdin>".to_string()),
         &content,
         &doc,
@@ -831,7 +840,7 @@ fn cmd_inspect(args: &[String]) -> i32 {
             serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".to_string())
         );
     } else {
-        println!("Source:       {}", output.source);
+        println!("File:         {}", output.file);
         println!(
             "Stats:        {} lines, {} words, ~{} tokens, ~{} min read",
             output.stats.lines,
@@ -911,7 +920,7 @@ fn build_inspect_output(source: String, content: &str, doc: &MarkdownDocument) -
     };
 
     InspectOutput {
-        source,
+        file: source,
         frontmatter: doc.frontmatter.as_ref().map(|fm| fm.entries.clone()),
         stats,
         headings,
@@ -1208,7 +1217,7 @@ fn cmd_section(args: &[String]) -> i32 {
                             "Updated section `{}` ({}) in `{}` ({} lines, ~{} tokens).",
                             outcome.heading,
                             outcome.operation,
-                            path.display(),
+                            relative_display(&path, None),
                             outcome.new_lines_total,
                             outcome.approx_tokens_total
                         );
@@ -1384,17 +1393,17 @@ struct ValidateReport {
 pub fn validate_path_report(path: &Path, strict: bool) -> Result<serde_json::Value, String> {
     let mut targets: Vec<(String, Option<PathBuf>, String)> = Vec::new();
     if path.is_dir() {
-        let mut md_files = Vec::new();
-        collect_markdown_files(path, &mut md_files);
+        let md_files = collect_workspace_markdown_files(path);
         for f in md_files {
             if let Ok(c) = std::fs::read_to_string(&f) {
-                targets.push((f.to_string_lossy().to_string(), Some(f), c));
+                let label = relative_display(&f, Some(path));
+                targets.push((label, Some(f), c));
             }
         }
     } else {
         let c = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-        targets.push((path.to_string_lossy().to_string(), Some(path.to_path_buf()), c));
+        targets.push((relative_display(path, None), Some(path.to_path_buf()), c));
     }
 
     let mut issues = Vec::new();
@@ -1462,16 +1471,16 @@ fn cmd_validate(args: &[String]) -> i32 {
         } else {
             let p = PathBuf::from(item);
             if p.is_dir() {
-                let mut md_files = Vec::new();
-                collect_markdown_files(&p, &mut md_files);
+                let md_files = collect_workspace_markdown_files(&p);
                 for f in md_files {
                     if let Ok(c) = std::fs::read_to_string(&f) {
-                        targets.push((f.to_string_lossy().to_string(), Some(f), c));
+                        let label = relative_display(&f, Some(&p));
+                        targets.push((label, Some(f), c));
                     }
                 }
             } else {
                 match std::fs::read_to_string(&p) {
-                    Ok(c) => targets.push((p.to_string_lossy().to_string(), Some(p), c)),
+                    Ok(c) => targets.push((relative_display(&p, None), Some(p), c)),
                     Err(e) => {
                         eprintln!("error: failed to read `{}`: {e}", p.display());
                         return 1;
@@ -1728,16 +1737,34 @@ pub fn validate_document(
     let mut issues = Vec::new();
     let mut diagrams_checked = 0usize;
 
-    let mut slugs = HashSet::new();
-    for h in &doc.headings {
+    // Duplicate-heading rule:
+    // 1. Warn (`duplicate-heading`) only when two headings share the SAME parent section
+    //    (so Keep a Changelog's `### Added` / `### Fixed` under different `## [version]`
+    //    sections do not generate false-positive noise).
+    // 2. Also track total slug counts across the document so any link pointing to a
+    //    duplicated anchor (same-file or cross-file) warns as `ambiguous-anchor`.
+    let mut slug_counts: HashMap<String, usize> = HashMap::new();
+    let mut parent_stack: Vec<(u8, usize)> = Vec::new();
+    let mut seen_in_parent: HashSet<(Option<usize>, String)> = HashSet::new();
+    for (idx, h) in doc.headings.iter().enumerate() {
+        while parent_stack.last().is_some_and(|&(lvl, _)| lvl >= h.level) {
+            parent_stack.pop();
+        }
+        let parent_idx = parent_stack.last().map(|&(_, p_idx)| p_idx);
+        parent_stack.push((h.level, idx));
+
         let slug = heading_slug(&h.text);
-        if !slug.is_empty() && !slugs.insert(slug.clone()) {
+        if slug.is_empty() {
+            continue;
+        }
+        *slug_counts.entry(slug.clone()).or_insert(0) += 1;
+        if !seen_in_parent.insert((parent_idx, slug.clone())) {
             issues.push(ValidationIssue {
                 file: file_label.to_string(),
                 line: byte_offset_to_line(content, h.source_range.start),
                 severity: "warning",
                 code: "duplicate-heading",
-                message: format!("duplicate heading anchor `#{slug}`"),
+                message: format!("duplicate heading anchor `#{slug}` under the same parent section"),
             });
         }
     }
@@ -1819,14 +1846,30 @@ pub fn validate_document(
             }
             if let Some(anchor) = url.strip_prefix('#') {
                 let target_slug = heading_slug(anchor);
-                if !target_slug.is_empty() && !slugs.contains(&target_slug) {
-                    issues.push(ValidationIssue {
-                        file: file_label.to_string(),
-                        line: link.line,
-                        severity: "error",
-                        code: "broken-anchor",
-                        message: format!("anchor `#{anchor}` does not match any heading"),
-                    });
+                if !target_slug.is_empty() {
+                    match slug_counts.get(&target_slug).copied().unwrap_or(0) {
+                        0 => {
+                            issues.push(ValidationIssue {
+                                file: file_label.to_string(),
+                                line: link.line,
+                                severity: "error",
+                                code: "broken-anchor",
+                                message: format!("anchor `#{anchor}` does not match any heading"),
+                            });
+                        }
+                        n if n > 1 => {
+                            issues.push(ValidationIssue {
+                                file: file_label.to_string(),
+                                line: link.line,
+                                severity: "warning",
+                                code: "ambiguous-anchor",
+                                message: format!(
+                                    "anchor `#{anchor}` is ambiguous (matches {n} headings in this document)"
+                                ),
+                            });
+                        }
+                        _ => {}
+                    }
                 }
                 continue;
             }
@@ -1869,11 +1912,12 @@ pub fn validate_document(
                         && let Ok(target_src) = std::fs::read_to_string(&target_path)
                     {
                         let target_doc = parse_markdown(&target_src);
-                        let has_heading = target_doc
+                        let match_count = target_doc
                             .headings
                             .iter()
-                            .any(|h| heading_slug(&h.text) == target_slug);
-                        if !has_heading {
+                            .filter(|h| heading_slug(&h.text) == target_slug)
+                            .count();
+                        if match_count == 0 {
                             issues.push(ValidationIssue {
                                 file: file_label.to_string(),
                                 line: link.line,
@@ -1881,6 +1925,16 @@ pub fn validate_document(
                                 code: "broken-anchor",
                                 message: format!(
                                     "anchor `#{anchor}` not found in target `{clean}`"
+                                ),
+                            });
+                        } else if match_count > 1 {
+                            issues.push(ValidationIssue {
+                                file: file_label.to_string(),
+                                line: link.line,
+                                severity: "warning",
+                                code: "ambiguous-anchor",
+                                message: format!(
+                                    "anchor `#{anchor}` is ambiguous (matches {match_count} headings in target `{clean}`)"
                                 ),
                             });
                         }
@@ -2012,26 +2066,6 @@ fn collect_inline_math_spans(
                 }
             }
             _ => {}
-        }
-    }
-}
-
-fn collect_markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    const SKIP: &[&str] = &[".git", "target", "node_modules", "dist", "build", ".venv"];
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            if let Some(name) = p.file_name().and_then(|n| n.to_str())
-                && SKIP.contains(&name)
-            {
-                continue;
-            }
-            collect_markdown_files(&p, out);
-        } else if crate::state::explorer::is_markdown_path(&p) {
-            out.push(p);
         }
     }
 }
@@ -2291,6 +2325,11 @@ fn cmd_backlinks(args: &[String]) -> i32 {
         return 1;
     }
     let root = root_opt
+        .or_else(|| {
+            pos.get(1)
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+        })
         .map(|p| normalize_path(&p))
         .unwrap_or_else(|| {
             target_path
@@ -2299,22 +2338,35 @@ fn cmd_backlinks(args: &[String]) -> i32 {
                 .unwrap_or_else(|| PathBuf::from("."))
         });
 
+    let target_rel = relative_display(&target_path, Some(&root));
+    let root_display = relative_display(&root, None);
     let entries = crate::dialects::obsidian::collect_backlinks(&root, &target_path);
     if json {
+        let json_entries: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "file": e.source_rel,
+                    "line": e.line,
+                    "kind": e.kind,
+                    "snippet": e.snippet,
+                })
+            })
+            .collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "target": target_path.to_string_lossy(),
-                "root": root.to_string_lossy(),
-                "count": entries.len(),
-                "backlinks": entries
+                "file": target_rel,
+                "root": root_display,
+                "count": json_entries.len(),
+                "backlinks": json_entries
             }))
             .unwrap_or_else(|_| "{}".to_string())
         );
     } else if entries.is_empty() {
-        println!("No incoming links found for `{target}` under `{}`.", root.display());
+        println!("No incoming links found for `{target_rel}` under `{root_display}`.");
     } else {
-        println!("Backlinks to `{target}` ({}):", entries.len());
+        println!("Backlinks to `{target_rel}` ({}):", entries.len());
         for e in &entries {
             println!("  {}:L{}  [{:?}]  {}", e.source_rel, e.line, e.kind, e.snippet);
         }
@@ -2419,8 +2471,18 @@ fn cmd_tasks(args: &[String]) -> i32 {
         return 1;
     }
 
+    if mutated && path_opt.is_none() && !json {
+        print!("{content}");
+        return 0;
+    }
+
+    let file_label = if target == "-" {
+        "<stdin>".to_string()
+    } else {
+        relative_display(Path::new(target), None)
+    };
     let doc = parse_markdown(&content);
-    let mut tasks = extract_file_tasks(target, &content, &doc);
+    let mut tasks = extract_file_tasks(&file_label, &content, &doc);
     if todo_only {
         tasks.retain(|t| !t.checked);
     }
@@ -3037,25 +3099,38 @@ fn cmd_rename(args: &[String]) -> i32 {
         update_links,
     ) {
         Ok(report) => {
+            let base_opt = root
+                .as_deref()
+                .map(normalize_path)
+                .or_else(|| report.old_path.parent().map(Path::to_path_buf));
+            let base_ref = base_opt.as_deref();
+            let old_file = relative_display(&report.old_path, base_ref);
+            let new_file = relative_display(&report.new_path, base_ref);
+            let updated_files: Vec<String> = report
+                .updated_files
+                .iter()
+                .map(|p| relative_display(p, base_ref))
+                .collect();
             if json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "file": new_file,
+                        "old_file": old_file,
+                        "new_file": new_file,
+                        "updated_files": updated_files,
+                        "links_updated": report.links_updated,
+                    }))
+                    .unwrap_or_else(|_| "{}".to_string())
                 );
             } else if report.links_updated > 0 {
                 println!(
-                    "Renamed `{}` -> `{}` (updated {} link(s) across {} file(s)).",
-                    report.old_path.display(),
-                    report.new_path.display(),
+                    "Renamed `{old_file}` -> `{new_file}` (updated {} link(s) across {} file(s)).",
                     report.links_updated,
-                    report.updated_files.len()
+                    updated_files.len()
                 );
             } else {
-                println!(
-                    "Renamed `{}` -> `{}`.",
-                    report.old_path.display(),
-                    report.new_path.display()
-                );
+                println!("Renamed `{old_file}` -> `{new_file}`.");
             }
             0
         }
@@ -3185,6 +3260,7 @@ fn print_help(json: bool) {
                 "--line <N>",
                 "--follow",
                 "--pin",
+                "--zen",
                 "--no-restore",
                 "--new-window",
                 "--settings"
@@ -3198,7 +3274,7 @@ fn print_help(json: bool) {
                 {
                     "name": "mcp-config",
                     "usage": "vmd mcp-config [--client antigravity|claude|cursor|vscode]",
-                    "description": "Print ready-to-paste MCP server configuration JSON"
+                    "description": "Print ready-to-paste MCP server configuration JSON (points directly to VMD\\vmd.exe so MCP hosts start in ~8ms without spawning the console wrapper or flashing a window)"
                 },
                 {
                     "name": "present",
@@ -3238,7 +3314,7 @@ fn print_help(json: bool) {
                 {
                     "name": "inspect",
                     "usage": "vmd inspect <file|-> [--json]",
-                    "description": "Inspect frontmatter, token/word stats, headings, diagrams, code blocks, links, and tasks"
+                    "description": "Inspect frontmatter, token/word stats, headings, diagrams, code blocks, links, and tasks (fenced diagram blocks such as mermaid, dot/graphviz, and math/latex are counted under diagrams, not code_blocks)"
                 },
                 {
                     "name": "outline",
@@ -3263,7 +3339,7 @@ fn print_help(json: bool) {
                 {
                     "name": "validate",
                     "usage": "vmd validate <file|dir>... [--strict] [--no-diagrams] [--no-links] [--json]",
-                    "description": "Validate Mermaid, Graphviz DOT, and LaTeX Math in pure Rust, plus local file links, anchors, and duplicate headings"
+                    "description": "Validate Mermaid, Graphviz DOT, and LaTeX Math in pure Rust, plus local file links, anchors, and headings (warns on duplicate-heading only under the same parent section, and warns on ambiguous-anchor whenever a link targets a duplicated heading slug)"
                 },
                 {
                     "name": "render-diagram",
@@ -3322,6 +3398,7 @@ GUI SIDECAR OPTIONS:
   -l, --line <N>                           Scroll straight to 1-based line number
       --follow                             Enable live Follow Agent auto-scroll on external writes
       --pin, --always-on-top               Pin VMD window always-on-top as a floating sidecar
+      --zen, --fullscreen                  Start in Distraction-Free Full-Screen (Zen) Mode (View & Edit)
   -t, --theme <dark|light>                 Override UI & diagram theme
       --sidebar <open|closed>              Override primary sidebar state
       --no-restore                         Skip restoring previous session on empty launch
@@ -3348,7 +3425,8 @@ WORKSPACE & SURGICAL AST COMMANDS:
                                            Find incoming Obsidian [[wikilinks]], ![[embeds]] & Markdown links
   rename <old.md> <new.md> [--root <dir>] [--no-update-links] [--json]
                                            Rename/move a note and auto-rewrite vault-wide links
-  inspect <file|-> [--json]                Frontmatter, token/word stats, headings, diagrams, math & tasks
+  inspect <file|-> [--json]                Frontmatter, token/word stats, headings, diagrams & tasks
+                                           (fenced mermaid/dot/math blocks count as diagrams, not code blocks)
   outline <file|-> [--max-depth N] [--json] Heading tree with slugs and line numbers
   section <file|-> <query> [--replace|--append|--prepend|--insert-after <txt|->|--delete] [--json]
                                            Surgically read or AST-safely mutate a heading section
@@ -3357,7 +3435,9 @@ WORKSPACE & SURGICAL AST COMMANDS:
   tasks [<file|dir|->] [--toggle|--check|--uncheck N] [--add <txt> [--under <h>]] [--todo-only] [--json]
                                            List or mutate GFM checklist items across a file or repo
   validate <file|dir>... [--strict] [--no-diagrams] [--no-links] [--json]
-                                           Lint links, cross-file anchors, Mermaid, Graphviz DOT & LaTeX Math
+                                           Lint links, anchors, Mermaid, Graphviz DOT & LaTeX Math
+                                           (duplicate-heading warns only within the same parent section;
+                                           any link targeting a duplicated slug warns as ambiguous-anchor)
   render-diagram <file|-> [--dialect mermaid|dot|neato|circo|latex] [--index N|--all] [--out <path>] [--format png|svg] [--theme dark|light] [--scale 2.0] [--json]
                                            Headlessly render Mermaid, Graphviz DOT & LaTeX Math to PNG or SVG
   query <file|-> <--frontmatter|--code [--lang X]|--links|--tables|--diagrams> [--json]
@@ -3432,6 +3512,7 @@ mod tests {
             "auth-flow".into(),
             "--follow".into(),
             "--pin".into(),
+            "--zen".into(),
             "README.md".into(),
         ];
         match handle_cli_args(&args) {
@@ -3442,6 +3523,7 @@ mod tests {
                 assert_eq!(opts.section.as_deref(), Some("auth-flow"));
                 assert_eq!(opts.follow_agent, Some(true));
                 assert_eq!(opts.always_on_top, Some(true));
+                assert_eq!(opts.zen_mode, Some(true));
                 assert!(matches!(opts.target, LaunchTarget::Files(f) if f.len() == 1));
             }
             CliOutcome::Exit(code) => panic!("expected GUI launch, got Exit({code})"),
@@ -3548,5 +3630,321 @@ mod tests {
             broken_count, 2,
             "expected both broken root-relative and ordinary relative links to be reported: {broken_issues:?}"
         );
+    }
+
+    #[test]
+    fn validate_changelog_suppresses_cross_parent_duplicates_but_warns_same_parent_and_ambiguous_links() {
+        let backend = MermaidBackend;
+
+        // 1. Keep a Changelog repeats Added/Changed/Fixed under separate version headings -> 0 warnings
+        let changelog = "\
+# Changelog
+
+## [1.1.0] - 2026-12-01
+
+### Added
+- New MCP tool.
+
+### Changed
+- Faster parser.
+
+### Fixed
+- Crash on empty file.
+
+## [1.0.0] - 2026-11-01
+
+### Added
+- Initial release.
+
+### Changed
+- Layout defaults.
+
+### Fixed
+- Link resolution.
+";
+        let (cl_issues, _) =
+            validate_document("CHANGELOG.md", None, changelog, false, true, &backend);
+        assert!(
+            cl_issues.is_empty(),
+            "Keep a Changelog headings under different versions should not warn: {cl_issues:?}"
+        );
+
+        // 2. Same-parent duplicate headings MUST still warn with `duplicate-heading`
+        let same_parent = "\
+# API
+
+## Endpoints
+
+### Auth
+
+First auth section.
+
+### Auth
+
+Second auth section under the same parent.
+";
+        let (sp_issues, _) =
+            validate_document("API.md", None, same_parent, false, true, &backend);
+        assert_eq!(sp_issues.len(), 1, "expected 1 same-parent duplicate warning: {sp_issues:?}");
+        assert_eq!(sp_issues[0].severity, "warning");
+        assert_eq!(sp_issues[0].code, "duplicate-heading");
+
+        // 3. Linking to a duplicated anchor inside the same document emits `ambiguous-anchor`
+        let linked_changelog = format!("{changelog}\nSee [what changed](#added) for details.\n");
+        let (ambig_issues, _) =
+            validate_document("CHANGELOG.md", None, &linked_changelog, false, true, &backend);
+        assert_eq!(
+            ambig_issues.len(),
+            1,
+            "expected 1 ambiguous-anchor warning: {ambig_issues:?}"
+        );
+        assert_eq!(ambig_issues[0].severity, "warning");
+        assert_eq!(ambig_issues[0].code, "ambiguous-anchor");
+
+        // 4. Cross-file link `CHANGELOG.md#fixed` targeting a duplicated heading also warns
+        let dir = std::env::temp_dir().join(format!(
+            "vmd_ambig_cross_anchor_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cl_path = dir.join("CHANGELOG.md");
+        let readme_path = dir.join("README.md");
+        std::fs::write(&cl_path, changelog).unwrap();
+        let readme = "# Project\n\nSee [recent fixes](CHANGELOG.md#fixed).\n";
+        std::fs::write(&readme_path, readme).unwrap();
+
+        let (cross_issues, _) =
+            validate_document("README.md", Some(&readme_path), readme, false, true, &backend);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            cross_issues.len(),
+            1,
+            "expected 1 cross-file ambiguous-anchor warning: {cross_issues:?}"
+        );
+        assert_eq!(cross_issues[0].severity, "warning");
+        assert_eq!(cross_issues[0].code, "ambiguous-anchor");
+    }
+
+    #[test]
+    fn directory_commands_agree_on_file_count_forward_slashes_and_file_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "vmd_dir_consistency_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("external-plugins").join("apple")).unwrap();
+        std::fs::create_dir_all(dir.join(".agents").join("skills")).unwrap();
+        std::fs::create_dir_all(dir.join("Tests").join("bin").join("Debug")).unwrap();
+
+        std::fs::write(dir.join(".gitignore"), "[Bb]in/\n[Oo]bj/\n").unwrap();
+        std::fs::write(
+            dir.join("README.md"),
+            "# Repo\n\n```mermaid\nflowchart LR\n  A --> B\n```\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("TODO.md"), "# Board\n\n- [ ] Check CLI\n").unwrap();
+        std::fs::write(
+            dir.join("external-plugins").join("apple").join("README.md"),
+            "# Apple Plugin\n\nSee [missing](nope.md).\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("external-plugins").join("apple").join("CHANGELOG.md"),
+            "# Changelog\n\n## [1.1.0]\n### Added\n- A\n## [1.0.0]\n### Added\n- B\n",
+        )
+        .unwrap();
+        // Ignored extras (must not be counted by ANY command)
+        std::fs::write(dir.join(".agents").join("skills").join("SKILL.md"), "# Skill\n").unwrap();
+        std::fs::write(
+            dir.join("Tests").join("bin").join("Debug").join("README.md"),
+            "# Build output\n",
+        )
+        .unwrap();
+
+        let val = validate_path_report(&dir, false).unwrap();
+        let ctx = build_context_pack(&dir, 10_000);
+        let search = search_markdown(&dir, "Apple", 20);
+        let graph = build_markdown_graph(&dir);
+
+        assert_eq!(val["files_checked"], 4);
+        assert_eq!(ctx.total_markdown_files, 4);
+        assert_eq!(search.files_scanned, 4);
+        assert_eq!(graph.nodes.len(), 4);
+
+        // Validate reports the broken link with clean root-relative forward-slash path & `"file"` key
+        let issues = val["issues"].as_array().unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0]["file"], "external-plugins/apple/README.md");
+        assert_eq!(issues[0]["code"], "broken-link");
+
+        // Inspect uses `"file"` key (not `"source"`) and counts fenced mermaid under diagrams, not code blocks
+        let readme_src = std::fs::read_to_string(dir.join("README.md")).unwrap();
+        let doc = parse_markdown(&readme_src);
+        let inspected = inspect_document_value("README.md".to_string(), &readme_src, &doc);
+        assert_eq!(inspected["file"], "README.md");
+        assert!(inspected.get("source").is_none());
+        assert_eq!(inspected["stats"]["diagram_count"], 1);
+        assert_eq!(inspected["stats"]["code_block_count"], 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mutations_preserve_exact_bytes_bom_crlf_and_trailing_newline() {
+        let assert_no_bare_lf = |s: &str, label: &str| {
+            let bytes = s.as_bytes();
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'\n' {
+                    assert!(
+                        i > 0 && bytes[i - 1] == b'\r',
+                        "{label}: found bare LF at byte {i} in {s:?}"
+                    );
+                }
+            }
+        };
+
+        // 1. Keep a Changelog with UTF-8 BOM + CRLF + trailing newline
+        let cl_head = "\u{feff}# Changelog\r\n\r\nAll notable changes.\r\n\r\n";
+        let cl_mid = "## [1.1.0]\r\n\r\n### Added\r\n- Item A\r\n\r\n";
+        let cl_tail = "## [1.0.0]\r\n\r\n### Fixed\r\n- Legacy bug\r\n";
+        let cl_crlf = format!("{cl_head}{cl_mid}{cl_tail}");
+
+        // --replace
+        let (replaced, _) = mutate_section(
+            &cl_crlf,
+            "1.1.0",
+            SectionWriteOp::Replace("### Added\n- Replaced item".to_string()),
+        )
+        .unwrap();
+        assert!(replaced.starts_with(cl_head));
+        assert!(replaced.ends_with(cl_tail));
+        assert_no_bare_lf(&replaced, "section replace");
+
+        // --append
+        let (appended, _) = mutate_section(
+            &cl_crlf,
+            "1.1.0",
+            SectionWriteOp::Append("### Changed\n- Extra item".to_string()),
+        )
+        .unwrap();
+        assert!(appended.starts_with(&format!("{cl_head}## [1.1.0]\r\n\r\n### Added\r\n- Item A")));
+        assert!(appended.ends_with(cl_tail));
+        assert_no_bare_lf(&appended, "section append");
+
+        // --prepend
+        let (prepended, _) = mutate_section(
+            &cl_crlf,
+            "1.1.0",
+            SectionWriteOp::Prepend("Release highlights.".to_string()),
+        )
+        .unwrap();
+        assert!(prepended.starts_with(&format!("{cl_head}## [1.1.0]\r\n\r\nRelease highlights.\r\n\r\n### Added\r\n- Item A")));
+        assert!(prepended.ends_with(cl_tail));
+        assert_no_bare_lf(&prepended, "section prepend");
+
+        // --insert-after
+        let (inserted, _) = mutate_section(
+            &cl_crlf,
+            "1.1.0",
+            SectionWriteOp::InsertAfter("## [1.0.5]\n\n### Fixed\n- Hotfix".to_string()),
+        )
+        .unwrap();
+        assert!(inserted.starts_with(&format!("{cl_head}## [1.1.0]\r\n\r\n### Added\r\n- Item A\r\n\r\n## [1.0.5]\r\n\r\n### Fixed\r\n- Hotfix\r\n\r\n")));
+        assert!(inserted.ends_with(cl_tail));
+        assert_no_bare_lf(&inserted, "section insert-after");
+
+        // --delete
+        let (deleted, _) = mutate_section(&cl_crlf, "1.1.0", SectionWriteOp::Delete).unwrap();
+        assert_eq!(deleted, format!("{cl_head}{cl_tail}"));
+        assert_no_bare_lf(&deleted, "section delete");
+
+        // No trailing newline preserved on last section
+        let cl_no_nl = cl_crlf.trim_end_matches("\r\n");
+        let (replaced_no_nl, _) = mutate_section(
+            cl_no_nl,
+            "1.0.0",
+            SectionWriteOp::Append("- Second fix".to_string()),
+        )
+        .unwrap();
+        assert!(!replaced_no_nl.ends_with('\n'));
+        assert!(replaced_no_nl.starts_with(cl_head));
+        assert_no_bare_lf(&replaced_no_nl, "section append no trailing nl");
+
+        // 2. YAML frontmatter with multi-line values + BOM + CRLF
+        let fm_body = "# Architecture\r\n\r\nBody stays byte-identical.\r\n";
+        let fm_doc = format!(
+            "\u{feff}---\r\ntitle: Core Service\r\nstatus: draft\r\ntags:\r\n  - dotnet\r\n  - audio\r\ngenerated:\r\n  by: human:thomas\r\n  at: 2026-12-01\r\n---\r\n\r\n{fm_body}"
+        );
+        let (fm_updated, _) = mutate_frontmatter(
+            &fm_doc,
+            &[("status".to_string(), "stable".to_string())],
+            &["title".to_string()],
+        );
+        assert!(fm_updated.starts_with("\u{feff}---\r\n"));
+        assert!(!fm_updated.contains("title:"));
+        assert!(fm_updated.contains("status: stable\r\n"));
+        assert!(fm_updated.contains("tags:\r\n  - dotnet\r\n  - audio\r\n"));
+        assert!(fm_updated.contains("generated:\r\n  by: human:thomas\r\n  at: 2026-12-01\r\n"));
+        assert!(fm_updated.ends_with(fm_body));
+        assert_no_bare_lf(&fm_updated, "frontmatter mutate");
+
+        // 3. TODO board with BOM + CRLF + trailing newline
+        let todo_prefix = "\u{feff}# Engineering Board\r\n\r\n## In Progress\r\n\r\n";
+        let todo_suffix = "\r\n\r\n## Done\r\n\r\n- [x] Ship v1.0.5\r\n";
+        let todo_doc = format!("{todo_prefix}- [ ] Fix validate noise\r\n- [ ] Unify walker{todo_suffix}");
+
+        let (toggled, item) =
+            set_task_state_in_content("TODO.md", &todo_doc, 0, None).unwrap();
+        assert!(item.checked);
+        assert_eq!(
+            toggled,
+            format!("{todo_prefix}- [x] Fix validate noise\r\n- [ ] Unify walker{todo_suffix}")
+        );
+        assert_no_bare_lf(&toggled, "tasks toggle");
+
+        let added = add_task_to_content(&toggled, "Add regression tests", Some("In Progress"))
+            .unwrap();
+        assert_eq!(
+            added,
+            format!(
+                "{todo_prefix}- [x] Fix validate noise\r\n- [ ] Unify walker\r\n- [ ] Add regression tests{todo_suffix}"
+            )
+        );
+        assert_no_bare_lf(&added, "tasks add under");
+
+        // 4. Link-safe rename preserves BOM, CRLF, trailing newline, and untouched lines/files
+        let dir = std::env::temp_dir().join(format!("vmd_rename_bytes_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_note = dir.join("old-guide.md");
+        let new_note = dir.join("new-guide.md");
+        let index = dir.join("README.md");
+        let untouched = dir.join("NOTES.md");
+
+        let old_note_bytes = "\u{feff}# Guide\r\n\r\nHello.\r\n";
+        let index_before = "\u{feff}# Index\r\n\r\nRead [the guide](old-guide.md#intro) and [[old-guide]].\r\n\r\n```md\r\n[untouched](old-guide.md)\r\n```\r\n";
+        let untouched_bytes = "\u{feff}# Untouched\r\n\r\nNo links here";
+        std::fs::write(&old_note, old_note_bytes).unwrap();
+        std::fs::write(&index, index_before).unwrap();
+        std::fs::write(&untouched, untouched_bytes).unwrap();
+
+        let rep = crate::vault_ops::rename_with_link_update(
+            Some(&dir),
+            &old_note,
+            &new_note,
+            true,
+        )
+        .unwrap();
+        assert_eq!(rep.links_updated, 2);
+        let index_after = std::fs::read_to_string(&index).unwrap();
+        let expected_index = "\u{feff}# Index\r\n\r\nRead [the guide](new-guide.md#intro) and [[new-guide]].\r\n\r\n```md\r\n[untouched](old-guide.md)\r\n```\r\n";
+        assert_eq!(index_after, expected_index);
+        assert_no_bare_lf(&index_after, "rename referring file");
+        assert_eq!(std::fs::read_to_string(&new_note).unwrap(), old_note_bytes);
+        assert_eq!(std::fs::read_to_string(&untouched).unwrap(), untouched_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

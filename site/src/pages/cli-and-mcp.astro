@@ -140,7 +140,7 @@ const toc = [
         </tr>
         <tr>
           <td><code>vmd inspect &lt;file&gt; [--json]</code></td>
-          <td>Output document AST metrics, headings, frontmatter, diagrams, math, and tasks.</td>
+          <td>Output document AST metrics, headings, frontmatter, diagrams, math, and tasks (fenced diagram/math blocks such as <code>mermaid</code>, <code>dot</code>, and <code>math</code> count under <code>diagrams</code>, not <code>code_blocks</code>).</td>
         </tr>
         <tr>
           <td><code>vmd outline &lt;file&gt; [--json]</code></td>
@@ -204,7 +204,7 @@ const toc = [
 
   <h2 id="validation-ci">Using VMD in CI pipelines</h2>
   <p>
-    Because VMD compiles Mermaid, LaTeX, and Graphviz in pure Rust with zero browser dependencies, <code>vmd validate</code> makes a fast documentation gate in GitHub Actions:
+    Because VMD compiles Mermaid, LaTeX, and Graphviz in pure Rust with zero browser dependencies, <code>vmd validate</code> makes a fast documentation gate in GitHub Actions. Directory commands share one file walker that honors <code>.gitignore</code> rules and skips dot-folders and build outputs (<code>bin</code>, <code>obj</code>, <code>target</code>, <code>node_modules</code>). Duplicate headings warn (<code>duplicate-heading</code>) only when they share the same parent heading—so Keep a Changelog's repeated <code>### Added</code>/<code>### Fixed</code> sections stay quiet—while any <code>#anchor</code> or <code>file.md#anchor</code> link targeting a duplicated slug still emits an <code>ambiguous-anchor</code> warning:
   </p>
   <div class="code-block">
     <button class="copy-code-btn" type="button">Copy</button>

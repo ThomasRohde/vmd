@@ -191,6 +191,7 @@ pub struct VmdSettings {
     pub line_height_pct: u16,
     pub show_status_bar: bool,
     pub show_breadcrumbs: bool,
+    pub zen_center_editor: bool,
 
     // Files & Auto-Save
     pub auto_save: bool,
@@ -247,6 +248,7 @@ impl Default for VmdSettings {
             line_height_pct: 165,
             show_status_bar: true,
             show_breadcrumbs: true,
+            zen_center_editor: true,
 
             auto_save: true,
             auto_save_delay_ms: 800,
@@ -379,17 +381,20 @@ mod tests {
         s.global_shortcut = "Ctrl+Alt+V".to_string();
         s.follow_agent = true;
         s.always_on_top = true;
+        s.zen_center_editor = false;
         s.save_to(&file).unwrap();
 
         let loaded = VmdSettings::load_from(&file);
         assert_eq!(loaded, s);
 
         // Legacy settings file with only `dark_mode: false` migrates cleanly to LightPlus
+        // and defaults `zen_center_editor` to true.
         let legacy_file = dir.join("legacy_settings.json");
         std::fs::write(&legacy_file, r#"{"dark_mode": false}"#).unwrap();
         let migrated = VmdSettings::load_from(&legacy_file);
         assert_eq!(migrated.app_theme, AppTheme::LightPlus);
         assert!(!migrated.dark_mode);
+        assert!(migrated.zen_center_editor);
 
         // Every built-in theme produces a valid palette matching its dark/light polarity
         for &theme in AppTheme::ALL {

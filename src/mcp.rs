@@ -315,6 +315,7 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
                 open_settings: false,
                 follow_agent,
                 always_on_top,
+                zen_mode: None,
                 focus,
             };
 

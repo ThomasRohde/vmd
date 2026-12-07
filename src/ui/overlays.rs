@@ -2,9 +2,9 @@ use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::app::VmdApp;
-use crate::state::AppTheme;
-use crate::ui::VmdPalette;
+use crate::app::{ModeEdit, ModeSplit, ModeView, SaveFileAction, ToggleZenModeAction, VmdApp};
+use crate::state::{AppTheme, ViewMode};
+use crate::ui::{VmdPalette, tip_action};
 
 /// Floating bottom-right Theme Picker popover anchored above the bottom status bar.
 pub fn render_theme_picker_popover(
@@ -310,6 +310,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 label: "Toggle Split mode",
             },
             ShortcutRow {
+                keys: "F11 / Ctrl+Alt+Z",
+                label: "Toggle Distraction-Free Full Screen (View & Edit)",
+            },
+            ShortcutRow {
                 keys: "Alt+P",
                 label: "Expand / Collapse Properties card",
             },
@@ -435,7 +439,7 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             },
             ShortcutRow {
                 keys: "Esc",
-                label: "Dismiss pop-up, or Minimize to System Tray",
+                label: "Dismiss pop-up, exit Full Screen, or Minimize to Tray",
             },
             ShortcutRow {
                 keys: "Ctrl+Q",
@@ -611,4 +615,204 @@ pub fn render_shortcuts_help_modal(
                         })),
                 ),
         )
+}
+
+/// Whisper-quiet floating HUD in the top-right corner of Distraction-Free Full-Screen (Zen) Mode.
+/// Rests at low opacity so prose/editor stay uninterrupted and brightens on hover for 1-click
+/// View/Split/Edit switching, Save, and Exit Full Screen (`F11` / `Esc`).
+pub fn render_zen_hud(
+    app: &VmdApp,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let active_tab = app.active_tab();
+    let title = active_tab
+        .map(|t| t.title.clone())
+        .unwrap_or_else(|| "VMD".to_string());
+    let active_mode = active_tab.map(|t| t.mode);
+    let dirty = active_tab.is_some_and(|t| t.is_dirty());
+    let words = active_tab.map(|t| t.parsed.stats.words).unwrap_or(0);
+
+    div()
+        .id("zen-floating-hud")
+        .absolute()
+        .top(px(12.))
+        .right(px(16.))
+        .px(px(10.))
+        .py(px(5.))
+        .rounded(px(999.))
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.sidebar_bg)
+        .shadow_md()
+        .opacity(if dirty { 0.36 } else { 0.22 })
+        .hover(|s| s.opacity(0.96))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .text_xs()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .max_w(px(210.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.fg_heading)
+                        .truncate()
+                        .child(title),
+                )
+                .when(dirty, |el| {
+                    el.child(
+                        div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(palette.dirty_dot),
+                    )
+                })
+                .when(words > 0, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(palette.fg_muted)
+                            .flex_shrink_0()
+                            .child(format!("{words}w")),
+                    )
+                }),
+        )
+        .when_some(active_mode, |el, mode| {
+            el.child(div().w(px(1.)).h(px(12.)).bg(palette.border_subtle))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .p(px(2.))
+                        .rounded(px(5.))
+                        .bg(palette.editor_bg)
+                        .child(zen_mode_btn(
+                            "zen-mode-view",
+                            "View",
+                            mode == ViewMode::View,
+                            ModeView,
+                            palette,
+                            cx.listener(|this, _, window, cx| {
+                                this.set_view_mode(ViewMode::View, window, cx);
+                            }),
+                        ))
+                        .child(zen_mode_btn(
+                            "zen-mode-split",
+                            "Split",
+                            mode == ViewMode::Split,
+                            ModeSplit,
+                            palette,
+                            cx.listener(|this, _, window, cx| {
+                                this.set_view_mode(ViewMode::Split, window, cx);
+                            }),
+                        ))
+                        .child(zen_mode_btn(
+                            "zen-mode-edit",
+                            "Edit",
+                            mode == ViewMode::Edit,
+                            ModeEdit,
+                            palette,
+                            cx.listener(|this, _, window, cx| {
+                                this.set_view_mode(ViewMode::Edit, window, cx);
+                            }),
+                        )),
+                )
+        })
+        .when(dirty, |el| {
+            el.child(
+                div()
+                    .id("zen-save-btn")
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(palette.accent)
+                    .text_color(rgb(0xffffff))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .tooltip(tip_action("Save file", SaveFileAction))
+                    .hover(|s| s.opacity(0.9))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.save_active_tab(window, cx);
+                    }))
+                    .child("Save"),
+            )
+        })
+        .child(div().w(px(1.)).h(px(12.)).bg(palette.border_subtle))
+        .child(
+            div()
+                .id("zen-exit-btn")
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(11.))
+                .text_color(palette.fg_muted)
+                .cursor_pointer()
+                .tooltip(tip_action(
+                    "Exit Distraction-Free Full Screen (Esc or F11)",
+                    ToggleZenModeAction,
+                ))
+                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg_heading))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.exit_zen_mode(window, cx);
+                }))
+                .child(Icon::new(IconName::Minimize).size(px(12.)))
+                .child("Exit"),
+        )
+}
+
+fn zen_mode_btn<A: Action + Clone>(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    action: A,
+    palette: &VmdPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(6.))
+        .py(px(2.))
+        .rounded(px(3.))
+        .text_size(px(11.))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .bg(if active {
+            palette.accent
+        } else {
+            transparent_black()
+        })
+        .text_color(if active {
+            rgb(0xffffff).into()
+        } else {
+            palette.fg_muted
+        })
+        .cursor_pointer()
+        .tooltip(tip_action(format!("Switch to {label} mode"), action))
+        .hover(move |s| {
+            if active {
+                s
+            } else {
+                s.bg(palette.hover_bg).text_color(palette.fg)
+            }
+        })
+        .on_click(on_click)
+        .child(label)
 }

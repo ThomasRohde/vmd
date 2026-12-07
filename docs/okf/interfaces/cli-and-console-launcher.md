@@ -41,6 +41,15 @@ VMD ships two executables so Windows terminals never suffer GUI-subsystem stdout
 
 `help`, `version`, `mcp`, `mcp-config`, `present`, `status`, `review`, `inspect`, `outline`, `section`, `frontmatter`, `validate`, `render-diagram`, `tasks`, `search`, `graph`, `backlinks`, `rename`, `okf`, `context`, `query`, `history`, `settings`, `update`, `context-menu`[^cli-rs].
 
+## Shared Directory Walker & Path Contract
+
+Every directory-scoped command (`context`, `search`, `graph`, `tasks`, `validate`, `backlinks`, `rename`, `okf`) traverses Markdown files through one shared walker (`collect_workspace_markdown_files`) that honors ancestor/root/nested `.gitignore` rules and always skips dot-folders (`.git`, `.agents`, `.vs`, etc.) as well as standard build/vendor directories (`bin`, `obj`, `target`, `node_modules`, `dist`, `build`, `out`, `__pycache__`, `vendor`)[^cli-rs]. All text and `--json` outputs normalize paths to forward slashes without leading `./` or `.\` prefixes (root-relative when inspecting a directory) and use `"file"` as the JSON path key[^cli-rs].
+
+## Validation & Inspection Semantics
+
+- **Parent-Scoped Duplicate Headings (`vmd validate`)**: A `duplicate-heading` warning is emitted only when two headings share the **same parent heading** (e.g., two `### Auth` headings inside the same `## API` section). Repeated headings under different parents—such as Keep a Changelog's `### Added` / `### Changed` / `### Fixed` under separate version headings—do not emit noise. Whenever an internal `#anchor` or cross-file `file.md#anchor` link targets a slug shared by multiple headings, `validate` emits an `ambiguous-anchor` warning[^cli-rs].
+- **Diagram vs. Code Block Counting (`vmd inspect`)**: Fenced diagram/math blocks (`mermaid`, `dot`/`graphviz`, `math`/`latex`) are parsed into AST diagram nodes and counted under `diagrams` rather than `code_blocks`, so `code_blocks` reflects source-code fences only[^cli-rs].
+
 ## Related
 
 - [Cold-Open & Frame-1 Architecture](/concepts/cold-open-architecture.md)

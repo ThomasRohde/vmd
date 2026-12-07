@@ -22,6 +22,25 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.1.0] - 2026-12-07
+
+### Added
+
+- **Distraction-Free Full-Screen (Zen) Mode for Viewing & Editing (`src/app.rs`, `src/ui/overlays.rs`, `src/ui/viewer.rs`, `src/state/settings.rs`, `src/ui/settings.rs`)**: Press **`F11`** or **`Ctrl+Alt+Z`** (or click the TitleBar maximize icon, run **`View: Enter Distraction-Free Full Screen (Zen Mode)`** from Command Palette, or launch with `--zen` / `--fullscreen`) to switch into borderless full-screen with all window chrome hidden. Centers both the Markdown reader and the Markdown editor into an ergonomic reading/writing column (configurable via `zen.centerEditor`), includes a whisper-quiet hover-activated top-right floating HUD for 1-click **View / Split / Edit** switching, **Save**, and **Exit**, and cleanly restores previous window bounds and sidebar state on **`Esc`** or **`F11`**.
+- **End-to-End CLI Mutation & Byte-Preservation Test Suite (`tests/cli_integration.rs`, `src/cli.rs`, `src/workspace.rs`)**: Added unit and compiled-binary subprocess regression tests covering `section` (`--replace`/`--append`/`--prepend`/`--insert-after`/`--delete`), `frontmatter` (`--set`/`--delete` with multi-line YAML), `tasks` (`--toggle`/`--add --under`), and link-safe `rename` across both files and `-` (stdin), verifying exact preservation of UTF-8 BOM, CRLF line endings, trailing newline presence/absence, and untouched lines.
+
+### Changed
+
+- **Parent-Scoped `duplicate-heading` & `ambiguous-anchor` Validation (`src/cli.rs`, `docs/okf/interfaces/cli-and-console-launcher.md`, `site/src/pages/cli-and-mcp.astro`)**: `vmd validate` now emits `duplicate-heading` warnings only when duplicate headings share the same parent section (silencing noisy Keep a Changelog `### Added`/`### Changed`/`### Fixed` warnings under separate version headings), while emitting `ambiguous-anchor` warnings whenever an internal `#anchor` or cross-file `file.md#anchor` link targets a duplicated heading slug.
+- **Unified `.gitignore`-Aware Workspace File Walker (`src/workspace.rs`, `src/cli.rs`, `src/dialects/obsidian.rs`)**: Consolidated all directory commands (`context`, `search`, `graph`, `tasks`, `validate`, `backlinks`, `rename`, `okf`) behind one shared walker that honors ancestor/root/nested `.gitignore` rules (including negation and globs) and always skips dot-folders and build/vendor directories (`bin`, `obj`, `target`, `node_modules`, `dist`, `build`, `out`, `__pycache__`, `vendor`).
+- **Canonical Forward-Slash Paths & Consistent `"file"` JSON Key (`src/workspace.rs`, `src/cli.rs`)**: Normalized all directory-command outputs (text and `--json`) to root-relative forward-slash paths with no `.\` or `./` prefixes, standardized `"file"` as the JSON path key across `inspect`, `validate`, `context`, `search`, `graph`, `tasks`, `backlinks`, and `rename`, and documented `inspect` diagram vs. code-block counting and direct `VMD\vmd.exe` MCP dispatch in `vmd help` and docs.
+
+### Fixed
+
+- **Exact Byte Preservation in Surgical Markdown Mutations (`src/workspace.rs`, `src/cli.rs`)**: Preserved UTF-8 BOM (`\u{feff}`), CRLF (`\r\n`), and trailing-newline presence/absence in `mutate_frontmatter`, `mutate_section`, and `add_task_to_content`, and fixed `vmd tasks - --toggle/--add` over stdin to print the updated Markdown document to stdout.
+
+---
+
 ## [1.0.5] - 2026-12-07
 
 ### Added in 1.0.5

@@ -557,10 +557,7 @@ fn collect_vault_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             continue;
         }
         if path.is_dir() {
-            if matches!(
-                name.as_str(),
-                "target" | "node_modules" | "dist" | "build" | "__pycache__"
-            ) {
+            if crate::workspace::is_always_ignored_dir_name(&name) {
                 continue;
             }
             collect_vault_files(&path, depth + 1, out);
@@ -600,21 +597,19 @@ pub struct BacklinkEntry {
 pub fn collect_backlinks(vault_root: &Path, target_file: &Path) -> Vec<BacklinkEntry> {
     let index = VaultIndex::build(vault_root);
     let target_norm = normalize_path(target_file);
+    let md_files = crate::workspace::collect_workspace_markdown_files(&index.root);
     let mut results = Vec::new();
 
-    for file in &index.files {
-        if !is_markdown_file(file) || *file == target_norm {
+    for raw_file in &md_files {
+        let file = normalize_path(raw_file);
+        if file == target_norm {
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(file) else {
+        let Ok(content) = std::fs::read_to_string(&file) else {
             continue;
         };
         let doc = crate::markdown::parse_markdown(&content);
-        let rel = file
-            .strip_prefix(&index.root)
-            .unwrap_or(file)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = crate::workspace::relative_display(&file, Some(&index.root));
 
         let lines: Vec<&str> = content.lines().collect();
 
@@ -624,7 +619,7 @@ pub fn collect_backlinks(vault_root: &Path, target_file: &Path) -> Vec<BacklinkE
             if r.target.is_empty() {
                 continue;
             }
-            if let Some(resolved) = index.resolve(&r.target, Some(file))
+            if let Some(resolved) = index.resolve(&r.target, Some(&file))
                 && resolved == target_norm
             {
                 let snippet = lines
@@ -653,7 +648,7 @@ pub fn collect_backlinks(vault_root: &Path, target_file: &Path) -> Vec<BacklinkE
         for (url, line) in md_links {
             let Some(resolved) = crate::dialects::okf::resolve_markdown_link_path(
                 &url,
-                Some(file),
+                Some(&file),
                 Some(&index.root),
             ) else {
                 continue;

@@ -23,6 +23,7 @@ pub enum PaletteActionKind {
     OpenFile(PathBuf),
     JumpToBlock(usize),
     SetMode(ViewMode),
+    ToggleZenMode,
     ToggleFollowAgent,
     ToggleAlwaysOnTop,
     ToggleTheme,
@@ -362,6 +363,24 @@ fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
             detail: None,
             shortcut: Some("Ctrl+B"),
             action: PaletteActionKind::ToggleSidebar(SidebarTab::Explorer),
+        },
+        PaletteItem {
+            icon: if app.zen_mode {
+                IconName::Minimize
+            } else {
+                IconName::Maximize
+            },
+            title: if app.zen_mode {
+                "View: Exit Distraction-Free Full Screen (Zen Mode)".to_string()
+            } else {
+                "View: Enter Distraction-Free Full Screen (Zen Mode)".to_string()
+            },
+            detail: Some(
+                "Hide all window chrome to read or edit in centered borderless full screen (Esc or F11 to exit)"
+                    .to_string(),
+            ),
+            shortcut: Some("F11"),
+            action: PaletteActionKind::ToggleZenMode,
         },
         PaletteItem {
             icon: IconName::Eye,

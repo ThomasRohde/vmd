@@ -224,7 +224,8 @@ pub fn render_markdown_viewer(
                 .overflow_y_scroll()
                 .track_scroll(&tab.viewer_scroll)
                 .px(px(36.))
-                .py(px(28.))
+                .pt(px(if app.zen_mode { 48. } else { 28. }))
+                .pb(px(if app.zen_mode { 44. } else { 28. }))
                 .child(
                     div()
                         .mx_auto()

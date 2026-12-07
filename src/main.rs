@@ -67,6 +67,7 @@ fn try_handoff_to_running_instance(opts: &GuiLaunchOptions) -> bool {
         open_settings: opts.open_settings,
         follow_agent: opts.follow_agent,
         always_on_top: opts.always_on_top,
+        zen_mode: opts.zen_mode,
         focus: true,
     };
 
