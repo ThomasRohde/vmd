@@ -1215,7 +1215,7 @@ fn render_explorer_body(
                         .py(px(6.))
                         .text_xs()
                         .text_color(palette.fg_muted)
-                        .child("Opened parent folders appear here."),
+                        .child("Opened workspace folders appear here."),
                 )
             } else {
                 el.child(div().flex().flex_col().w_full().children(
@@ -1277,7 +1277,7 @@ fn render_explorer_body(
                         .py(px(6.))
                         .text_xs()
                         .text_color(palette.fg_muted)
-                        .child("Previously opened Markdown files appear here."),
+                        .child("Files opened directly appear here."),
                 )
             } else {
                 el.child(div().flex().flex_col().w_full().children(
@@ -1306,7 +1306,7 @@ fn render_explorer_body(
                             is_active,
                             palette,
                             cx.listener(move |this, _, window, cx| {
-                                this.open_file_path(open_path.clone(), window, cx);
+                                this.open_standalone_file_path(open_path.clone(), window, cx);
                             }),
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();

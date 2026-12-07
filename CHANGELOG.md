@@ -22,6 +22,17 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.2.2] - 2026-12-07
+
+### Changed
+
+- **Cleaner Recent Folders & Recent Files History (`src/state/history.rs`, `src/app.rs`, `src/ui/sidebar.rs`, `src/ui/viewer.rs`)**:
+  - **Recent Folders** now caches only explicitly opened top-level workspace folders (`Ctrl+Shift+O`, CLI/Explorer folder launch, or Welcome/Sidebar Recent Folders) — opening files or navigating into subfolders from an open folder no longer pollutes `Recent Folders`.
+  - **Recent Files** now caches only standalone files opened directly by themselves (`Ctrl+O`, CLI/Explorer file launch, standalone Save As, or Recent Files list) — files navigated through an opened folder (Explorer tree, Markdown/OKF links, `[[wikilinks]]`, Search, Backlinks, Vault Graph, Bookmarks, Back/Forward, folder auto-open, or `settings.json`) no longer clutter `Recent Files`.
+  - Added a one-time `schema_version: 2` migration on `history.json` load that automatically prunes previously cached nested subfolders and folder-navigated files, plus in-place `remap_path` updates on rename without inserting uncached paths.
+
+---
+
 ## [1.2.1] - 2026-12-07
 
 ### Added

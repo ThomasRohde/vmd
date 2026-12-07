@@ -33,7 +33,7 @@ use crate::state::document::DiskStamp;
 use crate::state::{
     AppTheme, BookmarkStore, DocumentTab, ExplorerTree, HistoryCache, NavigationHistory,
     ReviewStore, SavedSidebarTab, SavedWindowBounds, SessionState, SessionTab, UpdateMode,
-    ViewMode, VmdSettings, normalize_path, paths_equal,
+    ViewMode, VmdSettings, is_strict_descendant, normalize_path, paths_equal,
 };
 use crate::updater::{
     GITHUB_RELEASES_PAGE, ReleaseUpdateInfo, UpdateState, check_for_updates_blocking,
@@ -529,7 +529,7 @@ impl VmdApp {
                             norm.parent().map(Path::to_path_buf)
                         };
                     }
-                    app.open_file_fast(norm, initial_file_mode, cx);
+                    app.open_file_fast(norm, initial_file_mode, true, cx);
                 }
                 if let Some(parent) = first_parent {
                     let md_only = app.explorer.markdown_only;
@@ -561,7 +561,7 @@ impl VmdApp {
                 for candidate in candidates {
                     let p = norm.join(candidate);
                     if p.is_file() {
-                        app.open_file_fast(p, initial_file_mode, cx);
+                        app.open_file_fast(p, initial_file_mode, false, cx);
                         if matches!(initial_file_mode, ViewMode::Edit | ViewMode::Split) {
                             app.ensure_active_editor_subscribed(window, cx);
                         }
@@ -589,7 +589,7 @@ impl VmdApp {
                         if saved_tab.path.is_file() {
                             let before_len = app.tabs.len();
                             let tab_mode = gui_opts.mode.unwrap_or(saved_tab.mode);
-                            app.open_file_fast(saved_tab.path.clone(), tab_mode, cx);
+                            app.open_file_fast(saved_tab.path.clone(), tab_mode, false, cx);
                             if app.tabs.len() > before_len
                                 && session.active_tab_index == Some(orig_idx)
                             {
@@ -1108,11 +1108,16 @@ impl VmdApp {
                     self.persist_settings_async(cx);
                 }
 
+                let opened_folder = folder.is_some();
                 if let Some(dir) = folder {
                     self.open_folder_path(dir, cx);
                 }
                 for f in files {
-                    self.open_file_path(f, window, cx);
+                    if opened_folder {
+                        self.open_file_path(f, window, cx);
+                    } else {
+                        self.open_standalone_file_path(f, window, cx);
+                    }
                     if let Some(m) = mode {
                         self.set_view_mode(m, window, cx);
                     }
@@ -1254,13 +1259,22 @@ impl VmdApp {
         self.active_tab_index.and_then(|i| self.tabs.get_mut(i))
     }
 
-    fn open_file_fast(&mut self, path: PathBuf, mode: ViewMode, cx: &mut Context<Self>) {
+    fn open_file_fast(
+        &mut self,
+        path: PathBuf,
+        mode: ViewMode,
+        record_recent: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(existing_idx) = self
             .tabs
             .iter()
             .position(|t| t.path.as_ref().is_some_and(|p| paths_equal(p, &path)))
         {
             self.active_tab_index = Some(existing_idx);
+            if record_recent {
+                self.history.record_file(&path);
+            }
             self.queue_diagrams_for_active_tab(cx);
             return;
         }
@@ -1290,14 +1304,39 @@ impl VmdApp {
         };
         self.tabs.push(tab);
         self.active_tab_index = Some(self.tabs.len() - 1);
-        self.history.record_file(&path);
+        if record_recent {
+            self.history.record_file(&path);
+        }
         self.schedule_writing_check_for_active_tab(100, cx);
     }
 
+    /// Opens a file reached by navigating within a folder/workspace (Explorer tree, links,
+    /// wikilinks, search, backlinks, graph, back/forward). Does not add it to `recent_files`.
     pub fn open_file_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_file_path_inner(path, false, window, cx);
+    }
+
+    /// Opens a standalone file chosen directly (Open File dialog, CLI/Explorer launch,
+    /// Recent Files list). Records it in `recent_files` without adding its parent folder.
+    pub fn open_standalone_file_path(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file_path_inner(path, true, window, cx);
+    }
+
+    fn open_file_path_inner(
+        &mut self,
+        path: PathBuf,
+        record_recent: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let norm = normalize_path(&path);
         let default_mode = self.settings.default_open_mode;
-        self.open_file_fast(norm.clone(), default_mode, cx);
+        self.open_file_fast(norm.clone(), default_mode, record_recent, cx);
         if !self.navigating_history {
             self.nav_history.push(norm.clone(), None);
         }
@@ -1318,7 +1357,9 @@ impl VmdApp {
         if self.find_open {
             self.recompute_find_matches(cx);
         }
-        self.persist_history_async(cx);
+        if record_recent {
+            self.persist_history_async(cx);
+        }
         self.persist_session_async(Some(window), cx);
         self.queue_diagrams_for_active_tab(cx);
         self.refresh_vault_and_backlinks(cx);
@@ -1326,14 +1367,32 @@ impl VmdApp {
         cx.notify();
     }
 
+    /// Opens an explicitly selected top-level folder and caches it in `recent_folders`.
     pub fn open_folder_path(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.open_folder_path_inner(folder, true, cx);
+    }
+
+    /// Navigates into a folder from inside an already-open document/workspace without
+    /// caching the navigated folder in `recent_folders`.
+    fn navigate_to_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.open_folder_path_inner(folder, false, cx);
+    }
+
+    fn open_folder_path_inner(
+        &mut self,
+        folder: PathBuf,
+        record_in_history: bool,
+        cx: &mut Context<Self>,
+    ) {
         let norm = normalize_path(&folder);
         self.settings_open = false;
         self.tab_context_menu = None;
         self.explorer.set_root(norm.clone(), true);
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Explorer;
-        self.history.record_folder(&norm);
+        if record_in_history {
+            self.history.record_folder(&norm);
+        }
 
         // If this is an OKF bundle and no open tab already belongs to it, auto-open root `index.md`
         // so the user lands directly on the clickable bundle entry point.
@@ -1345,12 +1404,14 @@ impl VmdApp {
                 .any(|p| p.starts_with(&norm));
             let root_index = norm.join("index.md");
             if !has_bundle_tab && root_index.is_file() {
-                self.open_file_fast(root_index, self.settings.default_open_mode, cx);
+                self.open_file_fast(root_index, self.settings.default_open_mode, false, cx);
                 self.queue_diagrams_for_active_tab(cx);
             }
         }
 
-        self.persist_history_async(cx);
+        if record_in_history {
+            self.persist_history_async(cx);
+        }
         self.persist_session_async(None, cx);
         self.refresh_vault_and_backlinks(cx);
         self.status_message = None;
@@ -1763,13 +1824,7 @@ impl VmdApp {
             }
         }
 
-        if is_dir_rename {
-            self.history.remove_folder(old_p);
-            self.history.record_folder(new_p);
-        } else {
-            self.history.remove_file(old_p);
-            self.history.record_file(new_p);
-        }
+        self.history.remap_path(old_p, new_p, is_dir_rename);
         self.bookmarks.remap_path(old_p, new_p, is_dir_rename);
         self.nav_history.remap_path(old_p, new_p, is_dir_rename);
         self.persist_bookmarks_async(cx);
@@ -2972,7 +3027,7 @@ impl VmdApp {
         }
 
         if resolved.is_dir() {
-            self.open_folder_path(resolved, cx);
+            self.navigate_to_folder(resolved, cx);
             return;
         }
 
@@ -4005,7 +4060,13 @@ impl VmdApp {
     ) {
         self.close_palette(window, cx);
         match action {
-            PaletteActionKind::OpenFile(path) => self.open_file_path(path, window, cx),
+            PaletteActionKind::OpenFile(path) => {
+                if self.history.contains_file(&path) {
+                    self.open_standalone_file_path(path, window, cx);
+                } else {
+                    self.open_file_path(path, window, cx);
+                }
+            }
             PaletteActionKind::JumpToBlock(block_idx) => {
                 self.settings_open = false;
                 self.scroll_viewer_to_block(block_idx, cx);
@@ -4500,7 +4561,7 @@ impl VmdApp {
         if let Some(path) = VmdSettings::storage_path() {
             self.settings_open = false;
             let norm = normalize_path(&path);
-            self.open_file_fast(norm, ViewMode::Edit, cx);
+            self.open_file_fast(norm, ViewMode::Edit, false, cx);
             self.ensure_active_editor_subscribed(window, cx);
             cx.notify();
         }
@@ -4579,8 +4640,15 @@ impl VmdApp {
                                 this.tabs[pos].path = Some(norm.clone());
                                 this.tabs[pos].title = title;
                                 this.tabs[pos].mark_saved();
-                                this.history.record_file(&norm);
-                                this.persist_history_async(cx);
+                                let inside_workspace = this
+                                    .explorer
+                                    .root
+                                    .as_deref()
+                                    .is_some_and(|root| is_strict_descendant(&norm, root));
+                                if !inside_workspace {
+                                    this.history.record_file(&norm);
+                                    this.persist_history_async(cx);
+                                }
                                 this.persist_session_async(None, cx);
                                 this.explorer.refresh();
                                 this.set_status("Saved", cx);
@@ -4636,7 +4704,7 @@ impl VmdApp {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     for path in paths {
-                        this.open_file_path(path, window, cx);
+                        this.open_standalone_file_path(path, window, cx);
                     }
                 });
             }

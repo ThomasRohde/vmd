@@ -3709,7 +3709,7 @@ pub fn render_welcome_surface(
                                         div()
                                             .text_xs()
                                             .text_color(palette.fg_muted)
-                                            .child("No cached files yet."),
+                                            .child("No standalone recent files yet."),
                                     )
                                 })
                                 .children(recent_files.into_iter().enumerate().map(|(i, path)| {
@@ -3729,7 +3729,11 @@ pub fn render_welcome_surface(
                                         .tooltip(tip(open_p.to_string_lossy().to_string()))
                                         .hover(|s| s.bg(palette.hover_bg))
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_file_path(open_p.clone(), window, cx);
+                                            this.open_standalone_file_path(
+                                                open_p.clone(),
+                                                window,
+                                                cx,
+                                            );
                                         }))
                                         .child(
                                             div()
@@ -3817,7 +3821,7 @@ pub fn render_welcome_surface(
                                         div()
                                             .text_xs()
                                             .text_color(palette.fg_muted)
-                                            .child("No cached parent folders yet."),
+                                            .child("No opened folders yet."),
                                     )
                                 })
                                 .children(recent_folders.into_iter().enumerate().map(|(i, path)| {
