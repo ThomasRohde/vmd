@@ -338,6 +338,18 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 label: "Smooth scroll to top, bottom, or next page",
             },
             ShortcutRow {
+                keys: "Alt+Click Tab / Ctrl+\\",
+                label: "Open tab to the side (Dual-Pane Comparison)",
+            },
+            ShortcutRow {
+                keys: "Ctrl+K ←/→ (Ctrl+Alt+←/→)",
+                label: "Switch focus between Primary and Secondary panes",
+            },
+            ShortcutRow {
+                keys: "Ctrl+Alt+Y / Ctrl+Alt+\\",
+                label: "Toggle dual-pane sync scroll / Close side pane",
+            },
+            ShortcutRow {
                 keys: "Alt+P",
                 label: "Expand / Collapse Properties card",
             },

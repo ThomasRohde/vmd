@@ -4,7 +4,7 @@ import { SITE_BASE } from '../data/manual';
 
 const toc = [
   { id: 'modes', label: 'View, Split, Edit, and Zen modes' },
-  { id: 'reading-flow', label: 'Sync Scroll, Double-Click Edit, Floating TOC' },
+  { id: 'reading-flow', label: 'Sync Scroll, Dual-Pane Comparison, Floating TOC' },
   { id: 'sidecar', label: 'Follow Agent, Live Diff Gutter, and Rich Git Diff' },
   { id: 'slides', label: 'Native Slide Deck Mode (Shift+F5)' },
   { id: 'export', label: 'Standalone HTML, Rich Copy, and PDF Export' },
@@ -56,8 +56,9 @@ const toc = [
     </figcaption>
   </figure>
 
-  <h2 id="reading-flow">Sync Scroll, Double-Click Edit, and Floating TOC</h2>
+  <h2 id="reading-flow">Sync Scroll, Dual-Pane Comparison, and Floating TOC</h2>
   <ul>
+    <li><strong>Side-by-Side Document Comparison (Dual-File Split Tabs)</strong>: <kbd>Alt+Click</kbd> any tab, right-click a tab and pick <strong>Open to the Side</strong>, or press <kbd>Ctrl+\</kbd> to open two different documents side-by-side in resizable panes. Each pane keeps its own independent <strong>View / Edit</strong> mode and scroll state, with one-click <strong>Sync</strong> scrolling (<kbd>Ctrl+Alt+Y</kbd>), pane swapping (<code>⇄</code>), keyboard focus switching (<kbd>Ctrl+K ←/→</kbd> or <kbd>Ctrl+Alt+←/→</kbd>), and full session persistence across restarts.</li>
     <li><strong>Bidirectional Block-Accurate Split Sync</strong>: In Split mode, scrolling either the Tree-sitter editor or the rendered preview maps directly to exact Markdown block source ranges without feedback-loop jitter (configurable via <code>editor.syncScroll</code>).</li>
     <li><strong>Double-Click-to-Edit</strong>: Double-clicking any rendered heading, paragraph, list, table, callout, code block, or diagram jumps straight into Edit/Split mode with your cursor positioned on that exact source line, while preserving normal single-click links, checkboxes, and copy/zoom actions.</li>
     <li><strong>Floating Sticky Outline / TOC Rail (<kbd>Ctrl+Alt+O</kbd>)</strong>: In wide View and Zen Mode, a translucent right-margin Table of Contents displays a live reading progress indicator, tracks the active heading as you scroll, and jumps smoothly on click.</li>

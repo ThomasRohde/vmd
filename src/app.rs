@@ -57,9 +57,9 @@ use crate::ui::tabs::{
 };
 use crate::ui::viewer::{
     render_create_note_banner, render_find_bar, render_lightbox_modal, render_markdown_viewer,
-    render_welcome_surface,
+    render_markdown_viewer_for_pane, render_welcome_surface,
 };
-use crate::ui::{SettingsCategory, VmdPalette, tip_action};
+use crate::ui::{SettingsCategory, VmdPalette, tip, tip_action};
 use crate::workspace::{
     SearchHit, approx_tokens, byte_offset_to_line, collect_workspace_markdown_files,
     extract_file_tasks, search_markdown,
@@ -130,6 +130,12 @@ actions!(
         ExportPdfAction,
         CopyRichHtmlAction,
         ToggleDiffViewAction,
+        OpenToSideAction,
+        CloseSidePaneAction,
+        SwapPanesAction,
+        FocusPrimaryPaneAction,
+        FocusSecondaryPaneAction,
+        ToggleDualSyncScrollAction,
         ToggleShortcutsHelpAction,
         ToggleShortcutsHelpViewAction,
         OpenSettingsAction,
@@ -158,6 +164,13 @@ actions!(
 enum SplitSyncSource {
     Editor,
     Viewer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActivePane {
+    #[default]
+    Primary,
+    Secondary,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +244,14 @@ pub struct VmdApp {
     pub focus_handle: FocusHandle,
     pub tabs: Vec<DocumentTab>,
     pub active_tab_index: Option<usize>,
+    pub secondary_tab_index: Option<usize>,
+    pub secondary_mode: ViewMode,
+    pub secondary_scroll: ScrollHandle,
+    pub active_pane: ActivePane,
+    pub dual_sync_scroll: bool,
+    last_dual_primary_scroll_y: Option<f32>,
+    last_dual_secondary_scroll_y: Option<f32>,
+    dual_sync_lock: Option<(ActivePane, Instant)>,
     next_tab_id: u64,
 
     pub sidebar_open: bool,
@@ -446,6 +467,14 @@ impl VmdApp {
             focus_handle,
             tabs: Vec::new(),
             active_tab_index: None,
+            secondary_tab_index: None,
+            secondary_mode: ViewMode::View,
+            secondary_scroll: ScrollHandle::new(),
+            active_pane: ActivePane::Primary,
+            dual_sync_scroll: false,
+            last_dual_primary_scroll_y: None,
+            last_dual_secondary_scroll_y: None,
+            dual_sync_lock: None,
             next_tab_id: 1,
             sidebar_open: false,
             sidebar_tab: saved_sidebar_tab,
@@ -641,20 +670,30 @@ impl VmdApp {
 
                 if should_restore {
                     let mut restored_active: Option<usize> = None;
+                    let mut restored_secondary: Option<usize> = None;
                     for (orig_idx, saved_tab) in session.open_tabs.iter().enumerate() {
                         if saved_tab.path.is_file() {
                             let before_len = app.tabs.len();
                             let tab_mode = gui_opts.mode.unwrap_or(saved_tab.mode);
                             app.open_file_fast(saved_tab.path.clone(), tab_mode, false, cx);
-                            if app.tabs.len() > before_len
-                                && session.active_tab_index == Some(orig_idx)
-                            {
-                                restored_active = Some(app.tabs.len() - 1);
+                            if app.tabs.len() > before_len {
+                                let new_idx = app.tabs.len() - 1;
+                                if session.active_tab_index == Some(orig_idx) {
+                                    restored_active = Some(new_idx);
+                                }
+                                if session.secondary_tab_index == Some(orig_idx) {
+                                    restored_secondary = Some(new_idx);
+                                }
                             }
                         }
                     }
                     if let Some(idx) = restored_active {
                         app.active_tab_index = Some(idx);
+                    }
+                    if let Some(sec_idx) = restored_secondary {
+                        app.secondary_tab_index = Some(sec_idx);
+                        app.secondary_mode = session.secondary_mode;
+                        app.dual_sync_scroll = session.dual_sync_scroll;
                     }
                 }
 
@@ -668,6 +707,12 @@ impl VmdApp {
                         && matches!(active.mode, ViewMode::Edit | ViewMode::Split)
                     {
                         app.ensure_active_editor_subscribed(window, cx);
+                    }
+                    if let Some(sec_idx) = app.secondary_tab_index {
+                        if matches!(app.secondary_mode, ViewMode::Edit | ViewMode::Split) {
+                            app.ensure_editor_subscribed_for_tab(sec_idx, window, cx);
+                        }
+                        app.queue_diagrams_for_tab_index(sec_idx, cx);
                     }
                 }
             }
@@ -2059,6 +2104,10 @@ impl VmdApp {
         }
         self.tabs.remove(idx);
         self.review_draft = None;
+        self.secondary_tab_index = remap_secondary_index_after_close(self.secondary_tab_index, idx);
+        if self.secondary_tab_index.is_none() {
+            self.active_pane = ActivePane::Primary;
+        }
         if self.tabs.is_empty() {
             self.active_tab_index = None;
         } else if let Some(active) = self.active_tab_index {
@@ -2092,6 +2141,8 @@ impl VmdApp {
         self.tabs.clear();
         self.tabs.push(kept);
         self.active_tab_index = Some(0);
+        self.secondary_tab_index = None;
+        self.active_pane = ActivePane::Primary;
         self.review_draft = None;
         self.finalize_tab_bulk_close(window, cx);
     }
@@ -2104,6 +2155,13 @@ impl VmdApp {
         self.tabs.truncate(idx + 1);
         self.active_tab_index =
             recompute_active_index_after_truncate(self.active_tab_index, self.tabs.len());
+        if self
+            .secondary_tab_index
+            .is_some_and(|sec| sec >= self.tabs.len())
+        {
+            self.secondary_tab_index = None;
+            self.active_pane = ActivePane::Primary;
+        }
         self.review_draft = None;
         self.finalize_tab_bulk_close(window, cx);
     }
@@ -2112,6 +2170,8 @@ impl VmdApp {
         self.tab_context_menu = None;
         let dirty_flags: Vec<bool> = self.tabs.iter().map(|t| t.is_dirty()).collect();
         let next_active = recompute_active_index_after_filter(&dirty_flags, self.active_tab_index);
+        let next_secondary =
+            remap_secondary_index_after_filter(&dirty_flags, self.secondary_tab_index);
         let before = self.tabs.len();
         let mut keep_iter = dirty_flags.into_iter();
         self.tabs.retain(|_| keep_iter.next().unwrap_or(false));
@@ -2120,6 +2180,10 @@ impl VmdApp {
             return;
         }
         self.active_tab_index = next_active;
+        self.secondary_tab_index = next_secondary;
+        if self.secondary_tab_index.is_none() {
+            self.active_pane = ActivePane::Primary;
+        }
         self.review_draft = None;
         self.finalize_tab_bulk_close(window, cx);
     }
@@ -2131,6 +2195,8 @@ impl VmdApp {
         }
         self.tabs.clear();
         self.active_tab_index = None;
+        self.secondary_tab_index = None;
+        self.active_pane = ActivePane::Primary;
         self.review_draft = None;
         self.finalize_tab_bulk_close(window, cx);
     }
@@ -2236,6 +2302,10 @@ impl VmdApp {
     }
 
     pub fn set_view_mode(&mut self, mode: ViewMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_pane == ActivePane::Secondary && self.secondary_tab_index.is_some() {
+            self.set_secondary_mode(mode, window, cx);
+            return;
+        }
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
@@ -2264,10 +2334,268 @@ impl VmdApp {
         self.set_view_mode(next, window, cx);
     }
 
-    fn ensure_active_editor_subscribed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab_idx) = self.active_tab_index else {
+    // ========================================================================
+    // Side-by-Side Document Comparison (Dual-File Split Tabs)
+    // ========================================================================
+
+    pub fn set_active_pane(&mut self, pane: ActivePane, cx: &mut Context<Self>) {
+        let target = if self.secondary_tab_index.is_none() {
+            ActivePane::Primary
+        } else {
+            pane
+        };
+        if self.active_pane != target {
+            self.active_pane = target;
+            cx.notify();
+        }
+    }
+
+    pub fn focus_pane(&mut self, pane: ActivePane, window: &mut Window, cx: &mut Context<Self>) {
+        if self.secondary_tab_index.is_none() {
+            self.active_pane = ActivePane::Primary;
+            return;
+        }
+        self.active_pane = pane;
+        match pane {
+            ActivePane::Primary => {
+                if let Some(tab) = self.active_tab() {
+                    if matches!(tab.mode, ViewMode::Edit | ViewMode::Split)
+                        && let Some(ed) = tab.editor.clone()
+                    {
+                        ed.update(cx, |st, cx| st.focus(window, cx));
+                    } else {
+                        window.focus(&self.focus_handle, cx);
+                    }
+                    let title = tab.title.clone();
+                    self.set_status(format!("Focused primary pane — {title}"), cx);
+                }
+            }
+            ActivePane::Secondary => {
+                if let Some(sec_idx) = self.secondary_tab_index
+                    && let Some(tab) = self.tabs.get(sec_idx)
+                {
+                    let can_edit_sec = self.secondary_mode != ViewMode::View
+                        && (self.active_tab_index != Some(sec_idx)
+                            || self
+                                .active_tab()
+                                .is_none_or(|t| t.mode == ViewMode::View));
+                    if can_edit_sec && let Some(ed) = tab.editor.clone() {
+                        ed.update(cx, |st, cx| st.focus(window, cx));
+                    } else {
+                        window.focus(&self.focus_handle, cx);
+                    }
+                    let title = tab.title.clone();
+                    self.set_status(format!("Focused secondary pane — {title}"), cx);
+                }
+            }
+        }
+    }
+
+    pub fn open_tab_to_side(
+        &mut self,
+        tab_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_context_menu = None;
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        self.settings_open = false;
+        self.graph_open = false;
+        self.diff_view_open = false;
+        self.secondary_tab_index = Some(tab_idx);
+        self.secondary_scroll = ScrollHandle::new();
+        self.reset_dual_sync_state();
+        self.active_pane = ActivePane::Secondary;
+        if matches!(self.secondary_mode, ViewMode::Edit | ViewMode::Split) {
+            self.ensure_editor_subscribed_for_tab(tab_idx, window, cx);
+        }
+        self.queue_diagrams_for_tab_index(tab_idx, cx);
+        let title = self.tabs[tab_idx].title.clone();
+        self.persist_session_async(Some(window), cx);
+        self.set_status(format!("Opened `{title}` to the side"), cx);
+    }
+
+    pub fn open_active_or_next_to_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let target_idx = if let Some(active) = self.active_tab_index {
+            if self.tabs.len() > 1 {
+                (active + 1) % self.tabs.len()
+            } else {
+                active
+            }
+        } else {
+            0
+        };
+        self.open_tab_to_side(target_idx, window, cx);
+    }
+
+    pub fn close_side_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        if self.secondary_tab_index.take().is_some() {
+            self.active_pane = ActivePane::Primary;
+            self.reset_dual_sync_state();
+            self.persist_session_async(Some(window), cx);
+            self.set_status("Closed side-by-side pane", cx);
+        }
+    }
+
+    pub fn swap_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(primary_idx), Some(sec_idx)) = (self.active_tab_index, self.secondary_tab_index)
+        else {
             return;
         };
+        self.active_tab_index = Some(sec_idx);
+        self.secondary_tab_index = Some(primary_idx);
+        self.reset_split_sync_state();
+        self.reset_dual_sync_state();
+        if let Some(tab) = self.active_tab()
+            && matches!(tab.mode, ViewMode::Edit | ViewMode::Split)
+        {
+            self.ensure_active_editor_subscribed(window, cx);
+        }
+        if matches!(self.secondary_mode, ViewMode::Edit | ViewMode::Split) {
+            self.ensure_editor_subscribed_for_tab(primary_idx, window, cx);
+        }
+        self.queue_diagrams_for_active_tab(cx);
+        self.persist_session_async(Some(window), cx);
+        self.set_status("Swapped primary and secondary panes", cx);
+    }
+
+    pub fn cycle_secondary_tab(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cur) = self.secondary_tab_index else {
+            return;
+        };
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let len = self.tabs.len();
+        let next = if forward {
+            (cur + 1) % len
+        } else {
+            (cur + len - 1) % len
+        };
+        self.secondary_tab_index = Some(next);
+        self.secondary_scroll = ScrollHandle::new();
+        self.reset_dual_sync_state();
+        if matches!(self.secondary_mode, ViewMode::Edit | ViewMode::Split) {
+            self.ensure_editor_subscribed_for_tab(next, window, cx);
+        }
+        self.queue_diagrams_for_tab_index(next, cx);
+        self.persist_session_async(Some(window), cx);
+        cx.notify();
+    }
+
+    pub fn set_secondary_mode(
+        &mut self,
+        mode: ViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sec_idx) = self.secondary_tab_index else {
+            return;
+        };
+        // Keep side pane clean: View or Edit (if Split is requested via Ctrl+2, default to Edit).
+        let effective = match mode {
+            ViewMode::View => ViewMode::View,
+            ViewMode::Edit | ViewMode::Split => ViewMode::Edit,
+        };
+        self.secondary_mode = effective;
+        self.active_pane = ActivePane::Secondary;
+        self.reset_dual_sync_state();
+        if effective == ViewMode::Edit {
+            self.ensure_editor_subscribed_for_tab(sec_idx, window, cx);
+            if self.active_tab_index != Some(sec_idx)
+                && let Some(ed) = self.tabs.get(sec_idx).and_then(|t| t.editor.clone())
+            {
+                ed.update(cx, |st, cx| st.focus(window, cx));
+            }
+        } else {
+            self.queue_diagrams_for_tab_index(sec_idx, cx);
+            window.focus(&self.focus_handle, cx);
+        }
+        self.persist_session_async(Some(window), cx);
+        cx.notify();
+    }
+
+    pub fn toggle_dual_sync_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dual_sync_scroll = !self.dual_sync_scroll;
+        self.reset_dual_sync_state();
+        self.persist_session_async(Some(window), cx);
+        self.set_status(
+            if self.dual_sync_scroll {
+                "Dual-pane synchronized scrolling enabled"
+            } else {
+                "Dual-pane synchronized scrolling disabled"
+            },
+            cx,
+        );
+    }
+
+    pub fn handle_secondary_block_double_click(
+        &mut self,
+        source_line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sec_idx) = self.secondary_tab_index else {
+            return;
+        };
+        if !self.settings.double_click_to_edit {
+            return;
+        }
+        if self.active_tab_index == Some(sec_idx)
+            && self
+                .active_tab()
+                .is_some_and(|t| matches!(t.mode, ViewMode::Edit | ViewMode::Split))
+        {
+            self.position_active_editor_at_line(source_line.max(1), window, cx);
+            return;
+        }
+        self.set_secondary_mode(ViewMode::Edit, window, cx);
+        if let Some(editor) = self.tabs.get(sec_idx).and_then(|t| t.editor.clone()) {
+            let line_0based = source_line.saturating_sub(1) as u32;
+            let pos = lsp_types::Position::new(line_0based, 0);
+            editor.update(cx, |state, cx| {
+                state.set_cursor_position(pos, window, cx);
+                let line_h = state.line_height().map(f32::from).unwrap_or(21.0).max(8.0);
+                let desired_top = line_0based.saturating_sub(4) as f64;
+                state.set_scroll_y_f64(-(desired_top * line_h as f64), cx);
+                state.focus(window, cx);
+            });
+        }
+        self.set_status(
+            format!("Editing secondary pane at line {}", source_line.max(1)),
+            cx,
+        );
+    }
+
+    fn reset_dual_sync_state(&mut self) {
+        self.last_dual_primary_scroll_y = None;
+        self.last_dual_secondary_scroll_y = None;
+        self.dual_sync_lock = None;
+    }
+
+    fn ensure_active_editor_subscribed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab_idx) = self.active_tab_index {
+            self.ensure_editor_subscribed_for_tab(tab_idx, window, cx);
+        }
+    }
+
+    fn ensure_editor_subscribed_for_tab(
+        &mut self,
+        tab_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let settings_snapshot = self.settings.clone();
         let Some(tab) = self.tabs.get_mut(tab_idx) else {
             return;
@@ -4619,6 +4947,10 @@ impl VmdApp {
             PaletteActionKind::CopyRichHtml => self.copy_active_tab_rich_html(cx),
             PaletteActionKind::PrintDocument => self.print_active_tab(cx),
             PaletteActionKind::ToggleDiffView => self.toggle_diff_view(window, cx),
+            PaletteActionKind::OpenToSide => self.open_active_or_next_to_side(window, cx),
+            PaletteActionKind::CloseSidePane => self.close_side_pane(window, cx),
+            PaletteActionKind::SwapPanes => self.swap_panes(window, cx),
+            PaletteActionKind::ToggleDualSyncScroll => self.toggle_dual_sync_scroll(window, cx),
             PaletteActionKind::ToggleWritingSquigglies => self.toggle_writing_squigglies(window, cx),
             PaletteActionKind::ToggleWritingPopover => self.toggle_writing_popover(window, cx),
             PaletteActionKind::ToggleSpellCheck => {
@@ -5161,7 +5493,12 @@ impl VmdApp {
     }
 
     pub fn save_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab_idx) = self.active_tab_index {
+        let target_idx = if self.active_pane == ActivePane::Secondary {
+            self.secondary_tab_index.or(self.active_tab_index)
+        } else {
+            self.active_tab_index
+        };
+        if let Some(tab_idx) = target_idx {
             self.save_tab_at(tab_idx, window, cx);
         }
     }
@@ -6056,10 +6393,14 @@ impl VmdApp {
     pub fn build_session_snapshot(&self, window: Option<&Window>) -> SessionState {
         let mut open_tabs = Vec::new();
         let mut active_tab_index = None;
+        let mut secondary_tab_index = None;
         for (idx, tab) in self.tabs.iter().enumerate() {
             if let Some(path) = &tab.path {
                 if self.active_tab_index == Some(idx) {
                     active_tab_index = Some(open_tabs.len());
+                }
+                if self.secondary_tab_index == Some(idx) {
+                    secondary_tab_index = Some(open_tabs.len());
                 }
                 open_tabs.push(SessionTab {
                     path: path.clone(),
@@ -6083,6 +6424,9 @@ impl VmdApp {
         SessionState {
             open_tabs,
             active_tab_index,
+            secondary_tab_index,
+            secondary_mode: self.secondary_mode,
+            dual_sync_scroll: self.dual_sync_scroll,
             workspace_root: self.explorer.root.clone(),
             sidebar_open: if self.slide_mode {
                 self.slide_prev_sidebar_open
@@ -6118,7 +6462,18 @@ impl VmdApp {
     }
 
     pub fn queue_diagrams_for_active_tab(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
+        if let Some(idx) = self.active_tab_index {
+            self.queue_diagrams_for_tab_index(idx, cx);
+        }
+        if let Some(sec_idx) = self.secondary_tab_index
+            && Some(sec_idx) != self.active_tab_index
+        {
+            self.queue_diagrams_for_tab_index(sec_idx, cx);
+        }
+    }
+
+    pub fn queue_diagrams_for_tab_index(&mut self, tab_idx: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(tab_idx) else {
             return;
         };
         let mut jobs: Vec<(DiagramDialect, String, u64)> = Vec::new();
@@ -6344,6 +6699,82 @@ impl VmdApp {
             self.last_synced_editor_scroll_y = Some(editor_y);
             self.last_synced_viewer_scroll_y = Some(viewer_y);
             self.last_synced_editor_cursor_line = Some(cursor_line);
+        }
+    }
+
+    /// Synchronizes vertical scroll ratios between Primary and Secondary panes when
+    /// dual-pane side-by-side comparison and `dual_sync_scroll` are active.
+    fn sync_dual_pane_scroll(&mut self) {
+        if !self.dual_sync_scroll
+            || self.settings_open
+            || self.graph_open
+            || self.slide_mode
+            || self.diff_view_open
+        {
+            return;
+        }
+        let (Some(primary_idx), Some(_sec_idx)) = (self.active_tab_index, self.secondary_tab_index)
+        else {
+            return;
+        };
+        let Some(primary_tab) = self.tabs.get(primary_idx) else {
+            return;
+        };
+        if primary_tab.mode == ViewMode::Edit || self.secondary_mode == ViewMode::Edit {
+            return;
+        }
+
+        let primary_scroll = primary_tab.viewer_scroll.clone();
+        let secondary_scroll = self.secondary_scroll.clone();
+
+        let primary_y = f32::from(primary_scroll.offset().y);
+        let primary_max = f32::from(primary_scroll.max_offset().y).abs();
+        let secondary_y = f32::from(secondary_scroll.offset().y);
+        let secondary_max = f32::from(secondary_scroll.max_offset().y).abs();
+
+        let now = Instant::now();
+        let lock_active = self.dual_sync_lock.and_then(|(src, at)| {
+            if now.duration_since(at) < Duration::from_millis(180) {
+                Some(src)
+            } else {
+                None
+            }
+        });
+        if lock_active.is_none() {
+            self.dual_sync_lock = None;
+        }
+
+        let primary_moved = self
+            .last_dual_primary_scroll_y
+            .is_some_and(|prev| (primary_y - prev).abs() >= 1.0);
+        let secondary_moved = self
+            .last_dual_secondary_scroll_y
+            .is_some_and(|prev| (secondary_y - prev).abs() >= 1.0);
+
+        if primary_moved && !secondary_moved && lock_active != Some(ActivePane::Secondary) {
+            self.last_dual_primary_scroll_y = Some(primary_y);
+            if let Some(target_sec_y) =
+                compute_dual_sync_target_y(primary_y, primary_max, secondary_max)
+                && (target_sec_y - secondary_y).abs() >= 1.5
+            {
+                secondary_scroll.set_offset(point(px(0.), px(target_sec_y)));
+                self.last_dual_secondary_scroll_y = Some(target_sec_y);
+                self.dual_sync_lock = Some((ActivePane::Primary, now));
+            }
+        } else if secondary_moved && !primary_moved && lock_active != Some(ActivePane::Primary) {
+            self.last_dual_secondary_scroll_y = Some(secondary_y);
+            if let Some(target_pri_y) =
+                compute_dual_sync_target_y(secondary_y, secondary_max, primary_max)
+                && (target_pri_y - primary_y).abs() >= 1.5
+            {
+                self.cancel_smooth_scroll();
+                primary_scroll.set_offset(point(px(0.), px(target_pri_y)));
+                self.last_dual_primary_scroll_y = Some(target_pri_y);
+                self.dual_sync_lock = Some((ActivePane::Secondary, now));
+            }
+        } else {
+            self.last_dual_primary_scroll_y = Some(primary_y);
+            self.last_dual_secondary_scroll_y = Some(secondary_y);
         }
     }
 
@@ -6936,6 +7367,59 @@ impl VmdApp {
         self.toggle_diff_view(window, cx);
     }
 
+    fn on_open_to_side(
+        &mut self,
+        _: &OpenToSideAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.secondary_tab_index.is_some() {
+            self.focus_pane(ActivePane::Secondary, window, cx);
+        } else {
+            self.open_active_or_next_to_side(window, cx);
+        }
+    }
+
+    fn on_close_side_pane(
+        &mut self,
+        _: &CloseSidePaneAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_side_pane(window, cx);
+    }
+
+    fn on_swap_panes(&mut self, _: &SwapPanesAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.swap_panes(window, cx);
+    }
+
+    fn on_focus_primary_pane(
+        &mut self,
+        _: &FocusPrimaryPaneAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_pane(ActivePane::Primary, window, cx);
+    }
+
+    fn on_focus_secondary_pane(
+        &mut self,
+        _: &FocusSecondaryPaneAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_pane(ActivePane::Secondary, window, cx);
+    }
+
+    fn on_toggle_dual_sync_scroll(
+        &mut self,
+        _: &ToggleDualSyncScrollAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_dual_sync_scroll(window, cx);
+    }
+
     fn on_apply_writing_fix(
         &mut self,
         action: &ApplyWritingFixAction,
@@ -7205,6 +7689,7 @@ fn collect_complex_inline_math(blocks: &[Block], out: &mut Vec<String>) {
 impl Render for VmdApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_split_scroll(window, cx);
+        self.sync_dual_pane_scroll();
         let palette = VmdPalette::for_theme(self.settings.app_theme);
 
         let viewport = window.viewport_size();
@@ -7244,7 +7729,7 @@ impl Render for VmdApp {
                 crate::ui::diff::render_diff_surface(self, tab, &palette, viewport, window, cx)
                     .into_any_element()
             } else {
-                match tab.mode {
+                let primary_body: AnyElement = match tab.mode {
                 ViewMode::View => {
                     render_markdown_viewer(self, tab, &palette, window, cx).into_any_element()
                 }
@@ -7286,6 +7771,12 @@ impl Render for VmdApp {
                                 .px(px(36.))
                                 .pt(px(44.))
                                 .pb(px(32.))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.set_active_pane(ActivePane::Primary, cx);
+                                    }),
+                                )
                                 .child(
                                     div()
                                         .w_full()
@@ -7300,6 +7791,12 @@ impl Render for VmdApp {
                                 .size_full()
                                 .bg(palette.editor_bg)
                                 .pt(px(32.))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.set_active_pane(ActivePane::Primary, cx);
+                                    }),
+                                )
                                 .child(editor_widget)
                                 .into_any_element()
                         } else {
@@ -7307,6 +7804,12 @@ impl Render for VmdApp {
                                 .key_context("VmdEditor")
                                 .size_full()
                                 .bg(palette.editor_bg)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.set_active_pane(ActivePane::Primary, cx);
+                                    }),
+                                )
                                 .child(editor_widget)
                                 .into_any_element()
                         }
@@ -7323,6 +7826,12 @@ impl Render for VmdApp {
                             .key_context("VmdEditor")
                             .size_full()
                             .bg(palette.editor_bg)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_active_pane(ActivePane::Primary, cx);
+                                }),
+                            )
                             .child(
                                 Editor::new(editor)
                                     .bordered(false)
@@ -7376,6 +7885,465 @@ impl Render for VmdApp {
                         split.into_any_element()
                     }
                 }
+                };
+
+                if let Some(sec_idx) = self.secondary_tab_index
+                    && let Some(sec_tab) = self.tabs.get(sec_idx)
+                {
+                    let primary_focused = self.active_pane == ActivePane::Primary;
+                    let sec_focused = self.active_pane == ActivePane::Secondary;
+                    let primary_title = tab.title.clone();
+                    let primary_dirty = tab.is_dirty();
+                    let sec_title = sec_tab.title.clone();
+                    let sec_dirty = sec_tab.is_dirty();
+                    let sec_mode = self.secondary_mode;
+                    let same_tab = self.active_tab_index == Some(sec_idx);
+                    let primary_using_editor = matches!(tab.mode, ViewMode::Edit | ViewMode::Split);
+                    let can_render_sec_editor =
+                        sec_mode != ViewMode::View && !(same_tab && primary_using_editor);
+                    let multi_tabs = self.tabs.len() > 1;
+                    let sync_on = self.dual_sync_scroll;
+
+                    let secondary_body: AnyElement = if can_render_sec_editor
+                        && let Some(editor) = &sec_tab.editor
+                    {
+                        let app_weak = cx.entity().downgrade();
+                        let editor_for_menu = editor.clone();
+                        let writing_shared = sec_tab.writing_shared.clone();
+                        div()
+                            .key_context("VmdEditor")
+                            .size_full()
+                            .bg(palette.editor_bg)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_active_pane(ActivePane::Secondary, cx);
+                                }),
+                            )
+                            .child(
+                                Editor::new(editor)
+                                    .bordered(false)
+                                    .appearance(false)
+                                    .h_full()
+                                    .w_full()
+                                    .context_menu(move |menu, _, cx| {
+                                        build_editor_writing_context_menu(
+                                            menu,
+                                            editor_for_menu.read(cx),
+                                            &writing_shared,
+                                        )
+                                    })
+                                    .on_paste(move |clip, window, cx| {
+                                        if clip.text().is_some_and(|t| !t.is_empty()) {
+                                            return false;
+                                        }
+                                        app_weak
+                                            .update(cx, |this, cx| {
+                                                this.try_paste_clipboard_image(window, cx)
+                                            })
+                                            .unwrap_or(false)
+                                    }),
+                            )
+                            .into_any_element()
+                    } else {
+                        render_markdown_viewer_for_pane(
+                            self,
+                            sec_tab,
+                            &self.secondary_scroll,
+                            true,
+                            &palette,
+                            window,
+                            cx,
+                        )
+                        .into_any_element()
+                    };
+
+                    let primary_pane = div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .bg(palette.editor_bg)
+                        .child(
+                            div()
+                                .id("dual-pane-primary-header")
+                                .h(px(28.))
+                                .w_full()
+                                .px(px(10.))
+                                .bg(palette.sidebar_bg)
+                                .border_t_2()
+                                .border_b_1()
+                                .border_color(if primary_focused {
+                                    palette.accent
+                                } else {
+                                    palette.border_subtle
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.focus_pane(ActivePane::Primary, window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .min_w_0()
+                                        .child(
+                                            Icon::new(IconName::FileText)
+                                                .size(px(12.))
+                                                .text_color(if primary_focused {
+                                                    palette.accent
+                                                } else {
+                                                    palette.fg_muted
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(if primary_focused {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if primary_focused {
+                                                    palette.fg_heading
+                                                } else {
+                                                    palette.fg_muted
+                                                })
+                                                .truncate()
+                                                .child(primary_title),
+                                        )
+                                        .when(primary_dirty, |el| {
+                                            el.child(
+                                                div()
+                                                    .size(px(6.))
+                                                    .rounded_full()
+                                                    .bg(palette.dirty_dot),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(if primary_focused {
+                                            palette.accent
+                                        } else {
+                                            palette.fg_muted
+                                        })
+                                        .child("Primary"),
+                                ),
+                        )
+                        .child(div().flex_1().min_h_0().w_full().child(primary_body));
+
+                    let secondary_pane = div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .bg(palette.editor_bg)
+                        .border_l_1()
+                        .border_color(palette.border)
+                        .child(
+                            div()
+                                .id("dual-pane-secondary-header")
+                                .h(px(28.))
+                                .w_full()
+                                .px(px(8.))
+                                .bg(palette.sidebar_bg)
+                                .border_t_2()
+                                .border_b_1()
+                                .border_color(if sec_focused {
+                                    palette.accent
+                                } else {
+                                    palette.border_subtle
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.set_active_pane(ActivePane::Secondary, cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .min_w_0()
+                                        .when(multi_tabs, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("sec-pane-prev-tab")
+                                                    .size(px(20.))
+                                                    .rounded(px(3.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_color(palette.fg_muted)
+                                                    .cursor_pointer()
+                                                    .tooltip(tip("Previous tab in side pane"))
+                                                    .hover(|s| {
+                                                        s.bg(palette.hover_bg)
+                                                            .text_color(palette.fg)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.cycle_secondary_tab(false, window, cx);
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::ChevronLeft)
+                                                            .size(px(12.)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sec-pane-next-tab")
+                                                    .size(px(20.))
+                                                    .rounded(px(3.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_color(palette.fg_muted)
+                                                    .cursor_pointer()
+                                                    .tooltip(tip("Next tab in side pane"))
+                                                    .hover(|s| {
+                                                        s.bg(palette.hover_bg)
+                                                            .text_color(palette.fg)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.cycle_secondary_tab(true, window, cx);
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::ChevronRight)
+                                                            .size(px(12.)),
+                                                    ),
+                                            )
+                                        })
+                                        .child(
+                                            Icon::new(IconName::FileText)
+                                                .size(px(12.))
+                                                .text_color(if sec_focused {
+                                                    palette.accent
+                                                } else {
+                                                    palette.fg_muted
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(if sec_focused {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if sec_focused {
+                                                    palette.fg_heading
+                                                } else {
+                                                    palette.fg_muted
+                                                })
+                                                .truncate()
+                                                .child(sec_title),
+                                        )
+                                        .when(sec_dirty, |el| {
+                                            el.child(
+                                                div()
+                                                    .size(px(6.))
+                                                    .rounded_full()
+                                                    .bg(palette.dirty_dot),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .flex_shrink_0()
+                                        // Independent View / Edit mode toggle
+                                        .child(
+                                            div()
+                                                .id("sec-pane-mode-view")
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(3.))
+                                                .text_size(px(10.))
+                                                .cursor_pointer()
+                                                .bg(if sec_mode == ViewMode::View {
+                                                    palette.accent
+                                                } else {
+                                                    transparent_black()
+                                                })
+                                                .text_color(if sec_mode == ViewMode::View {
+                                                    rgb(0xffffff).into()
+                                                } else {
+                                                    palette.fg_muted
+                                                })
+                                                .hover(|s| {
+                                                    if sec_mode == ViewMode::View {
+                                                        s
+                                                    } else {
+                                                        s.bg(palette.hover_bg)
+                                                            .text_color(palette.fg)
+                                                    }
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_secondary_mode(
+                                                        ViewMode::View,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("View"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("sec-pane-mode-edit")
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(3.))
+                                                .text_size(px(10.))
+                                                .cursor_pointer()
+                                                .bg(if sec_mode != ViewMode::View {
+                                                    palette.accent
+                                                } else {
+                                                    transparent_black()
+                                                })
+                                                .text_color(if sec_mode != ViewMode::View {
+                                                    rgb(0xffffff).into()
+                                                } else {
+                                                    palette.fg_muted
+                                                })
+                                                .tooltip(tip(if same_tab && primary_using_editor {
+                                                    "Viewing same tab — edit in Primary pane"
+                                                } else {
+                                                    "Edit secondary document independently"
+                                                }))
+                                                .hover(|s| {
+                                                    if sec_mode != ViewMode::View {
+                                                        s
+                                                    } else {
+                                                        s.bg(palette.hover_bg)
+                                                            .text_color(palette.fg)
+                                                    }
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_secondary_mode(
+                                                        ViewMode::Edit,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("Edit"),
+                                        )
+                                        // Synchronized comparison scroll toggle
+                                        .child(
+                                            div()
+                                                .id("sec-pane-sync-scroll")
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(3.))
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .cursor_pointer()
+                                                .bg(if sync_on {
+                                                    palette.accent_soft
+                                                } else {
+                                                    transparent_black()
+                                                })
+                                                .text_color(if sync_on {
+                                                    palette.accent
+                                                } else {
+                                                    palette.fg_muted
+                                                })
+                                                .tooltip(tip_action(
+                                                    if sync_on {
+                                                        "Synchronized dual-pane scrolling ON — click to unlock"
+                                                    } else {
+                                                        "Sync scroll between left and right documents"
+                                                    },
+                                                    ToggleDualSyncScrollAction,
+                                                ))
+                                                .hover(|s| {
+                                                    s.bg(palette.hover_bg).text_color(palette.fg)
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_dual_sync_scroll(window, cx);
+                                                }))
+                                                .child(if sync_on { "Sync ●" } else { "Sync" }),
+                                        )
+                                        // Swap primary <-> secondary panes
+                                        .child(
+                                            div()
+                                                .id("sec-pane-swap")
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(3.))
+                                                .text_size(px(11.))
+                                                .text_color(palette.fg_muted)
+                                                .cursor_pointer()
+                                                .tooltip(tip_action(
+                                                    "Swap Primary and Secondary Panes",
+                                                    SwapPanesAction,
+                                                ))
+                                                .hover(|s| {
+                                                    s.bg(palette.hover_bg).text_color(palette.fg)
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.swap_panes(window, cx);
+                                                }))
+                                                .child("⇄"),
+                                        )
+                                        // Close secondary pane
+                                        .child(
+                                            div()
+                                                .id("sec-pane-close")
+                                                .p(px(2.))
+                                                .rounded(px(3.))
+                                                .text_color(palette.fg_muted)
+                                                .cursor_pointer()
+                                                .tooltip(tip_action(
+                                                    "Close Side Pane",
+                                                    CloseSidePaneAction,
+                                                ))
+                                                .hover(|s| {
+                                                    s.bg(palette.hover_bg).text_color(palette.fg)
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.close_side_pane(window, cx);
+                                                }))
+                                                .child(Icon::new(IconName::Close).size(px(11.))),
+                                        ),
+                                ),
+                        )
+                        .child(div().flex_1().min_h_0().w_full().child(secondary_body));
+
+                    h_resizable("vmd-dual-pane")
+                        .child(
+                            resizable_panel()
+                                .size_range(px(280.)..px(2800.))
+                                .child(primary_pane),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size_range(px(280.)..px(2800.))
+                                .child(secondary_pane),
+                        )
+                        .into_any_element()
+                } else {
+                    primary_body
                 }
             }
         } else {
@@ -7767,6 +8735,12 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_export_pdf))
             .on_action(cx.listener(Self::on_copy_rich_html))
             .on_action(cx.listener(Self::on_toggle_diff_view))
+            .on_action(cx.listener(Self::on_open_to_side))
+            .on_action(cx.listener(Self::on_close_side_pane))
+            .on_action(cx.listener(Self::on_swap_panes))
+            .on_action(cx.listener(Self::on_focus_primary_pane))
+            .on_action(cx.listener(Self::on_focus_secondary_pane))
+            .on_action(cx.listener(Self::on_toggle_dual_sync_scroll))
             .on_action(cx.listener(Self::on_apply_writing_fix))
             .on_action(cx.listener(Self::on_learn_writing_word))
             .on_action(cx.listener(Self::on_ignore_writing_word))
@@ -7943,6 +8917,18 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-c", CopyRichHtmlAction, None),
         KeyBinding::new("ctrl-alt-d", ToggleDiffViewAction, None),
         KeyBinding::new("cmd-alt-d", ToggleDiffViewAction, None),
+        KeyBinding::new("ctrl-\\", OpenToSideAction, None),
+        KeyBinding::new("cmd-\\", OpenToSideAction, None),
+        KeyBinding::new("ctrl-alt-\\", CloseSidePaneAction, None),
+        KeyBinding::new("cmd-alt-\\", CloseSidePaneAction, None),
+        KeyBinding::new("ctrl-k left", FocusPrimaryPaneAction, None),
+        KeyBinding::new("cmd-k left", FocusPrimaryPaneAction, None),
+        KeyBinding::new("ctrl-k right", FocusSecondaryPaneAction, None),
+        KeyBinding::new("cmd-k right", FocusSecondaryPaneAction, None),
+        KeyBinding::new("ctrl-alt-left", FocusPrimaryPaneAction, None),
+        KeyBinding::new("ctrl-alt-right", FocusSecondaryPaneAction, None),
+        KeyBinding::new("ctrl-alt-y", ToggleDualSyncScrollAction, None),
+        KeyBinding::new("cmd-alt-y", ToggleDualSyncScrollAction, None),
         KeyBinding::new("ctrl-/", ToggleShortcutsHelpAction, None),
         KeyBinding::new("cmd-/", ToggleShortcutsHelpAction, None),
         KeyBinding::new("shift-f1", ToggleShortcutsHelpAction, None),
@@ -7987,6 +8973,40 @@ const SMOOTH_SCROLL_SNAP_EPSILON: f32 = 0.75;
 
 fn compute_page_scroll_delta(viewport_height: f32) -> f32 {
     (viewport_height * PAGE_SCROLL_VIEWPORT_FRACTION).max(180.0)
+}
+
+fn remap_secondary_index_after_close(
+    secondary: Option<usize>,
+    closed_idx: usize,
+) -> Option<usize> {
+    let sec = secondary?;
+    if sec == closed_idx {
+        None
+    } else if closed_idx < sec {
+        Some(sec - 1)
+    } else {
+        Some(sec)
+    }
+}
+
+fn remap_secondary_index_after_filter(
+    keep_flags: &[bool],
+    secondary: Option<usize>,
+) -> Option<usize> {
+    let sec = secondary?;
+    if !*keep_flags.get(sec)? {
+        return None;
+    }
+    let new_idx = keep_flags[..sec].iter().filter(|&&k| k).count();
+    Some(new_idx)
+}
+
+fn compute_dual_sync_target_y(source_y: f32, source_max: f32, target_max: f32) -> Option<f32> {
+    if source_max <= 1.0 || target_max <= 1.0 {
+        return None;
+    }
+    let ratio = (source_y.abs() / source_max).clamp(0.0, 1.0);
+    Some(-(target_max * ratio))
 }
 
 fn compute_smooth_scroll_step(current_y: f32, target_y: f32) -> (f32, bool) {
@@ -8125,9 +9145,10 @@ pub(crate) fn compute_active_heading_index(
 #[cfg(test)]
 mod tab_bulk_close_tests {
     use super::{
-        compute_active_heading_index, compute_page_scroll_delta, compute_smooth_scroll_step,
-        line_to_viewer_ratio, recompute_active_index_after_filter,
-        recompute_active_index_after_truncate, viewer_ratio_to_source_line,
+        compute_active_heading_index, compute_dual_sync_target_y, compute_page_scroll_delta,
+        compute_smooth_scroll_step, line_to_viewer_ratio, recompute_active_index_after_filter,
+        recompute_active_index_after_truncate, remap_secondary_index_after_close,
+        remap_secondary_index_after_filter, viewer_ratio_to_source_line,
     };
     use crate::markdown::parse_markdown;
 
@@ -8253,5 +9274,29 @@ Closing paragraph.
             recompute_active_index_after_filter(&[false, false], Some(1)),
             None
         );
+    }
+
+    #[test]
+    fn dual_pane_secondary_index_remaps_and_sync_scroll_scales_proportionally() {
+        // Closing a tab before secondary decrements it; closing secondary clears it
+        assert_eq!(remap_secondary_index_after_close(Some(2), 0), Some(1));
+        assert_eq!(remap_secondary_index_after_close(Some(2), 2), None);
+        assert_eq!(remap_secondary_index_after_close(Some(1), 3), Some(1));
+        assert_eq!(remap_secondary_index_after_close(None, 0), None);
+
+        // Filtering saved tabs keeps secondary if dirty, drops if closed
+        assert_eq!(
+            remap_secondary_index_after_filter(&[false, true, false, true], Some(3)),
+            Some(1)
+        );
+        assert_eq!(
+            remap_secondary_index_after_filter(&[false, true, false, true], Some(2)),
+            None
+        );
+
+        // Dual-pane scroll ratio maps proportionally across different document lengths
+        assert_eq!(compute_dual_sync_target_y(-500.0, 1000.0, 2000.0), Some(-1000.0));
+        assert_eq!(compute_dual_sync_target_y(-1200.0, 1000.0, 400.0), Some(-400.0));
+        assert_eq!(compute_dual_sync_target_y(0.0, 0.0, 400.0), None);
     }
 }

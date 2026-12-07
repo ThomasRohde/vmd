@@ -36,6 +36,9 @@ pub struct SavedWindowBounds {
 pub struct SessionState {
     pub open_tabs: Vec<SessionTab>,
     pub active_tab_index: Option<usize>,
+    pub secondary_tab_index: Option<usize>,
+    pub secondary_mode: ViewMode,
+    pub dual_sync_scroll: bool,
     pub workspace_root: Option<PathBuf>,
     pub sidebar_open: bool,
     pub sidebar_tab: SavedSidebarTab,
@@ -50,6 +53,9 @@ impl Default for SessionState {
         Self {
             open_tabs: Vec::new(),
             active_tab_index: None,
+            secondary_tab_index: None,
+            secondary_mode: ViewMode::View,
+            dual_sync_scroll: false,
             workspace_root: None,
             sidebar_open: true,
             sidebar_tab: SavedSidebarTab::Explorer,
@@ -123,6 +129,9 @@ mod tests {
                 },
             ],
             active_tab_index: Some(1),
+            secondary_tab_index: Some(0),
+            secondary_mode: ViewMode::Edit,
+            dual_sync_scroll: true,
             workspace_root: Some(PathBuf::from(r"C:\Docs")),
             sidebar_open: false,
             sidebar_tab: SavedSidebarTab::Outline,
@@ -142,6 +151,9 @@ mod tests {
         let loaded = SessionState::load_from(&file);
         assert_eq!(loaded.open_tabs, session.open_tabs);
         assert_eq!(loaded.active_tab_index, Some(1));
+        assert_eq!(loaded.secondary_tab_index, Some(0));
+        assert_eq!(loaded.secondary_mode, ViewMode::Edit);
+        assert!(loaded.dual_sync_scroll);
         assert_eq!(loaded.workspace_root, session.workspace_root);
         assert!(!loaded.sidebar_open);
         assert_eq!(loaded.sidebar_tab, SavedSidebarTab::Outline);

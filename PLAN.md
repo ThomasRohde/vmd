@@ -9,7 +9,7 @@
 | 2 | Bidirectional Split-Pane Sync Scroll, Double-Click-to-Edit & Floating Sticky TOC | `Done` | Reading & Authoring Flow |
 | 3 | Native Slide Deck / Presentation Mode (`Shift+F5`) | `Done` | Presentations & Zen Mode |
 | 4 | Rich Git Diff Mode & Per-Block Accept/Revert for Agent Edits | `Done` | Git & Agentic Sidecar |
-| 5 | Side-by-Side Document Comparison (Dual-File Split Tabs) | `Planned` | Multi-Document Workspace |
+| 5 | Side-by-Side Document Comparison (Dual-File Split Tabs) | `Done` | Multi-Document Workspace |
 | 6 | Smart Markdown Table Tools & Editor Slash Commands (`/`) | `Planned` | Authoring Experience |
 | 7 | Live Embedded OKF/Vault Query Tables (Dataview-Lite) & Health Dashboard | `Planned` | OKF & Vault PKM |
 | 8 | Workspace Find & Replace (`Ctrl+Shift+H`), Drag-and-Drop & Smart Paste | `Planned` | Vault Productivity |
@@ -81,11 +81,11 @@
 
 ## Feature 5: Side-by-Side Document Comparison (Dual-File Split Tabs)
 
-**Status:** `Planned`
+**Status:** `Done`
 
-- [ ] Secondary editor/viewer pane allowing two different tabs side-by-side (`Alt+Click` tab or Tab context menu → *Open to the Side*).
-- [ ] Independent View/Edit mode and scroll state per pane, with optional synchronized scrolling for side-by-side comparison.
-- [ ] Session persistence for dual-pane layout and keyboard focus switching (`Ctrl+K ←/→`).
+- [x] Secondary editor/viewer pane allowing two different tabs side-by-side (`Alt+Click` tab or Tab context menu → *Open to the Side*).
+- [x] Independent View/Edit mode and scroll state per pane, with optional synchronized scrolling for side-by-side comparison.
+- [x] Session persistence for dual-pane layout and keyboard focus switching (`Ctrl+K ←/→`).
 
 ---
 

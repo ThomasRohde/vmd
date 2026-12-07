@@ -22,6 +22,18 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.7.0] - 2026-12-07
+
+### Added
+
+- **Side-by-Side Document Comparison / Dual-File Split Tabs (`Alt+Click` tab / `Ctrl+\`, `src/app.rs`, `src/ui/viewer.rs`, `src/ui/tabs.rs`, `src/state/session.rs`)**:
+  - Resizable dual-pane layout (`h_resizable`) allowing any two open tabs to be viewed or edited side-by-side with independent `View` / `Edit` modes, independent `ScrollHandle`s, salted GPUI element IDs, double-click-to-edit in both panes, and full Tree-sitter/writing/diagram subscriptions for both documents.
+  - Compact `28px` pane headers with active-pane accent indicators, `‹` / `›` tab cyclers on the secondary pane, independent **`View` / `Edit`** mode pills, optional **`Sync`** proportional scroll lock (`Ctrl+Alt+Y`) with 180 ms directional anti-jitter cooldown, **`⇄` Swap Panes**, and **`×` Close Side Pane** (`Ctrl+Alt+\`).
+  - Entry points via **`Alt+Click`** on any tab, Tab right-click context menu (**Open to the Side** / **Close Side Pane**), Tab Bar **`Side`** pill, and Command Palette actions, plus keyboard focus switching via **`Ctrl+K ←/→`** (and **`Ctrl+Alt+←/→`** inside the editor).
+  - Full session persistence (`secondary_tab_index`, `secondary_mode`, `dual_sync_scroll`) in `session.json` with safe tab-close index remapping and updated GitHub Pages documentation.
+
+---
+
 ## [1.6.0] - 2026-12-07
 
 ### Added

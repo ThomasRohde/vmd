@@ -8,8 +8,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{
-    LightboxContent, NewFileAction, OpenCommandPalette, OpenFileAction, OpenFolderAction,
-    ReviewDraftTarget, ToggleFloatingTocAction, VmdApp, compute_active_heading_index,
+    ActivePane, LightboxContent, NewFileAction, OpenCommandPalette, OpenFileAction,
+    OpenFolderAction, ReviewDraftTarget, ToggleFloatingTocAction, VmdApp,
+    compute_active_heading_index,
 };
 use crate::cli::heading_slug;
 use crate::diagrams::{DiagramCacheKey, DiagramEntry};
@@ -23,10 +24,24 @@ use crate::ui::sidebar::short_path_label;
 use crate::ui::{VmdPalette, tip, tip_action};
 use crate::workspace::byte_offset_to_line;
 
-/// Renders the GPU-accelerated Markdown reading surface for the active tab.
+/// Renders the GPU-accelerated Markdown reading surface for the primary active tab.
 pub fn render_markdown_viewer(
     app: &VmdApp,
     tab: &DocumentTab,
+    palette: &VmdPalette,
+    window: &mut Window,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    render_markdown_viewer_for_pane(app, tab, &tab.viewer_scroll, false, palette, window, cx)
+}
+
+/// Renders the GPU-accelerated Markdown reading surface for either the primary or
+/// secondary side-by-side comparison pane with an independent scroll handle and salted IDs.
+pub fn render_markdown_viewer_for_pane(
+    app: &VmdApp,
+    tab: &DocumentTab,
+    scroll_handle: &ScrollHandle,
+    is_secondary: bool,
     palette: &VmdPalette,
     window: &mut Window,
     cx: &mut Context<VmdApp>,
@@ -55,7 +70,7 @@ pub fn render_markdown_viewer(
         .map(|p| app.reviews.comments_for_file(p, true))
         .unwrap_or_default();
 
-    let active_find_block = if app.find_open && !app.find_matches.is_empty() {
+    let active_find_block = if !is_secondary && app.find_open && !app.find_matches.is_empty() {
         app.find_matches.get(app.find_cursor).copied()
     } else {
         None
@@ -63,7 +78,7 @@ pub fn render_markdown_viewer(
 
     let mut content_children: Vec<AnyElement> = Vec::with_capacity(tab.parsed.blocks.len() + 2);
 
-    if tab.parsed.frontmatter.is_some() || app.frontmatter_add_open {
+    if tab.parsed.frontmatter.is_some() || (!is_secondary && app.frontmatter_add_open) {
         if app.settings.dialect_okf
             && let Some(fm) = tab.parsed.frontmatter.as_ref()
         {
@@ -84,17 +99,19 @@ pub fn render_markdown_viewer(
                 );
             }
         }
-        content_children.push(
-            render_frontmatter(
-                app,
-                tab.parsed.frontmatter.as_ref(),
-                &tab.content,
-                tab.frontmatter_expanded,
-                palette,
-                cx,
-            )
-            .into_any_element(),
-        );
+        if !is_secondary {
+            content_children.push(
+                render_frontmatter(
+                    app,
+                    tab.parsed.frontmatter.as_ref(),
+                    &tab.content,
+                    tab.frontmatter_expanded,
+                    palette,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
     }
 
     let mut current_heading: Option<String> = None;
@@ -117,11 +134,12 @@ pub fn render_markdown_viewer(
         )
         .max(start_line);
 
+        let id_salt: usize = if is_secondary { 400_000 } else { 0 };
         let rendered_core = render_block(
             app,
             tab,
             block,
-            block_idx,
+            block_idx + id_salt,
             0,
             current_heading.as_deref(),
             start_line,
@@ -134,24 +152,29 @@ pub fn render_markdown_viewer(
             cx,
         );
 
-        let diff_kind = if app.settings.show_diff_gutter {
+        let diff_kind = if !is_secondary && app.settings.show_diff_gutter {
             tab.block_changes.get(&block_idx).copied()
         } else {
             None
         };
-        let is_find_match = app.find_open && app.find_matches.contains(&block_idx);
+        let is_find_match = !is_secondary && app.find_open && app.find_matches.contains(&block_idx);
         let is_active_find = active_find_block == Some(block_idx);
 
         // Attach any human review annotations anchored to lines within this block's span
-        let block_reviews: Vec<ReviewComment> = file_reviews
-            .iter()
-            .filter(|r| r.start_line >= start_line && r.start_line < next_start_line)
-            .cloned()
-            .collect();
-        let has_draft = app
-            .review_draft
-            .as_ref()
-            .is_some_and(|d| d.block_idx == block_idx);
+        let block_reviews: Vec<ReviewComment> = if is_secondary {
+            Vec::new()
+        } else {
+            file_reviews
+                .iter()
+                .filter(|r| r.start_line >= start_line && r.start_line < next_start_line)
+                .cloned()
+                .collect()
+        };
+        let has_draft = !is_secondary
+            && app
+                .review_draft
+                .as_ref()
+                .is_some_and(|d| d.block_idx == block_idx);
 
         let review_cards: Vec<AnyElement> = block_reviews
             .into_iter()
@@ -168,9 +191,21 @@ pub fn render_markdown_viewer(
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.set_active_pane(
+                        if is_secondary {
+                            ActivePane::Secondary
+                        } else {
+                            ActivePane::Primary
+                        },
+                        cx,
+                    );
                     if ev.click_count == 2 {
                         cx.stop_propagation();
-                        this.handle_viewer_block_double_click(start_line, window, cx);
+                        if is_secondary {
+                            this.handle_secondary_block_double_click(start_line, window, cx);
+                        } else {
+                            this.handle_viewer_block_double_click(start_line, window, cx);
+                        }
                     }
                 }),
             )
@@ -306,8 +341,8 @@ pub fn render_markdown_viewer(
         );
     }
 
-    let cur_scroll_y = f32::from(tab.viewer_scroll.offset().y).abs();
-    let max_scroll_y = f32::from(tab.viewer_scroll.max_offset().y).abs();
+    let cur_scroll_y = f32::from(scroll_handle.offset().y).abs();
+    let max_scroll_y = f32::from(scroll_handle.max_offset().y).abs();
     let scroll_ratio = if max_scroll_y > 1.0 {
         (cur_scroll_y / max_scroll_y).clamp(0.0, 1.0)
     } else {
@@ -317,7 +352,7 @@ pub fn render_markdown_viewer(
 
     let viewport = window.viewport_size();
     let viewer_w = {
-        let bounds_w = f32::from(tab.viewer_scroll.bounds().size.width);
+        let bounds_w = f32::from(scroll_handle.bounds().size.width);
         if bounds_w > 120.0 {
             bounds_w
         } else {
@@ -331,7 +366,9 @@ pub fn render_markdown_viewer(
         }
     };
     let right_margin = (viewer_w - app.settings.reader_max_width as f32) * 0.5;
-    let show_floating_toc = app.settings.viewer_floating_toc
+    let show_floating_toc = !is_secondary
+        && app.secondary_tab_index.is_none()
+        && app.settings.viewer_floating_toc
         && tab.mode == ViewMode::View
         && tab.parsed.headings.len() >= 2
         && right_margin >= 195.0;
@@ -361,15 +398,33 @@ pub fn render_markdown_viewer(
         .text_color(palette.fg)
         .child(
             div()
-                .id(("viewer-scroll", tab.id))
+                .id((
+                    if is_secondary {
+                        "viewer-scroll-secondary"
+                    } else {
+                        "viewer-scroll"
+                    },
+                    tab.id,
+                ))
                 .size_full()
                 .overflow_y_scroll()
-                .track_scroll(&tab.viewer_scroll)
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                    this.focus_viewer_surface(window, cx);
-                }))
-                .px(px(36.))
-                .pt(px(if app.zen_mode { 48. } else { 28. }))
+                .track_scroll(scroll_handle)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.set_active_pane(
+                            if is_secondary {
+                                ActivePane::Secondary
+                            } else {
+                                ActivePane::Primary
+                            },
+                            cx,
+                        );
+                        this.focus_viewer_surface(window, cx);
+                    }),
+                )
+                .px(px(if app.secondary_tab_index.is_some() { 24. } else { 36. }))
+                .pt(px(if app.zen_mode { 48. } else { 24. }))
                 .pb(px(if app.zen_mode { 44. } else { 28. }))
                 .child(
                     div()
@@ -383,7 +438,7 @@ pub fn render_markdown_viewer(
                         .children(content_children),
                 ),
         )
-        .when(app.zen_mode && max_scroll_y > 1.0, |el| {
+        .when(app.zen_mode && !is_secondary && max_scroll_y > 1.0, |el| {
             el.child(
                 div()
                     .absolute()
@@ -401,7 +456,7 @@ pub fn render_markdown_viewer(
             )
         })
         .when_some(floating_toc, |el, rail| el.child(rail))
-        .child(Scrollbar::vertical(&tab.viewer_scroll))
+        .child(Scrollbar::vertical(scroll_handle))
 }
 
 #[allow(clippy::too_many_arguments)]

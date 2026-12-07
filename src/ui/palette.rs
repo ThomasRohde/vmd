@@ -32,6 +32,10 @@ pub enum PaletteActionKind {
     CopyRichHtml,
     PrintDocument,
     ToggleDiffView,
+    OpenToSide,
+    CloseSidePane,
+    SwapPanes,
+    ToggleDualSyncScroll,
     ToggleWritingSquigglies,
     ToggleWritingPopover,
     ToggleSpellCheck,
@@ -644,6 +648,46 @@ fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
             ),
             shortcut: Some("Ctrl+Alt+D"),
             action: PaletteActionKind::ToggleDiffView,
+        },
+        PaletteItem {
+            icon: IconName::LayoutDashboard,
+            title: if app.secondary_tab_index.is_some() {
+                "View: Close Side-by-Side Comparison Pane".to_string()
+            } else {
+                "View: Open Document to the Side (Dual-Pane Comparison)".to_string()
+            },
+            detail: Some(
+                "Compare or edit two different tabs side-by-side (or Alt+Click any tab)"
+                    .to_string(),
+            ),
+            shortcut: Some(if app.secondary_tab_index.is_some() {
+                "Ctrl+Alt+\\"
+            } else {
+                "Ctrl+\\"
+            }),
+            action: if app.secondary_tab_index.is_some() {
+                PaletteActionKind::CloseSidePane
+            } else {
+                PaletteActionKind::OpenToSide
+            },
+        },
+        PaletteItem {
+            icon: IconName::RefreshCw,
+            title: "View: Swap Primary & Secondary Panes".to_string(),
+            detail: Some("Swap left and right documents in side-by-side comparison mode".to_string()),
+            shortcut: None,
+            action: PaletteActionKind::SwapPanes,
+        },
+        PaletteItem {
+            icon: IconName::Eye,
+            title: if app.dual_sync_scroll {
+                "View: Disable Dual-Pane Synchronized Scrolling".to_string()
+            } else {
+                "View: Enable Dual-Pane Synchronized Scrolling".to_string()
+            },
+            detail: Some("Proportionally synchronize scrolling across side-by-side panes".to_string()),
+            shortcut: Some("Ctrl+Alt+Y"),
+            action: PaletteActionKind::ToggleDualSyncScroll,
         },
         PaletteItem {
             icon: IconName::ChevronLeft,

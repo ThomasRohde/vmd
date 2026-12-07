@@ -3,9 +3,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{
-    CloseTabAction, CopyAgentContext, CopyReviewPrompt, GoToHeadingAction, ModeEdit, ModeSplit,
-    ModeView, NavBackAction, NavForwardAction, NewFileAction, NextExternalChange, SaveFileAction,
-    SidebarTab, ToggleBookmarkAction, VmdApp,
+    CloseSidePaneAction, CloseTabAction, CopyAgentContext, CopyReviewPrompt, GoToHeadingAction,
+    ModeEdit, ModeSplit, ModeView, NavBackAction, NavForwardAction, NewFileAction,
+    NextExternalChange, OpenToSideAction, SaveFileAction, SidebarTab, ToggleBookmarkAction,
+    VmdApp,
 };
 use crate::state::ViewMode;
 use crate::ui::palette::PaletteMode;
@@ -18,6 +19,7 @@ pub fn render_tab_bar(
     cx: &mut Context<VmdApp>,
 ) -> impl IntoElement {
     let active_idx = app.active_tab_index;
+    let secondary_idx = app.secondary_tab_index;
     let active_mode = app.active_tab().map(|t| t.mode);
     let active_dirty = app.active_tab().is_some_and(|t| t.is_dirty());
     let active_has_path = app.active_tab().is_some_and(|t| t.path.is_some());
@@ -117,6 +119,7 @@ pub fn render_tab_bar(
                 .children(tabs_data.into_iter().map(
                     |(idx, tab_id, title, full_path, dirty, ext_changes, conflict)| {
                         let is_active = active_idx == Some(idx);
+                        let is_secondary = secondary_idx == Some(idx);
                         div()
                             .id(("tab", tab_id))
                             .h_full()
@@ -141,7 +144,7 @@ pub fn render_tab_bar(
                             })
                             .text_xs()
                             .cursor_pointer()
-                            .tooltip(tip(full_path))
+                            .tooltip(tip(format!("{full_path}  (Alt+Click to open to the side)")))
                             .hover(|s| {
                                 if is_active {
                                     s
@@ -149,8 +152,12 @@ pub fn render_tab_bar(
                                     s.bg(palette.hover_bg).text_color(palette.fg)
                                 }
                             })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_tab(idx, window, cx);
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                if ev.modifiers().alt {
+                                    this.open_tab_to_side(idx, window, cx);
+                                } else {
+                                    this.select_tab(idx, window, cx);
+                                }
                             }))
                             .on_mouse_down(
                                 MouseButton::Right,
@@ -188,6 +195,18 @@ pub fn render_tab_bar(
                                     })
                                     .child(title),
                             )
+                            .when(is_secondary, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(4.))
+                                        .rounded(px(3.))
+                                        .bg(palette.accent_soft)
+                                        .text_size(px(9.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.accent)
+                                        .child("Side"),
+                                )
+                            })
                             .when(ext_changes > 0 && !dirty, |el| {
                                 el.child(
                                     div()
@@ -251,7 +270,52 @@ pub fn render_tab_bar(
                 .px(px(10.))
                 .flex_shrink_0()
                 .when_some(active_mode, |el, mode| {
+                    let dual_open = secondary_idx.is_some();
                     el.child(render_mode_switcher(mode, palette, cx))
+                        .child(
+                            div()
+                                .id("tabbar-dual-side-btn")
+                                .h(px(24.))
+                                .px(px(7.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .rounded(px(4.))
+                                .text_xs()
+                                .cursor_pointer()
+                                .bg(if dual_open {
+                                    palette.accent_soft
+                                } else {
+                                    transparent_black()
+                                })
+                                .text_color(if dual_open {
+                                    palette.accent
+                                } else {
+                                    palette.fg_muted
+                                })
+                                .when(dual_open, |el| {
+                                    el.tooltip(tip_action(
+                                        "Close Side-by-Side Comparison Pane",
+                                        CloseSidePaneAction,
+                                    ))
+                                })
+                                .when(!dual_open, |el| {
+                                    el.tooltip(tip_action(
+                                        "Compare Two Documents Side-by-Side (or Alt+Click any tab)",
+                                        OpenToSideAction,
+                                    ))
+                                })
+                                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if dual_open {
+                                        this.close_side_pane(window, cx);
+                                    } else {
+                                        this.open_active_or_next_to_side(window, cx);
+                                    }
+                                }))
+                                .child(Icon::new(IconName::LayoutDashboard).size(px(12.)))
+                                .child(if dual_open { "Side ●" } else { "Side" }),
+                        )
                         .when(active_has_path, |el| {
                             el.child(
                                 div()
@@ -747,6 +811,7 @@ pub fn render_tab_context_menu(
 
     let tab_count = app.tabs.len();
     let is_active = app.active_tab_index == Some(idx);
+    let is_secondary = app.secondary_tab_index == Some(idx);
     let tab_path = tab.path.clone();
     let has_path = tab_path.is_some();
     let is_bookmarked = tab_path
@@ -815,6 +880,27 @@ pub fn render_tab_context_menu(
                         cx.stop_propagation();
                     }),
                 )
+                // Group 0: Side-by-side comparison
+                .child(tab_menu_item(
+                    "tab-ctx-open-side",
+                    IconName::LayoutDashboard,
+                    if is_secondary {
+                        "Close Side Pane"
+                    } else {
+                        "Open to the Side"
+                    },
+                    Some("Alt+Click"),
+                    true,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        if is_secondary {
+                            this.close_side_pane(window, cx);
+                        } else {
+                            this.open_tab_to_side(idx, window, cx);
+                        }
+                    }),
+                ))
+                .child(sep(palette))
                 // Group 1: Tab close operations
                 .child(tab_menu_item(
                     "tab-ctx-close",
