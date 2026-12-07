@@ -7,10 +7,10 @@ export interface ManualChapter {
 }
 
 export const SITE_BASE = '/vmd';
-export const RELEASE_VERSION = '1.0.3';
+export const RELEASE_VERSION = '1.0.4';
 export const RELEASE_URL = 'https://github.com/ThomasRohde/vmd/releases/latest';
 export const INSTALLER_URL =
-  'https://github.com/ThomasRohde/vmd/releases/download/v1.0.3/VMD-Setup-1.0.3-x64.exe';
+  'https://github.com/ThomasRohde/vmd/releases/download/v1.0.4/VMD-Setup-1.0.4-x64.exe';
 export const REPO_URL = 'https://github.com/ThomasRohde/vmd';
 
 export const MANUAL_CHAPTERS: ManualChapter[] = [

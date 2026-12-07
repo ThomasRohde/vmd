@@ -22,6 +22,18 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.0.4] - 2026-12-07
+
+### Added in 1.0.4
+
+- **Configurable Global Keyboard Shortcut (`window.globalShortcut`, `src/tray.rs`, `src/ui/settings.rs`, `src/app.rs`)**: Register a system-wide Windows hotkey (`RegisterHotKey` / `WM_HOTKEY`) to restore and focus VMD from the System Tray, taskbar, or background — with one-click presets (`Off`, `Ctrl+Alt+V`, `Ctrl+Alt+M`, `Ctrl+Shift+Space`, `Alt+Space`), custom chord input (`Custom…`), live conflict reporting, and clean unregistration on exit.
+
+### Fixed in 1.0.4
+
+- **Preserve Maximized Window State Across Tray Minimize & Restore (`src/tray.rs`)**: Track `IsZoomed` before hiding to the System Tray and restore maximized windows via `SW_SHOWMAXIMIZED` instead of `SW_RESTORE` (which previously un-maximized VMD on reopen).
+
+---
+
 ## [1.0.3] - 2026-12-06
 
 ### Added in 1.0.3

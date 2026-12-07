@@ -267,6 +267,12 @@ pub struct VmdApp {
     pub frontmatter_edit_input: Option<Entity<InputState>>,
     frontmatter_edit_sub: Option<Subscription>,
 
+    // Global Hotkey Settings Editor
+    pub global_shortcut_editing: bool,
+    pub global_shortcut_input: Option<Entity<InputState>>,
+    global_shortcut_sub: Option<Subscription>,
+    pub global_shortcut_error: Option<String>,
+
     // Interactive GPU Vault Graph View (Milestone 5)
     pub graph_open: bool,
     pub vault_graph: Option<VaultGraphLayout>,
@@ -407,6 +413,10 @@ impl VmdApp {
             frontmatter_edit_key: None,
             frontmatter_edit_input: None,
             frontmatter_edit_sub: None,
+            global_shortcut_editing: false,
+            global_shortcut_input: None,
+            global_shortcut_sub: None,
+            global_shortcut_error: None,
             graph_open: false,
             vault_graph: None,
             graph_scope: GraphScope::Global,
@@ -551,11 +561,27 @@ impl VmdApp {
             app.schedule_deferred_jump(None, Some(ln), cx);
         }
 
-        if always_on_top {
+        let initial_hotkey = app.settings.global_shortcut.clone();
+        if always_on_top || !initial_hotkey.trim().is_empty() {
             let bg = cx.background_executor().clone();
-            cx.spawn(async move |_, _| {
+            cx.spawn(async move |this, cx| {
                 bg.timer(Duration::from_millis(120)).await;
-                let _ = crate::tray::set_always_on_top(true);
+                if always_on_top {
+                    let _ = crate::tray::set_always_on_top(true);
+                }
+                if !initial_hotkey.trim().is_empty() {
+                    let res = crate::tray::set_global_hotkey(&initial_hotkey);
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok(_) => {
+                            app.global_shortcut_error = None;
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            app.global_shortcut_error = Some(err.clone());
+                            app.set_status(format!("Global shortcut error: {err}"), cx);
+                        }
+                    });
+                }
             })
             .detach();
         }
@@ -758,7 +784,7 @@ impl VmdApp {
                 self.update_state = UpdateState::Applying {
                     version: version.to_string(),
                 };
-                crate::tray::cleanup_tray();
+                crate::tray::shutdown_tray();
                 cx.quit();
             }
             Err(err) => {
@@ -3554,6 +3580,10 @@ impl VmdApp {
     }
 
     pub fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.global_shortcut_editing {
+            self.cancel_custom_global_shortcut(window, cx);
+            return;
+        }
         if self.settings_open {
             if let Some(s) = &self.settings_search {
                 s.update(cx, |st, cx| st.focus(window, cx));
@@ -3750,6 +3780,10 @@ impl VmdApp {
 
     pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = !self.settings_open;
+        if self.global_shortcut_editing {
+            self.cancel_custom_global_shortcut(window, cx);
+            return;
+        }
         if self.settings_open {
             self.explorer_context_menu_enabled =
                 crate::shell_menu::is_explorer_context_menu_registered();
@@ -3790,6 +3824,10 @@ impl VmdApp {
             crate::tray::set_always_on_top(self.always_on_top);
         }
 
+        if self.settings.global_shortcut != prev.global_shortcut {
+            self.apply_global_shortcut(cx);
+        }
+
         if self.settings.dark_mode != prev.dark_mode {
             self.dark_mode = self.settings.dark_mode;
             let mode = if self.dark_mode {
@@ -3821,6 +3859,83 @@ impl VmdApp {
         self.persist_settings_async(cx);
         self.persist_session_async(Some(window), cx);
         cx.notify();
+    }
+
+    pub fn apply_global_shortcut(&mut self, cx: &mut Context<Self>) {
+        match crate::tray::set_global_hotkey(&self.settings.global_shortcut) {
+            Ok(Some(canonical)) => {
+                self.settings.global_shortcut = canonical.clone();
+                self.global_shortcut_error = None;
+                self.set_status(
+                    format!("Global shortcut active: {canonical} (opens/restores VMD)"),
+                    cx,
+                );
+            }
+            Ok(None) => {
+                self.settings.global_shortcut.clear();
+                self.global_shortcut_error = None;
+                self.set_status("Global shortcut disabled", cx);
+            }
+            Err(err) => {
+                self.global_shortcut_error = Some(err.clone());
+                self.set_status(format!("Global shortcut failed: {err}"), cx);
+            }
+        }
+    }
+
+    pub fn start_custom_global_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let initial = self.settings.global_shortcut.clone();
+        let input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("e.g. Ctrl+Alt+V, Win+Shift+M, Ctrl+Alt+F9");
+            if !initial.is_empty() {
+                st.set_value(initial, window, cx);
+            }
+            st
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_custom_global_shortcut(window, cx);
+            }
+        });
+        input.update(cx, |st, cx| st.focus(window, cx));
+        self.global_shortcut_editing = true;
+        self.global_shortcut_input = Some(input);
+        self.global_shortcut_sub = Some(sub);
+        cx.notify();
+    }
+
+    pub fn cancel_custom_global_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.global_shortcut_editing = false;
+        self.global_shortcut_input = None;
+        self.global_shortcut_sub = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn submit_custom_global_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .global_shortcut_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        self.global_shortcut_editing = false;
+        self.global_shortcut_input = None;
+        self.global_shortcut_sub = None;
+        window.focus(&self.focus_handle, cx);
+
+        match crate::tray::parse_global_hotkey(&raw) {
+            Ok(opt) => {
+                let target = opt.map(|s| s.canonical).unwrap_or_default();
+                self.update_settings(window, cx, |s| {
+                    s.global_shortcut = target;
+                });
+            }
+            Err(err) => {
+                self.global_shortcut_error = Some(err.clone());
+                self.set_status(err, cx);
+            }
+        }
     }
 
     pub fn reset_all_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4774,6 +4889,10 @@ impl VmdApp {
             self.close_find_bar(window, cx);
             return;
         }
+        if self.global_shortcut_editing {
+            self.cancel_custom_global_shortcut(window, cx);
+            return;
+        }
         if self.settings_open {
             self.settings_open = false;
             window.focus(&self.focus_handle, cx);
@@ -4807,7 +4926,7 @@ impl VmdApp {
     fn on_quit(&mut self, _: &QuitApp, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_autosave_sync();
         self.save_session_sync(Some(window));
-        crate::tray::cleanup_tray();
+        crate::tray::shutdown_tray();
         cx.quit();
     }
 }

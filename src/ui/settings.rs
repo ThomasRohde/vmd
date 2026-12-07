@@ -350,6 +350,14 @@ const ALL_SETTINGS: &[SettingMeta] = &[
         description: "Pressing Esc hides VMD into the Windows System Tray (click the tray icon to restore instantly).",
     },
     SettingMeta {
+        id: "window.globalShortcut",
+        category: SettingsCategory::WindowAndSystem,
+        common: true,
+        prefix: "Window",
+        title: "Global Keyboard Shortcut to Open / Restore",
+        description: "System-wide Windows hotkey that brings VMD to the foreground from the System Tray, taskbar, or background (preserving maximized state). Pick a preset or enter any custom chord like Ctrl+Alt+V or Win+Shift+M.",
+    },
+    SettingMeta {
         id: "system.explorerContextMenu",
         category: SettingsCategory::WindowAndSystem,
         common: true,
@@ -398,7 +406,6 @@ pub fn render_settings_surface(
 
     let modified_count = count_modified(&current, &defaults);
     let visible_count = visible.len();
-    let explorer_context_menu_enabled = app.explorer_context_menu_enabled;
     let setting_rows: Vec<AnyElement> = visible
         .into_iter()
         .enumerate()
@@ -406,9 +413,9 @@ pub fn render_settings_surface(
             render_setting_row(
                 row_idx,
                 meta,
+                app,
                 &current,
                 &defaults,
-                explorer_context_menu_enabled,
                 palette,
                 cx,
             )
@@ -883,12 +890,13 @@ fn render_update_status_card(
 fn render_setting_row(
     row_idx: usize,
     meta: &SettingMeta,
+    app: &VmdApp,
     s: &VmdSettings,
     d: &VmdSettings,
-    explorer_context_menu_enabled: bool,
     palette: &VmdPalette,
     cx: &mut Context<VmdApp>,
 ) -> impl IntoElement {
+    let explorer_context_menu_enabled = app.explorer_context_menu_enabled;
     let (modified, control, reset_fn): (bool, AnyElement, fn(&mut VmdSettings)) = match meta.id {
         "sidecar.liveWatch" => (
             s.live_watch != d.live_watch,
@@ -1424,6 +1432,176 @@ fn render_setting_row(
             .into_any_element(),
             |s| s.esc_minimizes_to_tray = VmdSettings::default().esc_minimizes_to_tray,
         ),
+        "window.globalShortcut" => {
+            let current_val = s.global_shortcut.clone();
+            let is_preset = crate::tray::GLOBAL_HOTKEY_PRESETS
+                .iter()
+                .any(|(val, _)| val.eq_ignore_ascii_case(&current_val));
+            let err_msg = app.global_shortcut_error.clone();
+            let control = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children(crate::tray::GLOBAL_HOTKEY_PRESETS.iter().enumerate().map(
+                            |(idx, (val, label))| {
+                                let active = current_val.eq_ignore_ascii_case(val);
+                                let next_val = (*val).to_string();
+                                div()
+                                    .id(("global-hotkey-preset", idx))
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(if active {
+                                        palette.accent
+                                    } else {
+                                        palette.border
+                                    })
+                                    .bg(if active {
+                                        palette.accent
+                                    } else {
+                                        palette.code_bg
+                                    })
+                                    .text_xs()
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        rgb(0xffffff).into()
+                                    } else {
+                                        palette.fg
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|el| {
+                                        if active {
+                                            el.opacity(0.92)
+                                        } else {
+                                            el.bg(palette.hover_bg)
+                                        }
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.global_shortcut_editing = false;
+                                        this.global_shortcut_input = None;
+                                        this.update_settings(window, cx, |s| {
+                                            s.global_shortcut = next_val.clone();
+                                        });
+                                    }))
+                                    .child(*label)
+                            },
+                        ))
+                        .child(
+                            div()
+                                .id("global-hotkey-custom-btn")
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(if !is_preset && !current_val.is_empty() {
+                                    palette.accent
+                                } else {
+                                    palette.border
+                                })
+                                .bg(if !is_preset && !current_val.is_empty() {
+                                    palette.accent
+                                } else {
+                                    palette.code_bg
+                                })
+                                .text_xs()
+                                .font_weight(if !is_preset && !current_val.is_empty() {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if !is_preset && !current_val.is_empty() {
+                                    rgb(0xffffff).into()
+                                } else {
+                                    palette.fg_muted
+                                })
+                                .cursor_pointer()
+                                .hover(|el| {
+                                    if !is_preset && !current_val.is_empty() {
+                                        el.opacity(0.92)
+                                    } else {
+                                        el.bg(palette.hover_bg).text_color(palette.fg)
+                                    }
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_custom_global_shortcut(window, cx);
+                                }))
+                                .child(if !is_preset && !current_val.is_empty() {
+                                    format!("Custom: {current_val}")
+                                } else {
+                                    "Custom…".to_string()
+                                }),
+                        ),
+                )
+                .when(app.global_shortcut_editing, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .max_w(px(420.))
+                            .when_some(app.global_shortcut_input.as_ref(), |row, inp| {
+                                row.child(div().flex_1().min_w_0().child(Input::new(inp)))
+                            })
+                            .child(
+                                div()
+                                    .id("global-hotkey-apply")
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(4.))
+                                    .bg(palette.accent)
+                                    .text_color(rgb(0xffffff))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.9))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_custom_global_shortcut(window, cx);
+                                    }))
+                                    .child("Apply"),
+                            )
+                            .child(
+                                div()
+                                    .id("global-hotkey-cancel")
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .rounded(px(4.))
+                                    .text_xs()
+                                    .text_color(palette.fg_muted)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_custom_global_shortcut(window, cx);
+                                    }))
+                                    .child("Cancel"),
+                            ),
+                    )
+                })
+                .when_some(err_msg, |el, msg| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.danger)
+                            .child(msg),
+                    )
+                })
+                .into_any_element();
+            (
+                s.global_shortcut != d.global_shortcut,
+                control,
+                |s| s.global_shortcut = VmdSettings::default().global_shortcut,
+            )
+        }
         "system.explorerContextMenu" => (
             false,
             bool_toggle(
@@ -1736,6 +1914,7 @@ fn count_modified(s: &VmdSettings, d: &VmdSettings) -> usize {
         s.update_mode != d.update_mode,
         s.update_include_prereleases != d.update_include_prereleases,
         s.esc_minimizes_to_tray != d.esc_minimizes_to_tray,
+        s.global_shortcut != d.global_shortcut,
         s.explorer_markdown_only != d.explorer_markdown_only,
     ]
     .into_iter()

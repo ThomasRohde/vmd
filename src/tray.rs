@@ -1,16 +1,176 @@
-//! Native Windows System Tray support for minimizing VMD to the tray on `Esc`.
+//! Native Windows System Tray & Global Hotkey support for VMD.
 //!
-//! Lazily initialized on first minimize (0 ms cold-start cost) with zero extra crates.
-//! - Left-click / double-click tray icon -> restores VMD window to foreground
+//! Lazily initialized on first minimize or global hotkey registration (0 ms cold-start cost
+//! when disabled) with zero extra crates.
+//! - Left-click / double-click tray icon -> restores VMD window (preserving maximized state)
 //! - Right-click tray icon -> native popup menu ("Show VMD" / "Quit VMD")
+//! - Optional global keyboard shortcut (`RegisterHotKey` / `WM_HOTKEY`) -> restores & focuses VMD
+//!   from anywhere on the desktop (tray, minimized, or behind other windows)
+
+/// Parsed, normalized representation of a Windows global hotkey chord.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalHotkeySpec {
+    /// Win32 `MOD_*` bitmask (`MOD_ALT=1`, `MOD_CONTROL=2`, `MOD_SHIFT=4`, `MOD_WIN=8`).
+    pub modifiers: u32,
+    /// Win32 Virtual-Key code (`VK_*`).
+    pub vk: u32,
+    /// Canonical display string, e.g. `"Ctrl+Alt+V"`.
+    pub canonical: String,
+}
+
+const MOD_ALT: u32 = 0x0001;
+const MOD_CONTROL: u32 = 0x0002;
+const MOD_SHIFT: u32 = 0x0004;
+const MOD_WIN: u32 = 0x0008;
+
+/// Built-in one-click global shortcut presets offered in Settings.
+pub const GLOBAL_HOTKEY_PRESETS: &[(&str, &str)] = &[
+    ("", "Off"),
+    ("Ctrl+Alt+V", "Ctrl+Alt+V"),
+    ("Ctrl+Alt+M", "Ctrl+Alt+M"),
+    ("Ctrl+Shift+Space", "Ctrl+Shift+Space"),
+    ("Alt+Space", "Alt+Space"),
+];
+
+/// Parses a human-readable shortcut specification such as `"Ctrl+Alt+V"`, `"Win+Shift+M"`,
+/// or `"Ctrl+Alt+F12"`. Returns `Ok(None)` when empty / `"off"` / `"none"`.
+pub fn parse_global_hotkey(spec: &str) -> Result<Option<GlobalHotkeySpec>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return Ok(None);
+    }
+
+    let mut modifiers = 0u32;
+    let mut key_token: Option<(u32, String)> = None;
+
+    for raw_part in trimmed.split('+') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let low = part.to_ascii_lowercase();
+        match low.as_str() {
+            "ctrl" | "control" => modifiers |= MOD_CONTROL,
+            "alt" | "option" => modifiers |= MOD_ALT,
+            "shift" => modifiers |= MOD_SHIFT,
+            "win" | "super" | "meta" | "cmd" => modifiers |= MOD_WIN,
+            _ => {
+                if key_token.is_some() {
+                    return Err(format!(
+                        "Shortcut `{trimmed}` specifies multiple non-modifier keys"
+                    ));
+                }
+                let parsed = parse_virtual_key(&low).ok_or_else(|| {
+                    format!("Unsupported key `{part}` in shortcut `{trimmed}`")
+                })?;
+                key_token = Some(parsed);
+            }
+        }
+    }
+
+    if modifiers == 0 {
+        return Err(
+            "Global shortcut must include at least one modifier (Ctrl, Alt, Shift, or Win)"
+                .to_string(),
+        );
+    }
+    let Some((vk, key_label)) = key_token else {
+        return Err("Global shortcut must include a key (e.g. Ctrl+Alt+V)".to_string());
+    };
+
+    let mut parts: Vec<String> = Vec::with_capacity(5);
+    if modifiers & MOD_CONTROL != 0 {
+        parts.push("Ctrl".to_string());
+    }
+    if modifiers & MOD_ALT != 0 {
+        parts.push("Alt".to_string());
+    }
+    if modifiers & MOD_SHIFT != 0 {
+        parts.push("Shift".to_string());
+    }
+    if modifiers & MOD_WIN != 0 {
+        parts.push("Win".to_string());
+    }
+    parts.push(key_label);
+
+    Ok(Some(GlobalHotkeySpec {
+        modifiers,
+        vk,
+        canonical: parts.join("+"),
+    }))
+}
+
+fn parse_virtual_key(low: &str) -> Option<(u32, String)> {
+    let bytes = low.as_bytes();
+    if bytes.len() == 1 {
+        let b = bytes[0];
+        if b.is_ascii_lowercase() {
+            let upper = b.to_ascii_uppercase();
+            return Some((upper as u32, (upper as char).to_string()));
+        }
+        if b.is_ascii_digit() {
+            return Some((b as u32, (b as char).to_string()));
+        }
+        return match b as char {
+            '`' | '~' => Some((0xC0, "`".to_string())),
+            '-' => Some((0xBD, "-".to_string())),
+            '=' => Some((0xBB, "=".to_string())),
+            '[' => Some((0xDB, "[".to_string())),
+            ']' => Some((0xDD, "]".to_string())),
+            '\\' => Some((0xDC, "\\".to_string())),
+            ';' => Some((0xBA, ";".to_string())),
+            '\'' => Some((0xDE, "'".to_string())),
+            ',' => Some((0xBC, ",".to_string())),
+            '.' => Some((0xBE, ".".to_string())),
+            '/' => Some((0xBF, "/".to_string())),
+            _ => None,
+        };
+    }
+
+    if let Some(num_str) = low.strip_prefix('f')
+        && let Ok(n) = num_str.parse::<u32>()
+        && (1..=24).contains(&n)
+    {
+        return Some((0x6F + n, format!("F{n}")));
+    }
+
+    match low {
+        "space" | "spacebar" => Some((0x20, "Space".to_string())),
+        "tab" => Some((0x09, "Tab".to_string())),
+        "enter" | "return" => Some((0x0D, "Enter".to_string())),
+        "backspace" => Some((0x08, "Backspace".to_string())),
+        "esc" | "escape" => Some((0x1B, "Esc".to_string())),
+        "up" => Some((0x26, "Up".to_string())),
+        "down" => Some((0x28, "Down".to_string())),
+        "left" => Some((0x25, "Left".to_string())),
+        "right" => Some((0x27, "Right".to_string())),
+        "home" => Some((0x24, "Home".to_string())),
+        "end" => Some((0x23, "End".to_string())),
+        "pageup" | "pgup" => Some((0x21, "PageUp".to_string())),
+        "pagedown" | "pgdn" => Some((0x22, "PageDown".to_string())),
+        "insert" | "ins" => Some((0x2D, "Insert".to_string())),
+        "delete" | "del" => Some((0x2E, "Delete".to_string())),
+        "backquote" | "tilde" | "grave" => Some((0xC0, "`".to_string())),
+        "minus" => Some((0xBD, "-".to_string())),
+        "equal" | "equals" => Some((0xBB, "=".to_string())),
+        "slash" => Some((0xBF, "/".to_string())),
+        "backslash" => Some((0xDC, "\\".to_string())),
+        _ => None,
+    }
+}
 
 #[cfg(windows)]
 mod win {
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::mpsc::{self, Sender};
+
+    use super::parse_global_hotkey;
 
     const VMD_ICO_BYTES: &[u8] = include_bytes!("../assets/vmd.ico");
 
@@ -18,6 +178,9 @@ mod win {
     const WM_TRAYICON: u32 = WM_USER + 1;
     const WM_APP_SHOW_TRAY: u32 = WM_USER + 2;
     const WM_APP_REMOVE_TRAY: u32 = WM_USER + 3;
+    const WM_APP_UPDATE_HOTKEY: u32 = WM_USER + 4;
+    const WM_APP_SHUTDOWN: u32 = WM_USER + 5;
+    const WM_HOTKEY: u32 = 0x0312;
     const WM_CLOSE: u32 = 0x0010;
     const WM_DESTROY: u32 = 0x0002;
     const WM_COMMAND: u32 = 0x0111;
@@ -27,8 +190,13 @@ mod win {
     const WM_CONTEXTMENU: u32 = 0x007B;
 
     const SW_HIDE: i32 = 0;
+    const SW_SHOWMAXIMIZED: i32 = 3;
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
+
+    const MOD_NOREPEAT: u32 = 0x4000;
+    const ID_GLOBAL_HOTKEY: i32 = 1;
+    const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
 
     const NIF_MESSAGE: u32 = 0x0000_0001;
     const NIF_ICON: u32 = 0x0000_0002;
@@ -50,6 +218,11 @@ mod win {
     type Hinstance = *mut c_void;
     type Hicon = *mut c_void;
     type Hmenu = *mut c_void;
+
+    struct HotkeyUpdateRequest {
+        spec: Option<(u32, u32)>,
+        reply: Sender<Result<(), String>>,
+    }
 
     #[repr(C)]
     struct Point {
@@ -105,6 +278,7 @@ mod win {
     unsafe extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
         fn GetCurrentProcessId() -> u32;
+        fn GetLastError() -> u32;
     }
 
     #[link(name = "user32")]
@@ -138,6 +312,9 @@ mod win {
         fn SetForegroundWindow(h_wnd: Hwnd) -> i32;
         fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
         fn IsIconic(h_wnd: Hwnd) -> i32;
+        fn IsZoomed(h_wnd: Hwnd) -> i32;
+        fn RegisterHotKey(h_wnd: Hwnd, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(h_wnd: Hwnd, id: i32) -> i32;
         fn SetWindowPos(
             h_wnd: Hwnd,
             h_wnd_insert_after: Hwnd,
@@ -196,6 +373,7 @@ mod win {
     static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
     static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
     static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
+    static WAS_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -277,13 +455,36 @@ mod win {
         }
     }
 
+    /// Shows and focuses `target`, preserving its maximized state (`SW_SHOWMAXIMIZED`)
+    /// instead of calling `SW_RESTORE` (which would un-maximize a maximized window).
+    unsafe fn show_and_focus_window(target: Hwnd, focus: bool) {
+        unsafe {
+            let was_maximized =
+                WAS_MAXIMIZED.swap(false, Ordering::SeqCst) || IsZoomed(target) != 0;
+            if was_maximized {
+                ShowWindow(target, SW_SHOWMAXIMIZED);
+            } else if IsIconic(target) != 0 {
+                ShowWindow(target, SW_RESTORE);
+            } else if IsWindowVisible(target) == 0 {
+                ShowWindow(target, SW_SHOW);
+            }
+            if focus {
+                SetForegroundWindow(target);
+            }
+        }
+    }
+
     unsafe fn restore_main_window(tray_hwnd: Hwnd) {
-        let target = TARGET_HWND.load(Ordering::SeqCst) as Hwnd;
+        let mut target = TARGET_HWND.load(Ordering::SeqCst) as Hwnd;
+        if target.is_null() || unsafe { IsWindow(target) } == 0 {
+            target = unsafe { find_main_window() };
+            if !target.is_null() {
+                TARGET_HWND.store(target as isize, Ordering::SeqCst);
+            }
+        }
         if !target.is_null() && unsafe { IsWindow(target) } != 0 {
             unsafe {
-                ShowWindow(target, SW_SHOW);
-                ShowWindow(target, SW_RESTORE);
-                SetForegroundWindow(target);
+                show_and_focus_window(target, true);
             }
         }
         let icon = TRAY_ICON.load(Ordering::SeqCst) as Hicon;
@@ -346,6 +547,51 @@ mod win {
                 }
                 0
             }
+            WM_APP_UPDATE_HOTKEY => {
+                if lparam != 0 {
+                    let req = unsafe { Box::from_raw(lparam as *mut HotkeyUpdateRequest) };
+                    unsafe {
+                        let _ = UnregisterHotKey(hwnd, ID_GLOBAL_HOTKEY);
+                    }
+                    let res = match req.spec {
+                        Some((mods, vk)) => {
+                            let ok = unsafe {
+                                RegisterHotKey(hwnd, ID_GLOBAL_HOTKEY, mods | MOD_NOREPEAT, vk)
+                            };
+                            if ok != 0 {
+                                Ok(())
+                            } else {
+                                let err = unsafe { GetLastError() };
+                                if err == ERROR_HOTKEY_ALREADY_REGISTERED {
+                                    Err("Shortcut is already registered by another app".to_string())
+                                } else {
+                                    Err(format!("Failed to register global shortcut (error {err})"))
+                                }
+                            }
+                        }
+                        None => Ok(()),
+                    };
+                    let _ = req.reply.send(res);
+                }
+                0
+            }
+            WM_APP_SHUTDOWN => {
+                let icon = TRAY_ICON.load(Ordering::SeqCst) as Hicon;
+                let mut nid = unsafe { make_nid(hwnd, icon) };
+                unsafe {
+                    let _ = UnregisterHotKey(hwnd, ID_GLOBAL_HOTKEY);
+                    Shell_NotifyIconW(NIM_DELETE, &mut nid);
+                }
+                0
+            }
+            WM_HOTKEY => {
+                if wparam == ID_GLOBAL_HOTKEY as usize {
+                    unsafe {
+                        restore_main_window(hwnd);
+                    }
+                }
+                0
+            }
             WM_TRAYICON => {
                 let event = (lparam & 0xFFFF) as u32;
                 match event {
@@ -369,6 +615,7 @@ mod win {
                         let icon = TRAY_ICON.load(Ordering::SeqCst) as Hicon;
                         let mut nid = unsafe { make_nid(hwnd, icon) };
                         unsafe {
+                            let _ = UnregisterHotKey(hwnd, ID_GLOBAL_HOTKEY);
                             Shell_NotifyIconW(NIM_DELETE, &mut nid);
                         }
                         let target = TARGET_HWND.load(Ordering::SeqCst) as Hwnd;
@@ -389,6 +636,7 @@ mod win {
                 let icon = TRAY_ICON.load(Ordering::SeqCst) as Hicon;
                 let mut nid = unsafe { make_nid(hwnd, icon) };
                 unsafe {
+                    let _ = UnregisterHotKey(hwnd, ID_GLOBAL_HOTKEY);
                     Shell_NotifyIconW(NIM_DELETE, &mut nid);
                 }
                 0
@@ -491,7 +739,7 @@ mod win {
         }
     }
 
-    /// Hides the VMD window into the Windows System Tray.
+    /// Hides the VMD window into the Windows System Tray, remembering whether it was maximized.
     /// Returns `true` if the window was successfully minimized to the tray.
     pub fn minimize_to_tray() -> bool {
         let tray_hwnd = ensure_tray_thread();
@@ -503,6 +751,8 @@ mod win {
             return false;
         }
         TARGET_HWND.store(main_hwnd as isize, Ordering::SeqCst);
+        let is_maximized = unsafe { IsZoomed(main_hwnd) } != 0;
+        WAS_MAXIMIZED.store(is_maximized, Ordering::SeqCst);
         unsafe {
             PostMessageW(tray_hwnd, WM_APP_SHOW_TRAY, 0, 0);
             ShowWindow(main_hwnd, SW_HIDE);
@@ -510,7 +760,47 @@ mod win {
         true
     }
 
-    /// Removes the tray icon cleanly on application shutdown.
+    /// Registers or unregisters the system-wide global hotkey to restore & focus VMD.
+    /// Returns `Ok(Some(canonical))` when active, `Ok(None)` when disabled, or `Err(reason)`.
+    pub fn set_global_hotkey(spec: &str) -> Result<Option<String>, String> {
+        let parsed = parse_global_hotkey(spec)?;
+        if parsed.is_none() && (TRAY_HWND.load(Ordering::SeqCst) as Hwnd).is_null() {
+            // Avoid spawning the background tray thread at all when hotkey is disabled.
+            return Ok(None);
+        }
+
+        // Cache the main window handle if visible so WM_HOTKEY always knows which window to show.
+        let main_hwnd = unsafe { find_main_window() };
+        if !main_hwnd.is_null() {
+            TARGET_HWND.store(main_hwnd as isize, Ordering::SeqCst);
+        }
+
+        let tray_hwnd = ensure_tray_thread();
+        if tray_hwnd.is_null() {
+            return Err("Failed to initialize Windows hotkey message loop".to_string());
+        }
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let req = Box::new(HotkeyUpdateRequest {
+            spec: parsed.as_ref().map(|s| (s.modifiers, s.vk)),
+            reply: reply_tx,
+        });
+        let raw_ptr = Box::into_raw(req);
+        let posted =
+            unsafe { PostMessageW(tray_hwnd, WM_APP_UPDATE_HOTKEY, 0, raw_ptr as isize) };
+        if posted == 0 {
+            let _ = unsafe { Box::from_raw(raw_ptr) };
+            return Err("Failed to dispatch global shortcut update".to_string());
+        }
+
+        match reply_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(Ok(())) => Ok(parsed.map(|s| s.canonical)),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err("Timed out registering global shortcut".to_string()),
+        }
+    }
+
+    /// Removes the tray icon (keeping any registered global hotkey active).
     pub fn cleanup_tray() {
         let tray_hwnd = TRAY_HWND.load(Ordering::SeqCst) as Hwnd;
         if !tray_hwnd.is_null() {
@@ -520,7 +810,18 @@ mod win {
         }
     }
 
-    /// Restores the VMD window if hidden in the tray or minimized, and optionally brings it to foreground.
+    /// Removes the tray icon AND unregisters any global hotkey on application exit.
+    pub fn shutdown_tray() {
+        let tray_hwnd = TRAY_HWND.load(Ordering::SeqCst) as Hwnd;
+        if !tray_hwnd.is_null() {
+            unsafe {
+                PostMessageW(tray_hwnd, WM_APP_SHUTDOWN, 0, 0);
+            }
+        }
+    }
+
+    /// Restores the VMD window if hidden in the tray or minimized (preserving maximized state),
+    /// and optionally brings it to the foreground.
     pub fn restore_or_focus_window(focus: bool) -> bool {
         let hwnd = unsafe { find_main_window() };
         if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
@@ -528,15 +829,7 @@ mod win {
         }
         TARGET_HWND.store(hwnd as isize, Ordering::SeqCst);
         unsafe {
-            if IsWindowVisible(hwnd) == 0 {
-                ShowWindow(hwnd, SW_SHOW);
-            }
-            if IsIconic(hwnd) != 0 {
-                ShowWindow(hwnd, SW_RESTORE);
-            }
-            if focus {
-                SetForegroundWindow(hwnd);
-            }
+            show_and_focus_window(hwnd, focus);
         }
         cleanup_tray();
         true
@@ -583,8 +876,8 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-    allow_foreground_process, cleanup_tray, minimize_to_tray, restore_or_focus_window,
-    set_always_on_top,
+    allow_foreground_process, minimize_to_tray, restore_or_focus_window, set_always_on_top,
+    set_global_hotkey, shutdown_tray,
 };
 
 #[cfg(not(windows))]
@@ -593,7 +886,12 @@ pub fn minimize_to_tray() -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn cleanup_tray() {}
+pub fn set_global_hotkey(spec: &str) -> Result<Option<String>, String> {
+    parse_global_hotkey(spec).map(|opt| opt.map(|s| s.canonical))
+}
+
+#[cfg(not(windows))]
+pub fn shutdown_tray() {}
 
 #[cfg(not(windows))]
 pub fn restore_or_focus_window(_focus: bool) -> bool {
@@ -607,3 +905,37 @@ pub fn set_always_on_top(_enabled: bool) -> bool {
 
 #[cfg(not(windows))]
 pub fn allow_foreground_process(_pid: u32) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_global_hotkeys_and_rejects_invalid_ones() {
+        assert_eq!(parse_global_hotkey("").unwrap(), None);
+        assert_eq!(parse_global_hotkey("off").unwrap(), None);
+        assert_eq!(parse_global_hotkey("None").unwrap(), None);
+
+        let v = parse_global_hotkey("ctrl + alt + v").unwrap().unwrap();
+        assert_eq!(v.modifiers, MOD_CONTROL | MOD_ALT);
+        assert_eq!(v.vk, b'V' as u32);
+        assert_eq!(v.canonical, "Ctrl+Alt+V");
+
+        let space = parse_global_hotkey("Shift+Ctrl+Space").unwrap().unwrap();
+        assert_eq!(space.modifiers, MOD_CONTROL | MOD_SHIFT);
+        assert_eq!(space.vk, 0x20);
+        assert_eq!(space.canonical, "Ctrl+Shift+Space");
+
+        let fn_key = parse_global_hotkey("Win+Alt+F12").unwrap().unwrap();
+        assert_eq!(fn_key.modifiers, MOD_WIN | MOD_ALT);
+        assert_eq!(fn_key.vk, 0x7B);
+        assert_eq!(fn_key.canonical, "Alt+Win+F12");
+
+        // Bare key without modifier must be rejected
+        assert!(parse_global_hotkey("V").is_err());
+        // Modifiers without key must be rejected
+        assert!(parse_global_hotkey("Ctrl+Alt").is_err());
+        // Unknown key must be rejected
+        assert!(parse_global_hotkey("Ctrl+NotAKey").is_err());
+    }
+}

@@ -125,6 +125,7 @@ pub struct VmdSettings {
 
     // Window & System
     pub esc_minimizes_to_tray: bool,
+    pub global_shortcut: String,
     pub explorer_markdown_only: bool,
     pub update_mode: UpdateMode,
     pub update_include_prereleases: bool,
@@ -173,6 +174,7 @@ impl Default for VmdSettings {
             templates_folder: "Templates".to_string(),
 
             esc_minimizes_to_tray: true,
+            global_shortcut: String::new(),
             explorer_markdown_only: true,
             update_mode: UpdateMode::Default,
             update_include_prereleases: false,
@@ -258,6 +260,7 @@ mod tests {
         s.mermaid_preset = MermaidPreset::Tokyo;
         s.auto_save_delay_ms = 1200;
         s.esc_minimizes_to_tray = false;
+        s.global_shortcut = "Ctrl+Alt+V".to_string();
         s.follow_agent = true;
         s.always_on_top = true;
         s.save_to(&file).unwrap();

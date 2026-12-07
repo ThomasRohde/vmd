@@ -147,7 +147,7 @@ fn main() {
                         {
                             g.cleanup();
                         }
-                        crate::tray::cleanup_tray();
+                        crate::tray::shutdown_tray();
                         true
                     });
                     entity
