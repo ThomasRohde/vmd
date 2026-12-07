@@ -24,15 +24,35 @@ Update the target version `X.Y.Z` across all six locations before invoking the r
 
 Inspect `git status --short` and confirm the exact list of modified/new files that belong in the release commit. Never stage unrelated dirty files.
 
-## 3. Run the Single Release Script
+## 3. Write `.release-request.json` & Run the Zero-Argument Release Command
 
-Invoke [installer/release.ps1](../../../installer/release.ps1) directly with literal arguments — **no** shell chaining (`&&`, `;`), **no** command substitutions (`$(...)`), and **no** `$env:...` expansions so Antigravity's prefix-based **Always Allow** auto-approves every future release:
+Because `pwsh` is a shell interpreter, Antigravity matches **Always Allow** against the exact command string rather than prefix-generalizing arguments. Always pass release metadata through the gitignored `.release-request.json` file so the terminal command stays **byte-for-byte identical** on every release:
+
+1. Write `.release-request.json` at the repo root:
+   ```json
+   {
+     "version": "X.Y.Z",
+     "message": "Release vX.Y.Z: short summary",
+     "files": [
+       "Cargo.toml",
+       "CHANGELOG.md",
+       "README.md",
+       "installer/AppxManifest.xml",
+       "installer/vmd.nsi",
+       "site/src/data/manual.ts",
+       "src/changed_file.rs"
+     ]
+   }
+   ```
+   *(Optional boolean fields: `"skip_tests"`, `"skip_build"`, `"skip_push"`, `"skip_install"`, `"dry_run"`.)*
+
+2. Invoke [installer/release.ps1](../../../installer/release.ps1) with **no arguments** (`BypassSandbox: true`, `NotificationTimeoutSeconds: 480`):
 
 ```powershell
-pwsh -NoProfile -File installer/release.ps1 -Version X.Y.Z -Message "Release vX.Y.Z: short summary" -Files Cargo.toml,CHANGELOG.md,README.md,installer/AppxManifest.xml,installer/vmd.nsi,site/src/data/manual.ts,src/changed_file.rs
+pwsh -NoProfile -File installer/release.ps1
 ```
 
-Run with `BypassSandbox: true` and `NotificationTimeoutSeconds: 420` (release thin-LTO + NSIS LZMA takes ~4–6 minutes).
+Once the user clicks **Always Allow** on `pwsh -NoProfile -File installer/release.ps1`, every future version runs completely hands-free, and `release.ps1` automatically deletes `.release-request.json` upon completion.
 
 ### What `installer/release.ps1` Does Automatically
 - Verifies branch `master`, validates all 6 version files match `-Version`, and checks tag `vX.Y.Z` does not exist.

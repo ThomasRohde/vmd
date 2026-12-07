@@ -22,6 +22,18 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.5.0] - 2026-12-07
+
+### Added
+
+- **Native Slide Deck / Presentation Mode (`Shift+F5`, `src/slides.rs`, `src/ui/slides.rs`, `src/app.rs`, `src/ui/palette.rs`, `src/ui/overlays.rs`)**:
+  - Splits any Markdown document on `---` thematic breaks (and automatically falls back to splitting on top-level `#` / `##` headings when no `---` breaks exist), supporting `<!-- layout: center|title|default -->` directives and automatic cover/title & single-diagram centering.
+  - Full-screen GPU slide canvas reusing pure-Rust Mermaid, Graphviz DOT, LaTeX Math, Tree-sitter syntax highlighting, tables, callouts, and images with responsive auto-scaled typography.
+  - Full keyboard presentation controls (`→`/`↓`/`Space`/`PgDn`/`Enter` next, `←`/`↑`/`Shift+Space`/`PgUp`/`Backspace` previous, `Home`/`End`, `G` Quick Slide Jumper modal, `Esc` exit), 3 px bottom progress bar, whisper-quiet `<  4 / 18  >` HUD, and entry triggers in the TitleBar, Zen HUD, Command Palette, and Shortcuts Help.
+- **Zero-Argument Hands-Free Release Script (`.release-request.json`, `installer/release.ps1`, `.agents/skills/vmd-release/SKILL.md`)**: Reads release metadata from a gitignored `.release-request.json` file (auto-cleaned after release) so `pwsh -NoProfile -File installer/release.ps1` stays identical across every version.
+
+---
+
 ## [1.4.0] - 2026-12-07
 
 ### Added

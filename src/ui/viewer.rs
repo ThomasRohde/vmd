@@ -1591,7 +1591,7 @@ fn render_frontmatter(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_block(
+pub(crate) fn render_block(
     app: &VmdApp,
     tab: &DocumentTab,
     block: &Block,

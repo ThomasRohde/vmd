@@ -7,7 +7,7 @@
 | :-: | :--- | :--- | :--- |
 | 1 | Standalone HTML, Rich-Copy & Print/PDF Export | `Done` | Export, CLI & MCP |
 | 2 | Bidirectional Split-Pane Sync Scroll, Double-Click-to-Edit & Floating Sticky TOC | `Done` | Reading & Authoring Flow |
-| 3 | Native Slide Deck / Presentation Mode (`Shift+F5`) | `Planned` | Presentations & Zen Mode |
+| 3 | Native Slide Deck / Presentation Mode (`Shift+F5`) | `Done` | Presentations & Zen Mode |
 | 4 | Rich Git Diff Mode & Per-Block Accept/Revert for Agent Edits | `Planned` | Git & Agentic Sidecar |
 | 5 | Side-by-Side Document Comparison (Dual-File Split Tabs) | `Planned` | Multi-Document Workspace |
 | 6 | Smart Markdown Table Tools & Editor Slash Commands (`/`) | `Planned` | Authoring Experience |
@@ -59,12 +59,12 @@
 
 ## Feature 3: Native Slide Deck / Presentation Mode (`Shift+F5`)
 
-**Status:** `Planned`
+**Status:** `Done`
 
-- [ ] Slide parser splitting Markdown documents on `---` thematic breaks (with optional slide-level frontmatter/layout hints).
-- [ ] Full-screen GPU slide canvas reusing Zen Mode + pure-Rust Mermaid, Graphviz DOT, LaTeX Math, and syntax highlighting with responsive auto-scaled typography.
-- [ ] Keyboard navigation (`←`/`→`/`Space`/`PgUp`/`PgDn`/`Home`/`End`/`Esc`), bottom progress bar, slide counter (`4 / 18`), and quick slide jumper (`G`).
-- [ ] Command Palette entry (`View: Present as Slide Deck`), toolbar/HUD trigger, and Keyboard Shortcuts documentation.
+- [x] Slide parser splitting Markdown documents on `---` thematic breaks (with optional slide-level frontmatter/layout hints).
+- [x] Full-screen GPU slide canvas reusing Zen Mode + pure-Rust Mermaid, Graphviz DOT, LaTeX Math, and syntax highlighting with responsive auto-scaled typography.
+- [x] Keyboard navigation (`←`/`→`/`Space`/`PgUp`/`PgDn`/`Home`/`End`/`Esc`), bottom progress bar, slide counter (`4 / 18`), and quick slide jumper (`G`).
+- [x] Command Palette entry (`View: Present as Slide Deck`), toolbar/HUD trigger, and Keyboard Shortcuts documentation.
 
 ---
 

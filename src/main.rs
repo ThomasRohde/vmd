@@ -14,6 +14,7 @@ mod ipc;
 mod markdown;
 mod mcp;
 mod shell_menu;
+mod slides;
 mod state;
 mod tray;
 mod ui;

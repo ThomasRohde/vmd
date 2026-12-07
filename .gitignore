@@ -1,6 +1,7 @@
 /target
 /shell-ext/target
 /dist
+/.release-request.json
 /site/node_modules
 /site/dist
 /site/.astro

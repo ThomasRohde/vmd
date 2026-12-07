@@ -24,6 +24,7 @@ pub enum PaletteActionKind {
     JumpToBlock(usize),
     SetMode(ViewMode),
     ToggleZenMode,
+    ToggleSlideMode,
     ToggleFloatingToc,
     ToggleSyncSplitScroll,
     ExportHtml,
@@ -444,6 +445,20 @@ fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
             ),
             shortcut: Some("F11"),
             action: PaletteActionKind::ToggleZenMode,
+        },
+        PaletteItem {
+            icon: IconName::LayoutDashboard,
+            title: if app.slide_mode {
+                "View: Exit Slide Deck Presentation".to_string()
+            } else {
+                "View: Present as Slide Deck".to_string()
+            },
+            detail: Some(
+                "Full-screen GPU slide presentation split on --- breaks (or headings) with ←/→, Space, and G jumper"
+                    .to_string(),
+            ),
+            shortcut: Some("Shift+F5"),
+            action: PaletteActionKind::ToggleSlideMode,
         },
         PaletteItem {
             icon: IconName::BookOpen,

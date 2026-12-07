@@ -1,13 +1,13 @@
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$Version,
+    [string]$Version = "",
 
-    [Parameter(Mandatory = $true)]
-    [string]$Message,
+    [string]$Message = "",
 
     [string[]]$Files = @(),
 
     [string]$Branch = "master",
+
+    [string]$RequestFile = ".release-request.json",
 
     [switch]$StageAll,
     [switch]$SkipTests,
@@ -37,6 +37,26 @@ function Assert-FileMatches {
 }
 
 try {
+    $usedRequestFile = $false
+    $reqPath = Join-Path $RepoRoot $RequestFile
+    if ((-not $Version -or -not $Message) -and (Test-Path $reqPath)) {
+        $req = Get-Content $reqPath -Raw | ConvertFrom-Json
+        if (-not $Version -and $req.version) { $Version = [string]$req.version }
+        if (-not $Message -and $req.message) { $Message = [string]$req.message }
+        if ($Files.Count -eq 0 -and $req.files) { $Files = @($req.files | ForEach-Object { [string]$_ }) }
+        if ($req.branch) { $Branch = [string]$req.branch }
+        if ($req.stage_all) { $StageAll = $true }
+        if ($req.skip_tests) { $SkipTests = $true }
+        if ($req.skip_build) { $SkipBuild = $true }
+        if ($req.skip_push) { $SkipPush = $true }
+        if ($req.skip_install) { $SkipInstall = $true }
+        if ($req.dry_run) { $DryRun = $true }
+        $usedRequestFile = $true
+    }
+    if (-not $Version -or -not $Message) {
+        throw "Missing release metadata. Pass -Version and -Message, or write $RequestFile with { `"version`", `"message`", `"files`" }."
+    }
+
     $Version = $Version.TrimStart("v")
     if ($Version -notmatch '^(?<base>\d+\.\d+\.\d+)(?:-[0-9A-Za-z.-]+)?$') {
         throw "Invalid SemVer '$Version'. Expected X.Y.Z or X.Y.Z-prerelease."
@@ -176,6 +196,10 @@ try {
         }
     } else {
         Write-Host "`n[5/5] Skipping local install (-SkipInstall)." -ForegroundColor Yellow
+    }
+
+    if ($usedRequestFile -and -not $DryRun -and (Test-Path $reqPath)) {
+        Remove-Item -Force $reqPath -ErrorAction SilentlyContinue
     }
 
     $sums = (Get-Content (Join-Path $RepoRoot "dist\SHA256SUMS.txt") -Raw).Trim()

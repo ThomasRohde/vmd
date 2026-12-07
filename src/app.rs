@@ -80,6 +80,12 @@ actions!(
         ModeSplit,
         ModeEdit,
         ToggleZenModeAction,
+        ToggleSlideModeAction,
+        SlideNextAction,
+        SlidePrevAction,
+        SlideFirstAction,
+        SlideLastAction,
+        SlideJumperToggleAction,
         ToggleSidebar,
         OpenFileAction,
         OpenFolderAction,
@@ -345,6 +351,12 @@ pub struct VmdApp {
     pub zen_mode: bool,
     zen_entered_fullscreen: bool,
     zen_prev_sidebar_open: bool,
+    pub slide_mode: bool,
+    pub slide_index: usize,
+    pub slide_jumper_open: bool,
+    pub slide_scroll: ScrollHandle,
+    slide_entered_fullscreen: bool,
+    slide_prev_sidebar_open: bool,
     pub theme_picker_open: bool,
     pub shortcuts_help_open: bool,
     pub auto_save: bool,
@@ -512,6 +524,12 @@ impl VmdApp {
             zen_mode: false,
             zen_entered_fullscreen: false,
             zen_prev_sidebar_open: false,
+            slide_mode: false,
+            slide_index: 0,
+            slide_jumper_open: false,
+            slide_scroll: ScrollHandle::new(),
+            slide_entered_fullscreen: false,
+            slide_prev_sidebar_open: false,
             theme_picker_open: false,
             shortcuts_help_open: false,
             auto_save,
@@ -2411,6 +2429,116 @@ impl VmdApp {
         }
     }
 
+    pub fn enter_slide_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slide_mode {
+            return;
+        }
+        if self.active_tab().is_none() {
+            self.set_status("Open a Markdown document first to present as slides", cx);
+            return;
+        }
+        let was_zen = self.zen_mode;
+        if was_zen {
+            self.slide_prev_sidebar_open = self.zen_prev_sidebar_open;
+            self.slide_entered_fullscreen = self.zen_entered_fullscreen;
+            self.zen_mode = false;
+            self.zen_entered_fullscreen = false;
+        } else {
+            self.slide_prev_sidebar_open = self.sidebar_open;
+            if !window.is_fullscreen() {
+                window.toggle_fullscreen();
+                self.slide_entered_fullscreen = true;
+            } else {
+                self.slide_entered_fullscreen = false;
+            }
+        }
+        self.sidebar_open = false;
+        self.settings_open = false;
+        self.graph_open = false;
+        self.theme_picker_open = false;
+        self.writing_popover_open = false;
+        self.shortcuts_help_open = false;
+        self.find_open = false;
+        self.tab_context_menu = None;
+        self.explorer_context_menu = None;
+        self.slide_mode = true;
+        self.slide_index = 0;
+        self.slide_jumper_open = false;
+        self.slide_scroll.set_offset(point(px(0.), px(0.)));
+        self.queue_diagrams_for_active_tab(cx);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn exit_slide_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.slide_mode {
+            return;
+        }
+        self.slide_mode = false;
+        self.slide_jumper_open = false;
+        self.sidebar_open = self.slide_prev_sidebar_open;
+        if self.sidebar_open {
+            self.ensure_explorer_loaded();
+        }
+        if self.slide_entered_fullscreen && window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        self.slide_entered_fullscreen = false;
+        window.focus(&self.focus_handle, cx);
+        self.set_status("Exited Slide Deck Presentation", cx);
+    }
+
+    pub fn toggle_slide_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slide_mode {
+            self.exit_slide_mode(window, cx);
+        } else {
+            self.enter_slide_mode(window, cx);
+        }
+    }
+
+    fn active_slide_count(&self) -> usize {
+        let Some(tab) = self.active_tab() else {
+            return 1;
+        };
+        let fallback = tab.title.trim_end_matches(".md");
+        crate::slides::build_slide_deck(&tab.parsed, fallback)
+            .len()
+            .max(1)
+    }
+
+    pub fn step_slide(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.slide_mode {
+            return;
+        }
+        let total = self.active_slide_count();
+        let next = if delta < 0 {
+            self.slide_index.saturating_sub(delta.unsigned_abs())
+        } else {
+            (self.slide_index + delta as usize).min(total.saturating_sub(1))
+        };
+        if next != self.slide_index {
+            self.slide_index = next;
+            self.slide_scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        }
+    }
+
+    pub fn jump_to_slide(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let total = self.active_slide_count();
+        self.slide_index = idx.min(total.saturating_sub(1));
+        self.slide_jumper_open = false;
+        self.slide_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    pub fn toggle_slide_jumper(&mut self, cx: &mut Context<Self>) {
+        if !self.slide_mode {
+            return;
+        }
+        self.slide_jumper_open = !self.slide_jumper_open;
+        cx.notify();
+    }
+
     // ========================================================================
     // Spell & Grammar Checking (Harper Offline + Optional LanguageTool Server)
     // ========================================================================
@@ -4090,6 +4218,7 @@ impl VmdApp {
             }
             PaletteActionKind::SetMode(m) => self.set_view_mode(m, window, cx),
             PaletteActionKind::ToggleZenMode => self.toggle_zen_mode(window, cx),
+            PaletteActionKind::ToggleSlideMode => self.toggle_slide_mode(window, cx),
             PaletteActionKind::ToggleFloatingToc => self.toggle_floating_toc(window, cx),
             PaletteActionKind::ToggleSyncSplitScroll => self.toggle_sync_split_scroll(window, cx),
             PaletteActionKind::ExportHtml => self.export_active_tab_html(window, cx),
@@ -4600,6 +4729,9 @@ impl VmdApp {
     }
 
     pub fn minimize_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slide_mode {
+            self.exit_slide_mode(window, cx);
+        }
         if self.zen_mode {
             self.exit_zen_mode(window, cx);
         }
@@ -5532,7 +5664,9 @@ impl VmdApp {
             open_tabs,
             active_tab_index,
             workspace_root: self.explorer.root.clone(),
-            sidebar_open: if self.zen_mode {
+            sidebar_open: if self.slide_mode {
+                self.slide_prev_sidebar_open
+            } else if self.zen_mode {
                 self.zen_prev_sidebar_open
             } else {
                 self.sidebar_open
@@ -6279,6 +6413,47 @@ impl VmdApp {
         self.toggle_zen_mode(window, cx);
     }
 
+    fn on_toggle_slide_mode(
+        &mut self,
+        _: &ToggleSlideModeAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_slide_mode(window, cx);
+    }
+
+    fn on_slide_next(&mut self, _: &SlideNextAction, _: &mut Window, cx: &mut Context<Self>) {
+        if self.slide_jumper_open {
+            self.slide_jumper_open = false;
+        }
+        self.step_slide(1, cx);
+    }
+
+    fn on_slide_prev(&mut self, _: &SlidePrevAction, _: &mut Window, cx: &mut Context<Self>) {
+        if self.slide_jumper_open {
+            self.slide_jumper_open = false;
+        }
+        self.step_slide(-1, cx);
+    }
+
+    fn on_slide_first(&mut self, _: &SlideFirstAction, _: &mut Window, cx: &mut Context<Self>) {
+        self.jump_to_slide(0, cx);
+    }
+
+    fn on_slide_last(&mut self, _: &SlideLastAction, _: &mut Window, cx: &mut Context<Self>) {
+        let last = self.active_slide_count().saturating_sub(1);
+        self.jump_to_slide(last, cx);
+    }
+
+    fn on_slide_jumper_toggle(
+        &mut self,
+        _: &SlideJumperToggleAction,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_slide_jumper(cx);
+    }
+
     fn on_toggle_writing_squigglies(
         &mut self,
         _: &ToggleWritingSquiggliesAction,
@@ -6477,6 +6652,15 @@ impl VmdApp {
             cx.notify();
             return;
         }
+        if self.slide_jumper_open {
+            self.slide_jumper_open = false;
+            cx.notify();
+            return;
+        }
+        if self.slide_mode {
+            self.exit_slide_mode(window, cx);
+            return;
+        }
         if self.zen_mode {
             self.exit_zen_mode(window, cx);
             return;
@@ -6591,17 +6775,22 @@ impl Render for VmdApp {
         let palette = VmdPalette::for_theme(self.settings.app_theme);
 
         let viewport = window.viewport_size();
-        let show_conflict = !self.settings_open
+        let hide_chrome = self.zen_mode || self.slide_mode;
+        let show_conflict = !self.slide_mode
+            && !self.settings_open
             && !self.graph_open
             && self.active_tab().is_some_and(|t| t.disk_conflict);
-        let show_create_note =
-            !self.settings_open && !self.graph_open && self.pending_create_note.is_some();
-        let show_breadcrumbs = !self.zen_mode
+        let show_create_note = !self.slide_mode
+            && !self.settings_open
+            && !self.graph_open
+            && self.pending_create_note.is_some();
+        let show_breadcrumbs = !hide_chrome
             && !self.settings_open
             && !self.graph_open
             && self.settings.show_breadcrumbs
             && self.active_tab().is_some();
-        let show_find = !self.settings_open
+        let show_find = !self.slide_mode
+            && !self.settings_open
             && !self.graph_open
             && self.find_open
             && self
@@ -6613,7 +6802,13 @@ impl Render for VmdApp {
         } else if self.graph_open {
             render_graph_surface(self, &palette, viewport, cx).into_any_element()
         } else if let Some(tab) = self.active_tab() {
-            match tab.mode {
+            if self.slide_mode {
+                crate::ui::slides::render_slide_deck_surface(
+                    self, tab, &palette, viewport, window, cx,
+                )
+                .into_any_element()
+            } else {
+                match tab.mode {
                 ViewMode::View => {
                     render_markdown_viewer(self, tab, &palette, window, cx).into_any_element()
                 }
@@ -6745,6 +6940,7 @@ impl Render for VmdApp {
                         split.into_any_element()
                     }
                 }
+                }
             }
         } else {
             render_welcome_surface(self, &palette, cx).into_any_element()
@@ -6756,7 +6952,7 @@ impl Render for VmdApp {
             .flex_col()
             .overflow_hidden()
             .bg(palette.editor_bg)
-            .when(!self.zen_mode, |el| {
+            .when(!hide_chrome, |el| {
                 el.child(render_tab_bar(self, &palette, cx))
             })
             .when(show_breadcrumbs, |el| {
@@ -7016,6 +7212,23 @@ impl Render for VmdApp {
                             )
                             .child(
                                 div()
+                                    .id("titlebar-toggle-slides")
+                                    .p(px(4.))
+                                    .rounded(px(4.))
+                                    .text_color(palette.fg_muted)
+                                    .cursor_pointer()
+                                    .tooltip(tip_action(
+                                        "Present as Slide Deck (Shift+F5)",
+                                        ToggleSlideModeAction,
+                                    ))
+                                    .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_slide_mode(window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::LayoutDashboard).size(px(13.))),
+                            )
+                            .child(
+                                div()
                                     .id("titlebar-toggle-zen")
                                     .p(px(4.))
                                     .rounded(px(4.))
@@ -7056,7 +7269,11 @@ impl Render for VmdApp {
         div()
             .id("vmd-root")
             .relative()
-            .key_context("VmdWorkspace")
+            .key_context(if self.slide_mode {
+                "VmdSlideDeck"
+            } else {
+                "VmdWorkspace"
+            })
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_toggle_edit))
             .on_action(cx.listener(Self::on_toggle_split))
@@ -7064,6 +7281,12 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_mode_split))
             .on_action(cx.listener(Self::on_mode_edit))
             .on_action(cx.listener(Self::on_toggle_zen_mode))
+            .on_action(cx.listener(Self::on_toggle_slide_mode))
+            .on_action(cx.listener(Self::on_slide_next))
+            .on_action(cx.listener(Self::on_slide_prev))
+            .on_action(cx.listener(Self::on_slide_first))
+            .on_action(cx.listener(Self::on_slide_last))
+            .on_action(cx.listener(Self::on_slide_jumper_toggle))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_open_file))
             .on_action(cx.listener(Self::on_open_folder))
@@ -7137,23 +7360,23 @@ impl Render for VmdApp {
             .flex_col()
             .bg(palette.editor_bg)
             .text_color(palette.fg)
-            .when(!self.zen_mode, |el| el.child(title_bar))
+            .when(!hide_chrome, |el| el.child(title_bar))
             .child(
                 div()
                     .flex_1()
                     .w_full()
                     .flex()
                     .overflow_hidden()
-                    .when(!self.zen_mode, |el| {
+                    .when(!hide_chrome, |el| {
                         el.child(render_activity_bar(self, &palette, cx))
                     })
                     .child(div().flex_1().h_full().overflow_hidden().child(body)),
             )
             .children(
-                (!self.zen_mode && self.settings.show_status_bar)
+                (!hide_chrome && self.settings.show_status_bar)
                     .then(|| render_status_bar(self, &palette, cx)),
             )
-            .when(self.zen_mode, |el| {
+            .when(self.zen_mode && !self.slide_mode, |el| {
                 el.child(render_zen_hud(self, &palette, cx))
             })
             .when(self.theme_picker_open, |el| {
@@ -7192,6 +7415,21 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("f11", ToggleZenModeAction, None),
         KeyBinding::new("ctrl-alt-z", ToggleZenModeAction, None),
         KeyBinding::new("cmd-alt-z", ToggleZenModeAction, None),
+        KeyBinding::new("shift-f5", ToggleSlideModeAction, None),
+        KeyBinding::new("ctrl-alt-f5", ToggleSlideModeAction, None),
+        KeyBinding::new("right", SlideNextAction, Some("VmdSlideDeck && !Input")),
+        KeyBinding::new("down", SlideNextAction, Some("VmdSlideDeck && !Input")),
+        KeyBinding::new("pagedown", SlideNextAction, Some("VmdSlideDeck && !Input")),
+        KeyBinding::new("space", SlideNextAction, Some("VmdSlideDeck && !Input")),
+        KeyBinding::new("enter", SlideNextAction, Some("VmdSlideDeck && !Input")),
+        KeyBinding::new("left", SlidePrevAction, Some("VmdSlideDeck && !Input")),
+        KeyBinding::new("up", SlidePrevAction, Some("VmdSlideDeck && !Input")),
+        KeyBinding::new("pageup", SlidePrevAction, Some("VmdSlideDeck && !Input")),
+        KeyBinding::new("shift-space", SlidePrevAction, Some("VmdSlideDeck && !Input")),
+        KeyBinding::new("backspace", SlidePrevAction, Some("VmdSlideDeck && !Input")),
+        KeyBinding::new("home", SlideFirstAction, Some("VmdSlideDeck && !Input")),
+        KeyBinding::new("end", SlideLastAction, Some("VmdSlideDeck && !Input")),
+        KeyBinding::new("g", SlideJumperToggleAction, Some("VmdSlideDeck && !Input")),
         KeyBinding::new("ctrl-b", ToggleSidebar, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-o", OpenFileAction, None),

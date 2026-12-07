@@ -3,8 +3,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{
-    ModeEdit, ModeSplit, ModeView, SaveFileAction, ToggleWritingSquiggliesAction,
-    ToggleZenModeAction, VmdApp,
+    ModeEdit, ModeSplit, ModeView, SaveFileAction, ToggleSlideModeAction,
+    ToggleWritingSquiggliesAction, ToggleZenModeAction, VmdApp,
 };
 use crate::state::{AppTheme, ViewMode};
 use crate::ui::{VmdPalette, tip, tip_action};
@@ -316,6 +316,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             ShortcutRow {
                 keys: "F11 / Ctrl+Alt+Z",
                 label: "Toggle Distraction-Free Full Screen (View & Edit)",
+            },
+            ShortcutRow {
+                keys: "Shift+F5",
+                label: "Present as Slide Deck (←/→/Space, G to jump, Esc to exit)",
             },
             ShortcutRow {
                 keys: "Ctrl+Alt+O",
@@ -786,6 +790,29 @@ pub fn render_zen_hud(
             )
         })
         .child(div().w(px(1.)).h(px(12.)).bg(palette.border_subtle))
+        .child(
+            div()
+                .id("zen-slides-btn")
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(11.))
+                .text_color(palette.fg_muted)
+                .cursor_pointer()
+                .tooltip(tip_action(
+                    "Present as Slide Deck (Shift+F5)",
+                    ToggleSlideModeAction,
+                ))
+                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg_heading))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.enter_slide_mode(window, cx);
+                }))
+                .child(Icon::new(IconName::LayoutDashboard).size(px(12.)))
+                .child("Slides"),
+        )
         .child(
             div()
                 .id("zen-exit-btn")
