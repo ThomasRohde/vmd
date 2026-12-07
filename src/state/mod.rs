@@ -14,4 +14,4 @@ pub use history::{HistoryCache, normalize_path, paths_equal};
 pub use nav::{NavEntry, NavigationHistory};
 pub use review::{ReviewComment, ReviewStore};
 pub use session::{SavedSidebarTab, SavedWindowBounds, SessionState, SessionTab};
-pub use settings::{MermaidPreset, UpdateMode, VmdSettings};
+pub use settings::{AppTheme, MermaidPreset, UpdateMode, VmdSettings};

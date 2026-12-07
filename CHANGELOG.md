@@ -22,6 +22,20 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.0.5] - 2026-12-07
+
+### Added in 1.0.5
+
+- **Bottom Status Bar App Theme & Color Picker + 11 Built-in Themes (`src/ui/theme.rs`, `src/ui/overlays.rs`, `src/ui/status_bar.rs`, `src/state/settings.rs`)**: Added 7 Dark themes (`Dark+`, `Tokyo Night`, `Catppuccin Mocha`, `Nord`, `One Dark Pro`, `Gruvbox Dark`, `Dracula`) and 4 Light themes (`Light+`, `GitHub Light`, `Catppuccin Latte`, `Solarized Light`) with a floating bottom-right status bar Theme Picker popover (`Ctrl+Alt+T`), live 3-color swatches, full Settings integration, and automatic migration for legacy `dark_mode: false` configs.
+- **Pop-Up Keyboard Shortcuts Help & Expanded Navigation Shortcuts (`src/ui/overlays.rs`, `src/app.rs`)**: Added bare `←` / `→` arrow-key Back/Forward navigation in View mode (alongside `Alt+←`/`Alt+→` and `Alt+[`/`Alt+]`), `Ctrl+Shift+Tab`/`Ctrl+PgUp`/`Ctrl+PgDn` tab switching, `Ctrl+=`/`Ctrl+-`/`Ctrl+0` reader font zoom, `Alt+P` Properties toggle, and a centered **Keyboard Shortcuts** help modal (`Ctrl+/`, `Shift+F1`, layout-agnostic `?` in View mode, or **`? Keys`** on the status bar).
+- **Updated HiDPI Documentation & GitHub Pages Screenshots (`docs/screenshots/`, `site/public/screenshots/`)**: Re-captured all 8 existing manual views and added dedicated Theme Picker and Keyboard Shortcuts Help screenshots across `README.md` and the Astro GitHub Pages manual.
+
+### Changed in 1.0.5
+
+- **OKF Properties Start Minimized (`src/state/document.rs`, `src/app.rs`)**: OKF concept pages and bundle files now open with the raw **Properties** card collapsed by default so the OKF Concept Header Card stays clean and scannable (toggle anytime with `Alt+P` or clicking the header).
+
+---
+
 ## [1.0.4] - 2026-12-07
 
 ### Added in 1.0.4

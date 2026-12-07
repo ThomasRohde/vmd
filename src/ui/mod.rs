@@ -1,4 +1,5 @@
 pub mod graph;
+pub mod overlays;
 pub mod palette;
 pub mod settings;
 pub mod sidebar;

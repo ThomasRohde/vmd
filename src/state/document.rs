@@ -116,6 +116,15 @@ impl DocumentTab {
         let disk_stamp = path.as_deref().and_then(DiskStamp::for_path);
         let saved_hash = hash_str(&content);
         let parsed = parse_markdown_with_options(&content, dialect_opts);
+        let is_okf_page = dialect_opts.okf
+            && (parsed
+                .frontmatter
+                .as_ref()
+                .is_some_and(|fm| crate::dialects::okf::parse_okf_frontmatter(fm).is_okf_concept())
+                || path
+                    .as_deref()
+                    .and_then(crate::dialects::okf::find_okf_bundle_root)
+                    .is_some());
         Self {
             id,
             path,
@@ -130,7 +139,7 @@ impl DocumentTab {
             viewer_scroll: ScrollHandle::new(),
             show_diagram_source: HashSet::new(),
             folded_callouts: HashMap::new(),
-            frontmatter_expanded: true,
+            frontmatter_expanded: !is_okf_page,
             syncing_editor: false,
             block_changes: HashMap::new(),
             changed_block_indices: Vec::new(),
@@ -142,6 +151,21 @@ impl DocumentTab {
 
     pub fn is_dirty(&self) -> bool {
         hash_str(&self.content) != self.saved_hash
+    }
+
+    pub fn is_okf_page(&self, dialect_okf: bool) -> bool {
+        if !dialect_okf {
+            return false;
+        }
+        self.parsed
+            .frontmatter
+            .as_ref()
+            .is_some_and(|fm| crate::dialects::okf::parse_okf_frontmatter(fm).is_okf_concept())
+            || self
+                .path
+                .as_deref()
+                .and_then(crate::dialects::okf::find_okf_bundle_root)
+                .is_some()
     }
 
     pub fn mark_saved(&mut self) {
@@ -324,5 +348,30 @@ mod tests {
         // `Updated by agent!`, `## Step 2`, and `Brand new section.` should be marked changed/added!
         assert_eq!(tab.changed_block_indices, vec![3, 4, 5]);
         assert_eq!(tab.block_changes.get(&5), Some(&BlockChangeKind::Added));
+    }
+
+    #[test]
+    fn okf_pages_start_with_properties_collapsed_while_regular_docs_stay_expanded() {
+        let okf_doc = "---\ntype: Architecture\ntitle: Cold-Open\ndescription: Fast start\ntags: [perf]\n---\n\n# Summary\n\nBody.\n";
+        let okf_tab = DocumentTab::from_content_with_options(
+            1,
+            None,
+            okf_doc.to_string(),
+            ViewMode::View,
+            DialectOptions::default(),
+        );
+        assert!(okf_tab.is_okf_page(true));
+        assert!(!okf_tab.frontmatter_expanded);
+
+        let regular_doc = "---\nauthor: Thomas\nstatus: draft\n---\n\n# Notes\n\nBody.\n";
+        let regular_tab = DocumentTab::from_content_with_options(
+            2,
+            None,
+            regular_doc.to_string(),
+            ViewMode::View,
+            DialectOptions::default(),
+        );
+        assert!(!regular_tab.is_okf_page(true));
+        assert!(regular_tab.frontmatter_expanded);
     }
 }

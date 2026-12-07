@@ -2,7 +2,7 @@ use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::app::{ToggleFollowAgent, ToggleThemeAction, VmdApp};
+use crate::app::{OpenThemePickerAction, ToggleFollowAgent, ToggleShortcutsHelpAction, VmdApp};
 use crate::ui::{VmdPalette, tip, tip_action};
 use crate::updater::UpdateState;
 use crate::workspace::approx_tokens;
@@ -273,35 +273,74 @@ pub fn render_status_bar(
                 )
                 .child(
                     div()
-                        .id("status-theme-toggle")
+                        .id("status-shortcuts-help")
                         .flex()
                         .items_center()
-                        .gap(px(4.))
+                        .gap(px(3.))
                         .px(px(5.))
                         .py(px(1.))
                         .rounded(px(3.))
                         .cursor_pointer()
+                        .bg(if app.shortcuts_help_open {
+                            Hsla::from(rgba(0xffffff28))
+                        } else {
+                            transparent_black()
+                        })
+                        .opacity(0.92)
                         .tooltip(tip_action(
-                            if palette.dark {
-                                "Switch to Light+ theme"
-                            } else {
-                                "Switch to Dark+ theme"
-                            },
-                            ToggleThemeAction,
+                            "Keyboard Shortcuts Help (Ctrl+/ or ? in View mode)",
+                            ToggleShortcutsHelpAction,
                         ))
-                        .hover(|s| s.bg(rgba(0xffffff22)))
+                        .hover(|s| s.bg(rgba(0xffffff24)))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_theme(window, cx);
+                            this.toggle_shortcuts_help(window, cx);
+                        }))
+                        .child("? Keys"),
+                )
+                .child({
+                    let active_theme = app.settings.app_theme;
+                    let [swatch_bg, swatch_accent, _] = active_theme.swatches();
+                    div()
+                        .id("status-theme-picker")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(3.))
+                        .cursor_pointer()
+                        .bg(if app.theme_picker_open {
+                            Hsla::from(rgba(0xffffff2e))
+                        } else {
+                            transparent_black()
+                        })
+                        .tooltip(tip_action(
+                            "Choose App Theme & Colors (Ctrl+Alt+T)",
+                            OpenThemePickerAction,
+                        ))
+                        .hover(|s| s.bg(rgba(0xffffff24)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_theme_picker(window, cx);
                         }))
                         .child(
-                            Icon::new(if palette.dark {
+                            div()
+                                .w(px(10.))
+                                .h(px(10.))
+                                .rounded(px(5.))
+                                .bg(rgb(swatch_accent))
+                                .border_1()
+                                .border_color(rgb(swatch_bg)),
+                        )
+                        .child(
+                            Icon::new(if active_theme.is_dark() {
                                 IconName::Moon
                             } else {
                                 IconName::Sun
                             })
-                            .size(px(12.)),
+                            .size(px(11.)),
                         )
-                        .child(if palette.dark { "Dark+" } else { "Light+" }),
-                ),
+                        .child(active_theme.label())
+                        .child(Icon::new(IconName::ChevronUp).size(px(10.)))
+                }),
         )
 }

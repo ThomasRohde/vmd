@@ -4,27 +4,35 @@ import { SITE_BASE } from '../data/manual';
 
 const toc = [
   { id: 'shortcuts', label: 'Searchable keyboard shortcuts' },
+  { id: 'theme-picker', label: 'Status bar Theme Picker (11 themes)' },
   { id: 'settings-ui', label: 'Live Settings overlay' },
-  { id: 'settings-categories', label: 'All 36 live settings by category' },
+  { id: 'settings-categories', label: 'All 37 live settings by category' },
 ];
 
 const shortcuts = [
+  { keys: 'Ctrl+/ or ? (View)', action: 'Open or close the built-in Keyboard Shortcuts Help pop-up modal', category: 'Help' },
+  { keys: 'Alt+← / ← (View)', action: 'Navigate Back across visited notes and headings (also Alt+[)', category: 'Navigation' },
+  { keys: 'Alt+→ / → (View)', action: 'Navigate Forward across visited notes and headings (also Alt+])', category: 'Navigation' },
   { keys: 'Ctrl+P', action: 'Quick Open workspace files (prefix @ for in-document headings)', category: 'Navigation' },
-  { keys: 'Ctrl+Shift+P', action: 'Open Command Palette', category: 'Navigation' },
-  { keys: 'Alt+Left / Alt+Right', action: 'Navigate Back and Forward across visited notes and headings', category: 'Navigation' },
+  { keys: 'Ctrl+Shift+P / F1', action: 'Open Command Palette', category: 'Navigation' },
+  { keys: 'Ctrl+Tab / Ctrl+Shift+Tab', action: 'Cycle Next / Previous open tab (also Ctrl+PgDn / Ctrl+PgUp)', category: 'Navigation' },
   { keys: 'Ctrl+Shift+G', action: 'Toggle Interactive GPU Vault Graph View', category: 'Navigation' },
   { keys: 'Ctrl+D', action: 'Bookmark or unbookmark the active note', category: 'Navigation' },
   { keys: 'Ctrl+1 / Ctrl+2 / Ctrl+3', action: 'Switch between View, Split, and Edit modes', category: 'Workspace' },
+  { keys: 'Alt+P', action: 'Expand or collapse the YAML Properties card (collapsed by default on OKF pages)', category: 'Workspace' },
+  { keys: 'Ctrl+= / Ctrl+- / Ctrl+0', action: 'Zoom In, Zoom Out, or Reset reader font size', category: 'Workspace' },
+  { keys: 'Ctrl+Alt+T', action: 'Open Status Bar App Theme & Color Picker (11 Dark & Light themes)', category: 'Appearance' },
+  { keys: 'Ctrl+Shift+T', action: 'Quick toggle Dark / Light theme polarity', category: 'Appearance' },
   { keys: 'Ctrl+B (outside editor)', action: 'Toggle primary Explorer / Outline / Search sidebar', category: 'Workspace' },
   { keys: 'Ctrl+,', action: 'Open searchable Live Settings overlay', category: 'Workspace' },
   { keys: 'Ctrl+O / Ctrl+S / Ctrl+W', action: 'Open file, Save active note, Close active tab', category: 'Workspace' },
-  { keys: 'Ctrl+F', action: 'Find inside active document', category: 'Search' },
+  { keys: 'Ctrl+F / F3 / Shift+F3', action: 'Find inside active document and jump Next / Previous match', category: 'Search' },
   { keys: 'Ctrl+Shift+F', action: 'Search across workspace Markdown with heading breadcrumbs', category: 'Search' },
   { keys: 'Ctrl+Shift+L', action: 'Toggle Follow Agent auto-scroll mode', category: 'Sidecar' },
   { keys: 'Ctrl+Shift+A', action: 'Toggle Pin Always-on-Top window state', category: 'Sidecar' },
   { keys: 'Ctrl+Shift+R', action: 'Copy structured Human-to-Agent Review Prompt', category: 'Sidecar' },
   { keys: 'Ctrl+Shift+C', action: 'Copy @Context reference with line range and token count', category: 'Sidecar' },
-  { keys: 'Esc', action: 'Close active overlay or minimize VMD to Windows System Tray', category: 'Sidecar' },
+  { keys: 'Esc', action: 'Close active overlay or minimize VMD to Windows System Tray (preserving maximized state)', category: 'Sidecar' },
   { keys: 'Ctrl+Shift+N', action: 'Create a new note in the active vault folder', category: 'Vault PKM' },
   { keys: 'F2', action: 'Link-safe rename of selected Explorer note or folder', category: 'Vault PKM' },
   { keys: 'Ctrl+Shift+D', action: 'Open or create today\'s Daily Note', category: 'Vault PKM' },
@@ -40,7 +48,7 @@ const shortcuts = [
 <ManualLayout
   slug="shortcuts-and-settings"
   title="Shortcuts and Settings"
-  description="Filter every VMD keyboard shortcut instantly and browse all 36 live settings across Appearance, Editor, Sidecar, Dialects, Updates, and Windows integration."
+  description="Filter every VMD keyboard shortcut instantly, explore all 11 built-in app themes, and browse all 37 live settings."
   toc={toc}
 >
   <h2 id="shortcuts">Searchable keyboard shortcuts</h2>
@@ -82,6 +90,35 @@ const shortcuts = [
     </table>
   </div>
 
+  <figure class="manual-figure">
+    <img
+      src={`${SITE_BASE}/screenshots/shortcuts-help-dark.png`}
+      alt="VMD centered Keyboard Shortcuts help pop-up modal displaying categorized hotkeys and active global shortcut"
+      loading="lazy"
+      data-zoomable
+    />
+    <figcaption>
+      Press <kbd>Ctrl+/</kbd>, <kbd>?</kbd> (in View mode), or click <strong>? Keys</strong> in the bottom status bar to open the in-app Keyboard Shortcuts Help modal.
+    </figcaption>
+  </figure>
+
+  <h2 id="theme-picker">Status bar Theme Picker (11 themes)</h2>
+  <p>
+    Click the theme pill at the far right of the bottom status bar — or press <kbd>Ctrl+Alt+T</kbd> — to preview and switch across <strong>7 Dark</strong> (Dark+, Tokyo Night, Catppuccin Mocha, Nord, One Dark Pro, Gruvbox Dark, Dracula) and <strong>4 Light</strong> (Light+, GitHub Light, Catppuccin Latte, Solarized Light) full application palettes.
+  </p>
+
+  <figure class="manual-figure">
+    <img
+      src={`${SITE_BASE}/screenshots/theme-picker-dark.png`}
+      alt="VMD bottom status bar App Theme and Colors popover showing Dark and Light color swatches"
+      loading="lazy"
+      data-zoomable
+    />
+    <figcaption>
+      Status bar Theme Picker popover with live 3-color swatch previews for every Dark and Light palette.
+    </figcaption>
+  </figure>
+
   <h2 id="settings-ui">Live Settings overlay</h2>
   <p>
     Press <kbd>Ctrl+,</kbd> or click the gear icon in the Activity Bar to open VMD's VS Code-style Settings surface. Every preference applies live without restarting, displays a modified indicator with one-click reset, and persists cleanly to <code>%APPDATA%\vmd\settings.json</code>.
@@ -99,7 +136,7 @@ const shortcuts = [
     </figcaption>
   </figure>
 
-  <h2 id="settings-categories">All 36 live settings by category</h2>
+  <h2 id="settings-categories">All 37 live settings by category</h2>
 
   <div class="table-wrap">
     <table>
@@ -112,7 +149,7 @@ const shortcuts = [
       <tbody>
         <tr>
           <td><strong>Appearance &amp; Reader</strong></td>
-          <td>Dark+/Light+ theme, reader font size, code font size, reader max width, line height percentage, status bar visibility, breadcrumbs visibility.</td>
+          <td>11 App Themes (Dark+, Tokyo Night, Catppuccin Mocha/Latte, Nord, One Dark Pro, Gruvbox Dark, Dracula, Light+, GitHub Light, Solarized Light), reader font size, code font size, reader max width, line height percentage, status bar visibility, breadcrumbs visibility.</td>
         </tr>
         <tr>
           <td><strong>Files &amp; Session</strong></td>
@@ -136,7 +173,7 @@ const shortcuts = [
         </tr>
         <tr>
           <td><strong>Window, Explorer &amp; Updates</strong></td>
-          <td>Esc minimizes to System Tray, Markdown-only Explorer filter, native Windows 11 Open in VMD Explorer context menu toggle, Auto-Update mode (Default / Manual / Off), include pre-releases toggle.</td>
+          <td>Esc minimizes to System Tray (preserving maximized window state), configurable Windows Global Keyboard Shortcut to open/restore VMD, Markdown-only Explorer filter, native Windows 11 Open in VMD Explorer context menu toggle, Auto-Update mode (Default / Manual / Off), include pre-releases toggle.</td>
         </tr>
       </tbody>
     </table>

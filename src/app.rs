@@ -31,9 +31,9 @@ use crate::ipc::{
 use crate::markdown::{Block, BlockKind, DiagramDialect, Inline, toggle_task_checkbox};
 use crate::state::document::DiskStamp;
 use crate::state::{
-    BookmarkStore, DocumentTab, ExplorerTree, HistoryCache, NavigationHistory, ReviewStore,
-    SavedSidebarTab, SavedWindowBounds, SessionState, SessionTab, UpdateMode, ViewMode,
-    VmdSettings, normalize_path, paths_equal,
+    AppTheme, BookmarkStore, DocumentTab, ExplorerTree, HistoryCache, NavigationHistory,
+    ReviewStore, SavedSidebarTab, SavedWindowBounds, SessionState, SessionTab, UpdateMode,
+    ViewMode, VmdSettings, normalize_path, paths_equal,
 };
 use crate::updater::{
     GITHUB_RELEASES_PAGE, ReleaseUpdateInfo, UpdateState, check_for_updates_blocking,
@@ -42,6 +42,7 @@ use crate::updater::{
 use crate::ui::graph::{
     GraphScope, VaultGraphLayout, build_vault_graph_layout, render_graph_surface,
 };
+use crate::ui::overlays::{render_shortcuts_help_modal, render_theme_picker_popover};
 use crate::ui::palette::{PaletteActionKind, PaletteMode, build_palette_items, render_palette_modal};
 use crate::ui::settings::render_settings_surface;
 use crate::ui::sidebar::{
@@ -78,9 +79,16 @@ actions!(
         RenameActiveNoteAction,
         CloseTabAction,
         NextTabAction,
+        PrevTabAction,
         NavBackAction,
         NavForwardAction,
+        NavBackViewAction,
+        NavForwardViewAction,
         ToggleBookmarkAction,
+        TogglePropertiesAction,
+        ZoomInAction,
+        ZoomOutAction,
+        ZoomResetAction,
         FormatBoldAction,
         FormatItalicAction,
         FormatLinkAction,
@@ -91,6 +99,9 @@ actions!(
         InsertTemplateAction,
         OpenGraphViewAction,
         ToggleThemeAction,
+        OpenThemePickerAction,
+        ToggleShortcutsHelpAction,
+        ToggleShortcutsHelpViewAction,
         OpenSettingsAction,
         OpenCommandPalette,
         OpenQuickOpen,
@@ -294,6 +305,8 @@ pub struct VmdApp {
 
     // Sidecar Runtime State
     pub dark_mode: bool,
+    pub theme_picker_open: bool,
+    pub shortcuts_help_open: bool,
     pub auto_save: bool,
     pub follow_agent: bool,
     pub always_on_top: bool,
@@ -341,7 +354,17 @@ impl VmdApp {
 
         let mut explorer = ExplorerTree::new_lazy(None);
         explorer.markdown_only = settings.explorer_markdown_only;
-        let effective_dark = gui_opts.dark_mode.unwrap_or(settings.dark_mode);
+        if let Some(dark) = gui_opts.dark_mode
+            && dark != settings.app_theme.is_dark()
+        {
+            settings.app_theme = if dark {
+                AppTheme::DarkPlus
+            } else {
+                AppTheme::LightPlus
+            };
+            settings.dark_mode = dark;
+        }
+        let effective_dark = settings.app_theme.is_dark();
         let initial_file_mode = gui_opts.mode.unwrap_or(settings.default_open_mode);
         let should_restore = !gui_opts.no_restore && settings.restore_session;
         let auto_save = settings.auto_save;
@@ -433,6 +456,8 @@ impl VmdApp {
             _update_scheduler_task: None,
             explorer_context_menu_enabled: false,
             dark_mode: effective_dark,
+            theme_picker_open: false,
+            shortcuts_help_open: false,
             auto_save,
             follow_agent,
             always_on_top,
@@ -1002,7 +1027,12 @@ impl VmdApp {
                 if let Some(dark) = dark_mode
                     && dark != self.dark_mode
                 {
-                    self.update_settings(window, cx, |s| s.dark_mode = dark);
+                    let target = if dark {
+                        AppTheme::DarkPlus
+                    } else {
+                        AppTheme::LightPlus
+                    };
+                    self.select_app_theme(target, window, cx);
                 }
                 if let Some(sb) = sidebar_open {
                     self.sidebar_open = sb;
@@ -1193,7 +1223,11 @@ impl VmdApp {
             mode,
             opts,
         );
-        tab.frontmatter_expanded = self.settings.frontmatter_expanded;
+        tab.frontmatter_expanded = if tab.is_okf_page(self.settings.dialect_okf) {
+            false
+        } else {
+            self.settings.frontmatter_expanded
+        };
         self.tabs.push(tab);
         self.active_tab_index = Some(self.tabs.len() - 1);
         self.history.record_file(&path);
@@ -3527,6 +3561,9 @@ impl VmdApp {
             PaletteActionKind::ToggleFollowAgent => self.toggle_follow_agent(window, cx),
             PaletteActionKind::ToggleAlwaysOnTop => self.toggle_always_on_top(window, cx),
             PaletteActionKind::ToggleTheme => self.toggle_theme(window, cx),
+            PaletteActionKind::OpenThemePicker => self.toggle_theme_picker(window, cx),
+            PaletteActionKind::ToggleShortcutsHelp => self.toggle_shortcuts_help(window, cx),
+            PaletteActionKind::ToggleProperties => self.toggle_properties_expanded(cx),
             PaletteActionKind::ToggleAutoSave => self.toggle_auto_save(window, cx),
             PaletteActionKind::ToggleSidebar(tab) => self.toggle_sidebar_tab(tab, window, cx),
             PaletteActionKind::CopyAgentContext => self.copy_active_doc_agent_context(cx),
@@ -4239,8 +4276,105 @@ impl VmdApp {
     }
 
     pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = !self.dark_mode;
-        self.update_settings(window, cx, |s| s.dark_mode = next);
+        let next = self.settings.app_theme.toggle_polarity();
+        self.select_app_theme(next, window, cx);
+    }
+
+    pub fn select_app_theme(&mut self, theme: AppTheme, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_settings(window, cx, |s| {
+            s.app_theme = theme;
+            s.dark_mode = theme.is_dark();
+        });
+        self.set_status(format!("Theme: {}", theme.label()), cx);
+    }
+
+    pub fn toggle_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_picker_open = !self.theme_picker_open;
+        if self.theme_picker_open {
+            self.shortcuts_help_open = false;
+            self.tab_context_menu = None;
+            self.explorer_context_menu = None;
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.theme_picker_open {
+            self.theme_picker_open = false;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_shortcuts_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shortcuts_help_open = !self.shortcuts_help_open;
+        if self.shortcuts_help_open {
+            self.theme_picker_open = false;
+            self.palette_mode = None;
+            self.tab_context_menu = None;
+            self.explorer_context_menu = None;
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_shortcuts_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shortcuts_help_open {
+            self.shortcuts_help_open = false;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_properties_expanded(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.frontmatter_expanded = !tab.frontmatter_expanded;
+            let state = if tab.frontmatter_expanded {
+                "expanded"
+            } else {
+                "collapsed"
+            };
+            self.set_status(format!("Properties {state}"), cx);
+        }
+    }
+
+    pub fn zoom_reader_font(&mut self, delta: i16, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_settings(window, cx, |s| {
+            let next = (s.viewer_font_size as i16 + delta).clamp(12, 26) as u16;
+            s.viewer_font_size = next;
+        });
+        let sz = self.settings.viewer_font_size;
+        self.set_status(format!("Reader font size: {sz}px"), cx);
+    }
+
+    pub fn reset_reader_font(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let def = VmdSettings::default().viewer_font_size;
+        self.update_settings(window, cx, |s| {
+            s.viewer_font_size = def;
+        });
+        self.set_status(format!("Reader font size reset to {def}px"), cx);
+    }
+
+    fn is_view_reader_active(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
+            && !self.settings_open
+            && !self.graph_open
+            && self.palette_mode.is_none()
+            && self.lightbox.is_none()
+            && self.review_draft.is_none()
+            && !self.find_open
+            && !self.frontmatter_add_open
+            && self.frontmatter_edit_key.is_none()
+            && !self.global_shortcut_editing
+            && self.explorer_prompt.is_none()
+            && !self.theme_picker_open
+            && !self.shortcuts_help_open
+            && self
+                .active_tab()
+                .is_some_and(|t| matches!(t.mode, ViewMode::View))
     }
 
     pub fn scroll_viewer_to_block(&mut self, block_index: usize, cx: &mut Context<Self>) {
@@ -4596,6 +4730,19 @@ impl VmdApp {
         }
     }
 
+    fn on_prev_tab(&mut self, _: &PrevTabAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() > 1
+            && let Some(idx) = self.active_tab_index
+        {
+            let prev = if idx == 0 {
+                self.tabs.len() - 1
+            } else {
+                idx - 1
+            };
+            self.select_tab(prev, window, cx);
+        }
+    }
+
     fn on_nav_back(&mut self, _: &NavBackAction, window: &mut Window, cx: &mut Context<Self>) {
         self.navigate_back(window, cx);
     }
@@ -4607,6 +4754,78 @@ impl VmdApp {
         cx: &mut Context<Self>,
     ) {
         self.navigate_forward(window, cx);
+    }
+
+    fn on_nav_back_view(
+        &mut self,
+        _: &NavBackViewAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_view_reader_active(window) {
+            self.navigate_back(window, cx);
+        }
+    }
+
+    fn on_nav_forward_view(
+        &mut self,
+        _: &NavForwardViewAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_view_reader_active(window) {
+            self.navigate_forward(window, cx);
+        }
+    }
+
+    fn on_toggle_properties(
+        &mut self,
+        _: &TogglePropertiesAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_properties_expanded(cx);
+    }
+
+    fn on_zoom_in(&mut self, _: &ZoomInAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_reader_font(1, window, cx);
+    }
+
+    fn on_zoom_out(&mut self, _: &ZoomOutAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_reader_font(-1, window, cx);
+    }
+
+    fn on_zoom_reset(&mut self, _: &ZoomResetAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_reader_font(window, cx);
+    }
+
+    fn on_open_theme_picker(
+        &mut self,
+        _: &OpenThemePickerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_theme_picker(window, cx);
+    }
+
+    fn on_toggle_shortcuts_help(
+        &mut self,
+        _: &ToggleShortcutsHelpAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_shortcuts_help(window, cx);
+    }
+
+    fn on_toggle_shortcuts_help_view(
+        &mut self,
+        _: &ToggleShortcutsHelpViewAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shortcuts_help_open || self.is_view_reader_active(window) {
+            self.toggle_shortcuts_help(window, cx);
+        }
     }
 
     fn on_toggle_bookmark(
@@ -4852,6 +5071,14 @@ impl VmdApp {
     }
 
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shortcuts_help_open {
+            self.close_shortcuts_help(window, cx);
+            return;
+        }
+        if self.theme_picker_open {
+            self.close_theme_picker(window, cx);
+            return;
+        }
         if self.explorer_context_menu.take().is_some() {
             cx.notify();
             return;
@@ -5012,7 +5239,7 @@ fn collect_complex_inline_math(blocks: &[Block], out: &mut Vec<String>) {
 impl Render for VmdApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_split_scroll(cx);
-        let palette = VmdPalette::for_mode(self.dark_mode);
+        let palette = VmdPalette::for_theme(self.settings.app_theme);
 
         let viewport = window.viewport_size();
         let show_conflict = !self.settings_open
@@ -5421,9 +5648,16 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_rename_active_note))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))
+            .on_action(cx.listener(Self::on_prev_tab))
             .on_action(cx.listener(Self::on_nav_back))
             .on_action(cx.listener(Self::on_nav_forward))
+            .on_action(cx.listener(Self::on_nav_back_view))
+            .on_action(cx.listener(Self::on_nav_forward_view))
             .on_action(cx.listener(Self::on_toggle_bookmark))
+            .on_action(cx.listener(Self::on_toggle_properties))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_zoom_reset))
             .on_action(cx.listener(Self::on_format_bold))
             .on_action(cx.listener(Self::on_format_italic))
             .on_action(cx.listener(Self::on_format_link))
@@ -5434,6 +5668,9 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_insert_template))
             .on_action(cx.listener(Self::on_open_graph_view))
             .on_action(cx.listener(Self::on_toggle_theme))
+            .on_action(cx.listener(Self::on_open_theme_picker))
+            .on_action(cx.listener(Self::on_toggle_shortcuts_help))
+            .on_action(cx.listener(Self::on_toggle_shortcuts_help_view))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_command_palette))
             .on_action(cx.listener(Self::on_open_quick_open))
@@ -5474,6 +5711,12 @@ impl Render for VmdApp {
                     .show_status_bar
                     .then(|| render_status_bar(self, &palette, cx)),
             )
+            .when(self.theme_picker_open, |el| {
+                el.child(render_theme_picker_popover(self, &palette, cx))
+            })
+            .when(self.shortcuts_help_open, |el| {
+                el.child(render_shortcuts_help_modal(self, &palette, cx))
+            })
             .when(show_palette, |el| {
                 el.child(render_palette_modal(self, &palette, cx))
             })
@@ -5514,8 +5757,20 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-w", CloseTabAction, None),
         KeyBinding::new("cmd-w", CloseTabAction, None),
         KeyBinding::new("ctrl-tab", NextTabAction, None),
+        KeyBinding::new("ctrl-pagedown", NextTabAction, None),
+        KeyBinding::new("ctrl-shift-tab", PrevTabAction, None),
+        KeyBinding::new("ctrl-pageup", PrevTabAction, None),
         KeyBinding::new("alt-left", NavBackAction, None),
         KeyBinding::new("alt-right", NavForwardAction, None),
+        KeyBinding::new("alt-[", NavBackAction, None),
+        KeyBinding::new("alt-]", NavForwardAction, None),
+        KeyBinding::new("left", NavBackViewAction, Some("VmdWorkspace")),
+        KeyBinding::new("right", NavForwardViewAction, Some("VmdWorkspace")),
+        KeyBinding::new("alt-p", TogglePropertiesAction, None),
+        KeyBinding::new("ctrl-=", ZoomInAction, None),
+        KeyBinding::new("ctrl-+", ZoomInAction, None),
+        KeyBinding::new("ctrl--", ZoomOutAction, None),
+        KeyBinding::new("ctrl-0", ZoomResetAction, None),
         KeyBinding::new("ctrl-d", ToggleBookmarkAction, None),
         KeyBinding::new("cmd-d", ToggleBookmarkAction, None),
         // Markdown formatting hotkeys (active when Markdown editor has focus)
@@ -5538,6 +5793,13 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-g", OpenGraphViewAction, None),
         KeyBinding::new("cmd-shift-g", OpenGraphViewAction, None),
         KeyBinding::new("ctrl-shift-t", ToggleThemeAction, None),
+        KeyBinding::new("ctrl-alt-t", OpenThemePickerAction, None),
+        KeyBinding::new("cmd-alt-t", OpenThemePickerAction, None),
+        KeyBinding::new("ctrl-/", ToggleShortcutsHelpAction, None),
+        KeyBinding::new("cmd-/", ToggleShortcutsHelpAction, None),
+        KeyBinding::new("shift-f1", ToggleShortcutsHelpAction, None),
+        KeyBinding::new("?", ToggleShortcutsHelpViewAction, Some("VmdWorkspace")),
+        KeyBinding::new("shift-/", ToggleShortcutsHelpViewAction, Some("VmdWorkspace")),
         KeyBinding::new("ctrl-,", OpenSettingsAction, None),
         KeyBinding::new("cmd-,", OpenSettingsAction, None),
         KeyBinding::new("ctrl-shift-p", OpenCommandPalette, None),

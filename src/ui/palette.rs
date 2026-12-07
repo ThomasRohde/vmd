@@ -26,6 +26,9 @@ pub enum PaletteActionKind {
     ToggleFollowAgent,
     ToggleAlwaysOnTop,
     ToggleTheme,
+    OpenThemePicker,
+    ToggleShortcutsHelp,
+    ToggleProperties,
     ToggleAutoSave,
     ToggleSidebar(SidebarTab),
     CopyAgentContext,
@@ -382,15 +385,36 @@ fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
             action: PaletteActionKind::SetMode(ViewMode::Edit),
         },
         PaletteItem {
+            icon: IconName::Palette,
+            title: "Preferences: Open App Theme & Color Picker…".to_string(),
+            detail: Some(format!("Current: {}", app.settings.app_theme.label())),
+            shortcut: Some("Ctrl+Alt+T"),
+            action: PaletteActionKind::OpenThemePicker,
+        },
+        PaletteItem {
             icon: if app.dark_mode {
                 IconName::Sun
             } else {
                 IconName::Moon
             },
-            title: "Preferences: Toggle Dark+ / Light+ Color Theme".to_string(),
+            title: "Preferences: Quick Toggle Dark / Light Theme".to_string(),
             detail: None,
             shortcut: Some("Ctrl+Shift+T"),
             action: PaletteActionKind::ToggleTheme,
+        },
+        PaletteItem {
+            icon: IconName::SquareTerminal,
+            title: "Help: Show Keyboard Shortcuts".to_string(),
+            detail: Some("Back/Forward arrows, navigation, reading & editing".to_string()),
+            shortcut: Some("Ctrl+/"),
+            action: PaletteActionKind::ToggleShortcutsHelp,
+        },
+        PaletteItem {
+            icon: IconName::ChevronDown,
+            title: "Properties: Expand / Collapse YAML Properties".to_string(),
+            detail: None,
+            shortcut: Some("Alt+P"),
+            action: PaletteActionKind::ToggleProperties,
         },
         PaletteItem {
             icon: IconName::Check,

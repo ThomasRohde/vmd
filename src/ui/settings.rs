@@ -5,7 +5,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::VmdApp;
-use crate::state::{MermaidPreset, UpdateMode, ViewMode, VmdSettings};
+use crate::state::{AppTheme, MermaidPreset, UpdateMode, ViewMode, VmdSettings};
 use crate::ui::{VmdPalette, tip};
 use crate::updater::UpdateState;
 
@@ -963,21 +963,79 @@ fn render_setting_row(
             .into_any_element(),
             |s| s.always_on_top = VmdSettings::default().always_on_top,
         ),
-        "workbench.colorTheme" => (
-            s.dark_mode != d.dark_mode,
-            segmented_pills(
-                meta.id,
-                &[(true, "Dark+"), (false, "Light+")],
-                s.dark_mode,
-                palette,
-                cx,
-                |this, val, window, cx| {
-                    this.update_settings(window, cx, |s| s.dark_mode = val);
+        "workbench.colorTheme" => {
+            let active = s.app_theme;
+            let control = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .children(AppTheme::ALL.iter().enumerate().map(|(i, &theme)| {
+                    let is_active = theme == active;
+                    let [bg_hex, accent_hex, _] = theme.swatches();
+                    div()
+                        .id(("settings-app-theme", i))
+                        .px(px(9.))
+                        .py(px(4.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(if is_active {
+                            palette.accent
+                        } else {
+                            palette.border
+                        })
+                        .bg(if is_active {
+                            palette.accent
+                        } else {
+                            palette.code_bg
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_xs()
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_active {
+                            rgb(0xffffff).into()
+                        } else {
+                            palette.fg
+                        })
+                        .cursor_pointer()
+                        .hover(|el| {
+                            if is_active {
+                                el.opacity(0.92)
+                            } else {
+                                el.bg(palette.hover_bg)
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_app_theme(theme, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .w(px(10.))
+                                .h(px(10.))
+                                .rounded(px(5.))
+                                .bg(rgb(accent_hex))
+                                .border_1()
+                                .border_color(rgb(bg_hex)),
+                        )
+                        .child(theme.label())
+                }))
+                .into_any_element();
+            (
+                s.app_theme != d.app_theme,
+                control,
+                |s| {
+                    let def = VmdSettings::default();
+                    s.app_theme = def.app_theme;
+                    s.dark_mode = def.dark_mode;
                 },
             )
-            .into_any_element(),
-            |s| s.dark_mode = VmdSettings::default().dark_mode,
-        ),
+        }
         "viewer.fontSize" => (
             s.viewer_font_size != d.viewer_font_size,
             numeric_stepper(
@@ -1885,7 +1943,7 @@ fn count_modified(s: &VmdSettings, d: &VmdSettings) -> usize {
         s.show_diff_gutter != d.show_diff_gutter,
         s.single_instance != d.single_instance,
         s.always_on_top != d.always_on_top,
-        s.dark_mode != d.dark_mode,
+        s.app_theme != d.app_theme,
         s.viewer_font_size != d.viewer_font_size,
         s.code_font_size != d.code_font_size,
         s.reader_max_width != d.reader_max_width,

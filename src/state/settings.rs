@@ -74,12 +74,117 @@ impl MermaidPreset {
     }
 }
 
+/// Built-in VMD application color themes (selectable from the Status Bar Theme Picker or Settings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum AppTheme {
+    #[default]
+    DarkPlus,
+    TokyoNight,
+    CatppuccinMocha,
+    Nord,
+    OneDark,
+    GruvboxDark,
+    Dracula,
+    LightPlus,
+    GitHubLight,
+    CatppuccinLatte,
+    SolarizedLight,
+}
+
+impl AppTheme {
+    pub const DARK: &'static [Self] = &[
+        Self::DarkPlus,
+        Self::TokyoNight,
+        Self::CatppuccinMocha,
+        Self::Nord,
+        Self::OneDark,
+        Self::GruvboxDark,
+        Self::Dracula,
+    ];
+
+    pub const LIGHT: &'static [Self] = &[
+        Self::LightPlus,
+        Self::GitHubLight,
+        Self::CatppuccinLatte,
+        Self::SolarizedLight,
+    ];
+
+    pub const ALL: &'static [Self] = &[
+        Self::DarkPlus,
+        Self::TokyoNight,
+        Self::CatppuccinMocha,
+        Self::Nord,
+        Self::OneDark,
+        Self::GruvboxDark,
+        Self::Dracula,
+        Self::LightPlus,
+        Self::GitHubLight,
+        Self::CatppuccinLatte,
+        Self::SolarizedLight,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DarkPlus => "Dark+",
+            Self::TokyoNight => "Tokyo Night",
+            Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::Nord => "Nord",
+            Self::OneDark => "One Dark Pro",
+            Self::GruvboxDark => "Gruvbox Dark",
+            Self::Dracula => "Dracula",
+            Self::LightPlus => "Light+",
+            Self::GitHubLight => "GitHub Light",
+            Self::CatppuccinLatte => "Catppuccin Latte",
+            Self::SolarizedLight => "Solarized Light",
+        }
+    }
+
+    pub const fn is_dark(self) -> bool {
+        matches!(
+            self,
+            Self::DarkPlus
+                | Self::TokyoNight
+                | Self::CatppuccinMocha
+                | Self::Nord
+                | Self::OneDark
+                | Self::GruvboxDark
+                | Self::Dracula
+        )
+    }
+
+    /// Returns `[editor_bg, accent, secondary_accent]` RGB hex triples for live swatch previews.
+    pub const fn swatches(self) -> [u32; 3] {
+        match self {
+            Self::DarkPlus => [0x1e1e1e, 0x007acc, 0x4ea1f3],
+            Self::TokyoNight => [0x1a1b26, 0x7aa2f7, 0xbb9af7],
+            Self::CatppuccinMocha => [0x1e1e2e, 0xcba6f7, 0x89b4fa],
+            Self::Nord => [0x2e3440, 0x88c0d0, 0x81a1c1],
+            Self::OneDark => [0x282c34, 0x61afef, 0xc678dd],
+            Self::GruvboxDark => [0x282828, 0xd79921, 0x83a598],
+            Self::Dracula => [0x282a36, 0xbd93f9, 0xff79c6],
+            Self::LightPlus => [0xffffff, 0x007acc, 0x0969da],
+            Self::GitHubLight => [0xffffff, 0x0969da, 0x24292f],
+            Self::CatppuccinLatte => [0xeff1f5, 0x8839ef, 0x1e66f5],
+            Self::SolarizedLight => [0xfdf6e3, 0x268bd2, 0x2aa198],
+        }
+    }
+
+    pub const fn toggle_polarity(self) -> Self {
+        if self.is_dark() {
+            Self::LightPlus
+        } else {
+            Self::DarkPlus
+        }
+    }
+}
+
 /// Comprehensive VS Code-style user settings persisted at `<config_dir>/vmd/settings.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VmdSettings {
     // Appearance
     pub dark_mode: bool,
+    pub app_theme: AppTheme,
     pub viewer_font_size: u16,
     pub code_font_size: u16,
     pub reader_max_width: u16,
@@ -135,6 +240,7 @@ impl Default for VmdSettings {
     fn default() -> Self {
         Self {
             dark_mode: true,
+            app_theme: AppTheme::DarkPlus,
             viewer_font_size: 15,
             code_font_size: 13,
             reader_max_width: 880,
@@ -198,7 +304,14 @@ impl VmdSettings {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
         };
+        let has_explicit_theme = serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("app_theme").cloned())
+            .is_some();
         let mut settings: Self = serde_json::from_str(&raw).unwrap_or_default();
+        if !has_explicit_theme && !settings.dark_mode {
+            settings.app_theme = AppTheme::LightPlus;
+        }
         settings.clamp();
         settings
     }
@@ -224,6 +337,7 @@ impl VmdSettings {
     }
 
     pub fn clamp(&mut self) {
+        self.dark_mode = self.app_theme.is_dark();
         self.viewer_font_size = self.viewer_font_size.clamp(12, 26);
         self.code_font_size = self.code_font_size.clamp(10, 22);
         self.reader_max_width = self.reader_max_width.clamp(600, 1600);
@@ -256,6 +370,8 @@ mod tests {
         let file = dir.join("settings.json");
 
         let mut s = VmdSettings::default();
+        s.app_theme = AppTheme::TokyoNight;
+        s.dark_mode = true;
         s.viewer_font_size = 18;
         s.mermaid_preset = MermaidPreset::Tokyo;
         s.auto_save_delay_ms = 1200;
@@ -267,6 +383,19 @@ mod tests {
 
         let loaded = VmdSettings::load_from(&file);
         assert_eq!(loaded, s);
+
+        // Legacy settings file with only `dark_mode: false` migrates cleanly to LightPlus
+        let legacy_file = dir.join("legacy_settings.json");
+        std::fs::write(&legacy_file, r#"{"dark_mode": false}"#).unwrap();
+        let migrated = VmdSettings::load_from(&legacy_file);
+        assert_eq!(migrated.app_theme, AppTheme::LightPlus);
+        assert!(!migrated.dark_mode);
+
+        // Every built-in theme produces a valid palette matching its dark/light polarity
+        for &theme in AppTheme::ALL {
+            let pal = crate::ui::VmdPalette::for_theme(theme);
+            assert_eq!(pal.dark, theme.is_dark());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

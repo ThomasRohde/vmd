@@ -56,6 +56,12 @@
 ### Split Mode with Explorer & Live Synchronized Preview
 ![VMD Split Mode and Explorer](docs/screenshots/split-explorer.png)
 
+### Status Bar App Theme & Color Picker (11 Built-in Themes, `Ctrl+Alt+T`)
+![VMD App Theme and Color Picker](docs/screenshots/theme-picker-dark.png)
+
+### Pop-Up Keyboard Shortcuts Help (`Ctrl+/` or `?` in View Mode)
+![VMD Keyboard Shortcuts Help](docs/screenshots/shortcuts-help-dark.png)
+
 ### Light+ Theme
 ![VMD Light+ Theme](docs/screenshots/view-light.png)
 
@@ -68,7 +74,7 @@
 
 ### Option 1: Windows Installer (Recommended)
 
-Download **`VMD-Setup-1.0.4-x64.exe`** from [**GitHub Releases**](https://github.com/ThomasRohde/vmd/releases/latest) and run it:
+Download **`VMD-Setup-1.0.5-x64.exe`** from [**GitHub Releases**](https://github.com/ThomasRohde/vmd/releases/latest) and run it:
 
 - Per-user install to `%LOCALAPPDATA%\Programs\VMD` (zero UAC prompt, automatically closes running/tray instances on upgrade)
 - Optional **`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx` file associations**

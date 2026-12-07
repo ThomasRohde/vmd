@@ -1053,6 +1053,7 @@ fn render_frontmatter(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(8.))
                 .bg(palette.code_header_bg)
                 .cursor_pointer()
                 .tooltip(tip(if expanded {
@@ -2231,6 +2232,7 @@ fn render_code_block(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(8.))
                 .bg(palette.code_header_bg)
                 .border_b_1()
                 .border_color(palette.border_subtle)
@@ -2381,6 +2383,7 @@ fn render_diagram_block(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(8.))
                 .bg(palette.code_header_bg)
                 .border_b_1()
                 .border_color(palette.border_subtle)

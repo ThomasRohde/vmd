@@ -7,10 +7,10 @@ export interface ManualChapter {
 }
 
 export const SITE_BASE = '/vmd';
-export const RELEASE_VERSION = '1.0.4';
+export const RELEASE_VERSION = '1.0.5';
 export const RELEASE_URL = 'https://github.com/ThomasRohde/vmd/releases/latest';
 export const INSTALLER_URL =
-  'https://github.com/ThomasRohde/vmd/releases/download/v1.0.4/VMD-Setup-1.0.4-x64.exe';
+  'https://github.com/ThomasRohde/vmd/releases/download/v1.0.5/VMD-Setup-1.0.5-x64.exe';
 export const REPO_URL = 'https://github.com/ThomasRohde/vmd';
 
 export const MANUAL_CHAPTERS: ManualChapter[] = [
@@ -60,7 +60,7 @@ export const MANUAL_CHAPTERS: ManualChapter[] = [
     title: 'Shortcuts and Settings',
     navLabel: 'Shortcuts',
     summary:
-      'Search every keyboard shortcut and inspect all 36 live settings covering appearance, editor ergonomics, dialects, updates, and Windows shell integration.',
+      'Search every keyboard shortcut, open the built-in shortcuts help modal, pick from 11 app themes, and inspect all 37 live settings.',
   },
 ];
 
@@ -120,20 +120,38 @@ export const SHOWCASE_SLIDES: ShowcaseSlide[] = [
     alt: 'VMD Split mode showing Explorer sidebar, Tree-sitter Markdown editor, and synchronized rendered preview',
   },
   {
+    id: 'theme-picker',
+    label: 'Theme Picker',
+    title: 'Status Bar App Theme & Color Picker (11 Themes)',
+    caption:
+      'Switch live across 7 Dark and 4 Light built-in themes (Dark+, Tokyo Night, Catppuccin Mocha/Latte, Nord, One Dark Pro, Gruvbox Dark, Dracula, Light+, GitHub Light, Solarized Light) directly from the bottom status bar or Ctrl+Alt+T.',
+    src: `${SITE_BASE}/screenshots/theme-picker-dark.png`,
+    alt: 'VMD floating bottom-right App Theme and Colors popover showing Dark and Light color swatches over an OKF concept card',
+  },
+  {
+    id: 'shortcuts-help',
+    label: 'Shortcuts Help',
+    title: 'Pop-Up Keyboard Shortcuts Help Modal',
+    caption:
+      'Press Ctrl+/ or ? in View mode (or click ? Keys on the status bar) for an instant categorized cheat sheet covering Back/Forward arrow keys, reader zoom, OKF, Vault PKM, and your active Global Open hotkey.',
+    src: `${SITE_BASE}/screenshots/shortcuts-help-dark.png`,
+    alt: 'VMD centered Keyboard Shortcuts help modal listing categorized navigation, reading, vault, editing, and sidecar hotkeys',
+  },
+  {
     id: 'light',
     label: 'Light+ Theme',
     title: 'High-Contrast Light+ Reading Surface',
     caption:
-      'Switch cleanly between Dark+ and Light+ themes with automatic diagram re-theming for Mermaid, Graphviz DOT, and LaTeX equations.',
+      'Switch cleanly between Dark and Light themes with automatic diagram re-theming for Mermaid, Graphviz DOT, and LaTeX equations.',
     src: `${SITE_BASE}/screenshots/view-light.png`,
     alt: 'VMD rendering a Markdown document in Light+ theme with crisp typography and callouts',
   },
   {
     id: 'settings',
     label: 'Live Settings',
-    title: 'VS Code-Style Settings, Auto-Updater, and MCP Config',
+    title: 'VS Code-Style Settings, Global Hotkey, Auto-Updater, and MCP Config',
     caption:
-      'Search 36 live settings, copy ready-to-paste MCP configs for any agent host, manage the Windows 11 Explorer menu, and verify SHA-256 updates.',
+      'Search 37 live settings including 11 app themes, a configurable Windows Global Shortcut, one-click MCP configs, Windows 11 Explorer shell integration, and SHA-256 verified updates.',
     src: `${SITE_BASE}/screenshots/settings-dark.png`,
     alt: 'VMD Settings overlay showing searchable live preferences, dialects, auto-updater, and MCP configuration',
   },
