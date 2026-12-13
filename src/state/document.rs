@@ -316,7 +316,8 @@ impl DocumentTab {
         }
     }
 
-    /// Keeps an already-initialized `EditorState` in sync after programmatic edits (like task toggling or reload).
+    /// Keeps an already-initialized `EditorState` in sync after programmatic edits that should
+    /// reset undo history (such as reloading from disk).
     pub fn sync_editor_value(&mut self, window: &mut Window, cx: &mut App) {
         if let Some(editor) = self.editor.clone() {
             let content = self.content.clone();
@@ -324,6 +325,22 @@ impl DocumentTab {
             editor.update(cx, |state, cx| {
                 if state.value().as_ref() != content.as_str() {
                     state.set_value(content, window, cx);
+                }
+            });
+            self.syncing_editor = false;
+        }
+    }
+
+    /// Keeps an already-initialized `EditorState` in sync after an interactive editing command
+    /// (table picker, contextual table controls, visual table editor, auto-format, checkbox toggle)
+    /// while recording an atomic undo entry so `Ctrl+Z` / `Ctrl+Y` work cleanly.
+    pub fn sync_editor_value_undoable(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some(editor) = self.editor.clone() {
+            let content = self.content.clone();
+            self.syncing_editor = true;
+            editor.update(cx, |state, cx| {
+                if state.value().as_ref() != content.as_str() {
+                    state.replace_all(content, window, cx);
                 }
             });
             self.syncing_editor = false;

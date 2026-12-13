@@ -22,6 +22,22 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.11.1] - 2026-12-13
+
+### Improved
+
+- **Icon-First Segmented Table Toolbars (`src/ui/table_editor.rs`, `src/ui/tabs.rs`, `src/ui/viewer.rs`)**:
+  - Replaced text-heavy table controls with crisp 24×24 Lucide-matched custom SVG and bundled Lucide icons grouped into compact single-row bordered pills (Rows, Columns, Alignment, Sort & Auto-Format) that fit cleanly without multi-line wrapping in Split mode.
+  - Added Duplicate Row and Sort Asc/Desc controls to the Visual Inline Table Editor, pinned compact `×` Discard and `✓ Done` buttons on the right, normalized active cell heights (`xsmall` input), and upgraded Tab Bar (`grid-2x2-plus`) and View-mode table card (`table-2` + `pencil` Edit) controls with icons.
+
+### Fixed
+
+- **Undo/Redo History for Table Operations (`src/state/document.rs`, `src/app.rs`)**:
+  - Fixed `Ctrl+Z` / `Ctrl+Y` after inserting a table via the 10×8 Table Picker (now uses `EditorState::insert()` for an atomic undo entry without jumping scroll) and across Contextual Table Controls, Visual Table Editor `Done`, Auto-Format (`Alt+Shift+F`), `Tab` row append, and checkbox toggle via `sync_editor_value_undoable()` (`EditorState::replace_all()`).
+  - Fixed column alignment active-state highlight so default unaligned columns (`---`) do not falsely highlight Left alignment.
+
+---
+
 ## [1.11.0] - 2026-12-13
 
 ### Added

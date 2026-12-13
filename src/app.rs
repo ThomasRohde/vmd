@@ -4954,7 +4954,7 @@ impl VmdApp {
         let opts = self.settings.dialect_options();
         if let Some(tab) = self.tabs.get_mut(tab_idx) {
             tab.update_content_and_reparse_with_options(updated, opts);
-            tab.sync_editor_value(window, cx);
+            tab.sync_editor_value_undoable(window, cx);
         }
         if self.auto_save && self.tabs.get(tab_idx).is_some_and(|t| t.path.is_some()) {
             self.schedule_autosave(cx);
@@ -5263,7 +5263,7 @@ impl VmdApp {
         let opts = self.settings.dialect_options();
         let editor_opt = if let Some(tab) = self.tabs.get_mut(tab_idx) {
             tab.update_content_and_reparse_with_options(formatted.clone(), opts);
-            tab.sync_editor_value(window, cx);
+            tab.sync_editor_value_undoable(window, cx);
             tab.editor.clone()
         } else {
             None
@@ -5373,16 +5373,22 @@ impl VmdApp {
 
         // Place caret inside first header cell (`| Column 1 |`)
         let new_cursor = clamped + if needs_leading_nl { 4 } else { 2 };
+        let pos = crate::editor_tools::byte_offset_to_lsp_pos(&updated, new_cursor);
         let opts = self.settings.dialect_options();
         if let Some(tab) = self.tabs.get_mut(tab_idx) {
-            tab.update_content_and_reparse_with_options(updated.clone(), opts);
-            tab.sync_editor_value(window, cx);
+            tab.syncing_editor = true;
         }
-        let pos = crate::editor_tools::byte_offset_to_lsp_pos(&updated, new_cursor);
         editor.update(cx, |st, cx| {
+            // `insert()` records an atomic undo entry (unlike `set_value()`) and preserves scroll.
+            st.insert(snippet, window, cx);
             st.set_cursor_position(pos, window, cx);
             st.focus(window, cx);
         });
+        let final_text = editor.read(cx).value().to_string();
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            tab.syncing_editor = false;
+            tab.update_content_and_reparse_with_options(final_text, opts);
+        }
         if self.auto_save && self.tabs.get(tab_idx).is_some_and(|t| t.path.is_some()) {
             self.schedule_autosave(cx);
         }
@@ -5417,7 +5423,7 @@ impl VmdApp {
         let opts = self.settings.dialect_options();
         if let Some(tab) = self.tabs.get_mut(tab_idx) {
             tab.update_content_and_reparse_with_options(updated.clone(), opts);
-            tab.sync_editor_value(window, cx);
+            tab.sync_editor_value_undoable(window, cx);
         }
         let pos = crate::editor_tools::byte_offset_to_lsp_pos(&updated, new_cursor);
         editor.update(cx, |st, cx| {
@@ -5696,12 +5702,52 @@ impl VmdApp {
                         c = at.min(st.headers.len() - 1);
                     }
                 }
+                crate::editor_tools::TableEditOp::DuplicateRow => {
+                    if r == 0 {
+                        st.rows.insert(0, st.headers.clone());
+                        r = 1;
+                    } else {
+                        let idx = (r - 1).min(st.rows.len().saturating_sub(1));
+                        if let Some(cloned) = st.rows.get(idx).cloned() {
+                            st.rows.insert(idx + 1, cloned);
+                            r = idx + 2;
+                        }
+                    }
+                }
                 crate::editor_tools::TableEditOp::SetColAlign(align) => {
                     if let Some(slot) = st.alignments.get_mut(c) {
                         *slot = align;
                     }
                 }
-                _ => {}
+                crate::editor_tools::TableEditOp::SortByCol { ascending } => {
+                    let col_i = c;
+                    st.rows.sort_by(|a, b| {
+                        let ta = a.get(col_i).map(String::as_str).unwrap_or("");
+                        let tb = b.get(col_i).map(String::as_str).unwrap_or("");
+                        let parse_num = |s: &str| -> Option<f64> {
+                            let cleaned: String = s
+                                .trim()
+                                .chars()
+                                .filter(|ch| !matches!(ch, '$' | '€' | '£' | ',' | '%' | ' '))
+                                .collect();
+                            if cleaned.is_empty() {
+                                None
+                            } else {
+                                cleaned.parse::<f64>().ok()
+                            }
+                        };
+                        let ord = match (parse_num(ta), parse_num(tb)) {
+                            (Some(na), Some(nb)) => {
+                                na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
+                            }
+                            _ => ta
+                                .trim()
+                                .to_ascii_lowercase()
+                                .cmp(&tb.trim().to_ascii_lowercase()),
+                        };
+                        if ascending { ord } else { ord.reverse() }
+                    });
+                }
             }
             st.active_cell = (r, c);
         }
@@ -5734,7 +5780,7 @@ impl VmdApp {
             updated.push_str(&content[end..]);
             let opts = self.settings.dialect_options();
             self.tabs[tab_idx].update_content_and_reparse_with_options(updated, opts);
-            self.tabs[tab_idx].sync_editor_value(window, cx);
+            self.tabs[tab_idx].sync_editor_value_undoable(window, cx);
             if self.auto_save && self.tabs[tab_idx].path.is_some() {
                 self.schedule_autosave(cx);
             }
@@ -5783,7 +5829,7 @@ impl VmdApp {
             let opts = self.settings.dialect_options();
             if let Some(tab) = self.tabs.get_mut(tab_idx) {
                 tab.update_content_and_reparse_with_options(updated.clone(), opts);
-                tab.sync_editor_value(window, cx);
+                tab.sync_editor_value_undoable(window, cx);
             }
             if self.auto_save && self.tabs.get(tab_idx).is_some_and(|t| t.path.is_some()) {
                 self.schedule_autosave(cx);

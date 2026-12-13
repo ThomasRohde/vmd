@@ -3167,9 +3167,10 @@ fn render_table(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(6.))
                         .text_size(px(10.))
                         .text_color(palette.fg_muted)
+                        .child(Icon::empty().path("icons/table-2.svg").size(px(11.)))
                         .child(format!(
                             "{} row{} · {} col{}",
                             table.rows.len(),
@@ -3215,10 +3216,13 @@ fn render_table(
                             div()
                                 .id(("tbl-edit-visual", block_idx))
                                 .px(px(7.))
-                                .py(px(1.))
-                                .rounded(px(3.))
+                                .py(px(2.))
+                                .rounded(px(4.))
                                 .bg(palette.accent_soft)
                                 .text_color(palette.accent)
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
                                 .tooltip(tip("Edit this table visually in place (spreadsheet grid)"))
@@ -3232,6 +3236,7 @@ fn render_table(
                                         cx,
                                     );
                                 }))
+                                .child(Icon::empty().path("icons/pencil.svg").size(px(10.)))
                                 .child("Edit"),
                         )
                         .child(
