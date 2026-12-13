@@ -38,6 +38,7 @@ pub enum PaletteActionKind {
     ToggleDualSyncScroll,
     FormatTable,
     InsertTable,
+    ToggleHealthDashboard,
     ToggleWritingSquigglies,
     ToggleWritingPopover,
     ToggleSpellCheck,
@@ -710,6 +711,20 @@ fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
             ),
             shortcut: None,
             action: PaletteActionKind::InsertTable,
+        },
+        PaletteItem {
+            icon: IconName::CircleCheck,
+            title: if app.health_dashboard_open {
+                "Vault: Close Vault & OKF Health Dashboard".to_string()
+            } else {
+                "Vault: Open Vault & OKF Health Dashboard".to_string()
+            },
+            detail: Some(
+                "Inspect stale notes, broken links, orphan pages & unindexed OKF concepts with 1-click repairs"
+                    .to_string(),
+            ),
+            shortcut: Some("Ctrl+Alt+H"),
+            action: PaletteActionKind::ToggleHealthDashboard,
         },
         PaletteItem {
             icon: IconName::ChevronLeft,

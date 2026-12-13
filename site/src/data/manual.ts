@@ -7,10 +7,10 @@ export interface ManualChapter {
 }
 
 export const SITE_BASE = '/vmd';
-export const RELEASE_VERSION = '1.8.0';
+export const RELEASE_VERSION = '1.9.0';
 export const RELEASE_URL = 'https://github.com/ThomasRohde/vmd/releases/latest';
 export const INSTALLER_URL =
-  'https://github.com/ThomasRohde/vmd/releases/download/v1.8.0/VMD-Setup-1.8.0-x64.exe';
+  'https://github.com/ThomasRohde/vmd/releases/download/v1.9.0/VMD-Setup-1.9.0-x64.exe';
 export const REPO_URL = 'https://github.com/ThomasRohde/vmd';
 
 export const MANUAL_CHAPTERS: ManualChapter[] = [
@@ -44,7 +44,7 @@ export const MANUAL_CHAPTERS: ManualChapter[] = [
     title: 'Open Knowledge Format (OKF)',
     navLabel: 'OKF',
     summary:
-      'Auto-detect OKF v0.1 and v0.2 bundles, navigate root-relative links, inspect trust and freshness cards, and explore the typed GPU vault graph.',
+      'Auto-detect OKF v0.1 and v0.2 bundles, navigate root-relative links, embed live vmd-query / okf-query tables, repair issues in the Health Dashboard, and explore the typed GPU vault graph.',
   },
   {
     slug: 'cli-and-mcp',

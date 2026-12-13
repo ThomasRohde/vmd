@@ -961,6 +961,43 @@ fn render_explorer_body(
                                         }))
                                         .child("log.md"),
                                 )
+                            })
+                            .child({
+                                let issues = app
+                                    .vault_query_index
+                                    .as_ref()
+                                    .map(|idx| idx.health.total_issues())
+                                    .unwrap_or(0);
+                                div()
+                                    .id("explorer-okf-health-btn")
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(3.))
+                                    .border_1()
+                                    .border_color(if issues > 0 {
+                                        palette.warning
+                                    } else {
+                                        palette.border
+                                    })
+                                    .text_size(px(10.))
+                                    .text_color(if issues > 0 {
+                                        palette.warning
+                                    } else {
+                                        palette.success
+                                    })
+                                    .cursor_pointer()
+                                    .tooltip(tip(
+                                        "Open Vault & OKF Health Dashboard (Ctrl+Alt+H)",
+                                    ))
+                                    .hover(|s| s.bg(palette.hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_health_dashboard(cx);
+                                    }))
+                                    .child(if issues > 0 {
+                                        format!("Health ({issues})")
+                                    } else {
+                                        "Health ✓".to_string()
+                                    })
                             }),
                     )
             });

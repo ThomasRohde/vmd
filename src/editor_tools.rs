@@ -531,6 +531,12 @@ fn build_slash_commands(doc_text: &str) -> Vec<SlashCommandDef> {
             snippet: "- [ ] First task\n- [ ] Second task\n- [ ] Third task\n".to_string(),
         },
         SlashCommandDef {
+            name: "query",
+            detail: "Live embedded OKF / Vault query table (vmd-query)",
+            keywords: "dataview table okf vault filter live dashboard",
+            snippet: "```vmd-query\ntitle: Vault Catalog\ntype: system, architecture\ncolumns: title, type, status, trust, updated\nsort: updated desc\n```\n".to_string(),
+        },
+        SlashCommandDef {
             name: "slide",
             detail: "Slide break with centered layout hint",
             keywords: "presentation deck divider hr",

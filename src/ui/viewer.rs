@@ -2072,6 +2072,15 @@ pub(crate) fn render_block(
         )
         .into_any_element(),
 
+        BlockKind::CodeBlock { language, code }
+            if language
+                .as_deref()
+                .is_some_and(|l| l.eq_ignore_ascii_case("vmd-query") || l.eq_ignore_ascii_case("okf-query")) =>
+        {
+            render_live_query_block(app, block_idx, language.as_deref(), code, palette, cx)
+                .into_any_element()
+        }
+
         BlockKind::CodeBlock { language, code } => render_code_block(
             block_idx,
             language.as_deref(),
@@ -3326,6 +3335,284 @@ fn render_table(
                         .child(text_el)
                 }))
         }))
+}
+
+fn render_live_query_block(
+    app: &VmdApp,
+    block_idx: usize,
+    language: Option<&str>,
+    source: &str,
+    palette: &VmdPalette,
+    cx: &mut Context<VmdApp>,
+) -> impl IntoElement {
+    let spec = crate::query::parse_vault_query(source);
+    let is_okf_lang = language.is_some_and(|l| l.eq_ignore_ascii_case("okf-query"));
+    let heading = spec.title.clone().unwrap_or_else(|| {
+        if is_okf_lang {
+            "Live OKF Query".to_string()
+        } else {
+            "Live Vault Query".to_string()
+        }
+    });
+    let filter_badges = spec.active_filter_badges();
+
+    let Some(index) = app.vault_query_index.as_ref() else {
+        return div()
+            .w_full()
+            .p(px(14.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.sidebar_bg)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.fg_muted)
+                    .child(format!("{heading} — indexing workspace…")),
+            )
+            .child(
+                div()
+                    .id(("query-refresh-empty", block_idx))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(palette.border)
+                    .text_size(px(10.))
+                    .text_color(palette.fg)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_vault_and_backlinks(cx);
+                    }))
+                    .child("Refresh"),
+            )
+            .into_any_element();
+    };
+
+    let result = crate::query::execute_vault_query(&spec, index);
+    let cols = result.spec.columns.clone();
+    let total_matched = result.total_matched;
+    let total_indexed = result.total_indexed;
+    let md_export = crate::query::query_result_to_markdown(&result, index.is_okf_bundle);
+
+    div()
+        .w_full()
+        .rounded(px(7.))
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.editor_bg)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        // Query Card Header
+        .child(
+            div()
+                .w_full()
+                .px(px(12.))
+                .py(px(7.))
+                .bg(palette.code_header_bg)
+                .border_b_1()
+                .border_color(palette.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .child(
+                            Icon::new(IconName::Search)
+                                .size(px(12.))
+                                .text_color(palette.accent),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.fg_heading)
+                                .child(heading),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(palette.accent_soft)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.accent)
+                                .child(format!("{total_matched} / {total_indexed}")),
+                        )
+                        .children(filter_badges.into_iter().take(4).map(|b| {
+                            div()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(palette.editor_bg)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .text_size(px(10.))
+                                .text_color(palette.fg_muted)
+                                .child(b)
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id(("query-copy-md", block_idx))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(3.))
+                                .text_size(px(10.))
+                                .text_color(palette.fg_muted)
+                                .cursor_pointer()
+                                .tooltip(tip("Copy evaluated live table as static GFM Markdown"))
+                                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_live_query_markdown(md_export.clone(), cx);
+                                }))
+                                .child("Copy MD"),
+                        )
+                        .child(
+                            div()
+                                .id(("query-refresh", block_idx))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(3.))
+                                .text_size(px(10.))
+                                .text_color(palette.fg_muted)
+                                .cursor_pointer()
+                                .tooltip(tip("Re-scan workspace notes for live query"))
+                                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_vault_and_backlinks(cx);
+                                }))
+                                .child("Refresh"),
+                        )
+                        .child(
+                            div()
+                                .id(("query-open-health", block_idx))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(3.))
+                                .text_size(px(10.))
+                                .text_color(palette.accent)
+                                .cursor_pointer()
+                                .tooltip(tip("Open Vault & OKF Health Dashboard (Ctrl+Alt+H)"))
+                                .hover(|s| s.bg(palette.hover_bg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_health_dashboard(cx);
+                                }))
+                                .child("Health"),
+                        ),
+                ),
+        )
+        // Column Headers
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .bg(palette.table_header_bg)
+                .border_b_1()
+                .border_color(palette.border)
+                .children(cols.iter().enumerate().map(|(c_idx, col)| {
+                    let is_title =
+                        col.eq_ignore_ascii_case("title") || col.eq_ignore_ascii_case("name");
+                    div()
+                        .when(is_title, |d| d.flex_grow(2.0).flex_basis(px(180.)))
+                        .when(!is_title, |d| d.flex_1())
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.fg_heading)
+                        .when(c_idx + 1 < cols.len(), |d| {
+                            d.border_r_1().border_color(palette.border_subtle)
+                        })
+                        .child(crate::query::column_display_header(col))
+                })),
+        )
+        // Empty state
+        .when(result.rows.is_empty(), |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(14.))
+                    .text_xs()
+                    .text_color(palette.fg_muted)
+                    .child("No notes match the current query filters."),
+            )
+        })
+        // Clickable Live Result Rows
+        .children(result.rows.into_iter().enumerate().map(|(r_idx, rec)| {
+            let striped = r_idx % 2 == 1;
+            let open_path = rec.path.clone();
+            let cols_ref = &cols;
+            div()
+                .id(("query-row", block_idx * 500 + r_idx))
+                .w_full()
+                .flex()
+                .items_center()
+                .when(striped, |d| d.bg(palette.table_stripe_bg))
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.hover_bg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_file_path(open_path.clone(), window, cx);
+                }))
+                .children(cols_ref.iter().enumerate().map(|(c_idx, col)| {
+                    let col_low = col.to_ascii_lowercase();
+                    let is_title = col_low == "title" || col_low == "name";
+                    let val = rec.column_value(col);
+                    let cell_color = match col_low.as_str() {
+                        "title" | "name" => palette.link,
+                        "status" if val.eq_ignore_ascii_case("draft") => palette.warning,
+                        "status" if val.eq_ignore_ascii_case("deprecated") => palette.danger,
+                        "status" if val.eq_ignore_ascii_case("stable") => palette.success,
+                        "trust" | "trust_tier" if val.contains("human") => palette.success,
+                        "trust" | "trust_tier" if val.contains("unverified") => palette.warning,
+                        "stale" | "stale_after" if rec.is_stale => palette.warning,
+                        _ => palette.fg,
+                    };
+                    div()
+                        .when(is_title, |d| d.flex_grow(2.0).flex_basis(px(180.)))
+                        .when(!is_title, |d| d.flex_1())
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .text_size(px(12.))
+                        .text_color(cell_color)
+                        .when(is_title, |d| d.font_weight(FontWeight::MEDIUM))
+                        .when(c_idx + 1 < cols_ref.len(), |d| {
+                            d.border_r_1().border_color(palette.border_subtle)
+                        })
+                        .truncate()
+                        .child(if val.is_empty() { "—".to_string() } else { val })
+                }))
+        }))
+        .into_any_element()
 }
 
 fn table_cell_div(align: ColumnAlign, right_border: bool, palette: &VmdPalette) -> Div {

@@ -22,6 +22,20 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.9.0] - 2026-12-13
+
+### Added
+
+- **Live Embedded OKF / Vault Query Tables (`vmd-query` / `okf-query`, `src/query.rs`, `src/ui/viewer.rs`, `src/editor_tools.rs`)**:
+  - Pure-Rust Dataview-Lite query engine evaluating fenced ```` ```vmd-query ```` and ```` ```okf-query ```` blocks against an off-thread indexed workspace snapshot with zero frame-time disk I/O.
+  - Supports declarative filtering by `type`, `status`, `trust`, hierarchical `tag`, `stale`, `unindexed`, `folder`, `search`, custom YAML `where: key=value` clauses, custom `columns`, numeric-aware `sort` (`asc`/`desc`), `limit`, and `title`.
+  - Renders clickable live tables directly inside Markdown documents (e.g., `index.md` dashboards) with color-coded status/trust/freshness cells, filter badges, **`Copy MD`** static export, **`Refresh`**, **`Health`** shortcut, and a new **`/query`** editor slash command.
+- **Dedicated Vault & OKF Health Dashboard (`Ctrl+Alt+H`, `src/ui/health.rs`, `src/query.rs`, `src/app.rs`, `src/ui/sidebar.rs`)**:
+  - Surfaces a 0–100% workspace Health Score alongside filterable lists of **Stale Notes**, **Broken Links**, **Orphan Pages**, and **Unindexed OKF Concepts** accessible via `Ctrl+Alt+H`, Command Palette, or the Explorer OKF bar **`Health`** badge.
+  - Provides safe 1-click repair actions (**Touch +90d**, **Create Note**, **Add to index.md**, **Add All to index.md**, **Link in index**) preserving UTF-8 BOM and CRLF/LF, reloading matching open tabs automatically, and updating GitHub Pages documentation.
+
+---
+
 ## [1.8.0] - 2026-12-07
 
 ### Added

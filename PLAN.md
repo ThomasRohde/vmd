@@ -11,7 +11,7 @@
 | 4 | Rich Git Diff Mode & Per-Block Accept/Revert for Agent Edits | `Done` | Git & Agentic Sidecar |
 | 5 | Side-by-Side Document Comparison (Dual-File Split Tabs) | `Done` | Multi-Document Workspace |
 | 6 | Smart Markdown Table Tools & Editor Slash Commands (`/`) | `Done` | Authoring Experience |
-| 7 | Live Embedded OKF/Vault Query Tables (Dataview-Lite) & Health Dashboard | `Planned` | OKF & Vault PKM |
+| 7 | Live Embedded OKF/Vault Query Tables (Dataview-Lite) & Health Dashboard | `Done` | OKF & Vault PKM |
 | 8 | Workspace Find & Replace (`Ctrl+Shift+H`), Drag-and-Drop & Smart Paste | `Planned` | Vault Productivity |
 
 ---
@@ -101,11 +101,11 @@
 
 ## Feature 7: Live Embedded OKF/Vault Query Tables (Dataview-Lite) & Health Dashboard
 
-**Status:** `Planned`
+**Status:** `Done`
 
-- [ ] Pure-Rust query engine for fenced ```` ```vmd-query ```` / ```` ```okf-query ```` blocks filtering by `type`, `status`, `trust`, `tag`, `stale`, and sorting by frontmatter fields.
-- [ ] Render live clickable tables directly inside Markdown documents (e.g., `index.md` dashboards).
-- [ ] Dedicated **Vault & OKF Health Dashboard** showing stale notes, broken links, orphan pages, and unindexed OKF concepts with 1-click repair actions.
+- [x] Pure-Rust query engine for fenced ```` ```vmd-query ```` / ```` ```okf-query ```` blocks filtering by `type`, `status`, `trust`, `tag`, `stale`, and sorting by frontmatter fields.
+- [x] Render live clickable tables directly inside Markdown documents (e.g., `index.md` dashboards).
+- [x] Dedicated **Vault & OKF Health Dashboard** showing stale notes, broken links, orphan pages, and unindexed OKF concepts with 1-click repair actions.
 
 ---
 

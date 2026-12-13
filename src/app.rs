@@ -138,6 +138,7 @@ actions!(
         ToggleDualSyncScrollAction,
         FormatTableAction,
         InsertTableAction,
+        ToggleHealthDashboardAction,
         ToggleShortcutsHelpAction,
         ToggleShortcutsHelpViewAction,
         OpenSettingsAction,
@@ -173,6 +174,16 @@ pub enum ActivePane {
     #[default]
     Primary,
     Secondary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HealthFilterTab {
+    #[default]
+    All,
+    Stale,
+    Broken,
+    Orphans,
+    Unindexed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,6 +333,10 @@ pub struct VmdApp {
     // Obsidian Vault Index, OKF Bundle Metadata, Backlinks, Unlinked Mentions, Hierarchical Tags & Note Creation
     pub vault_index: Option<VaultIndex>,
     pub okf_bundle: Option<crate::dialects::okf::OkfBundleInfo>,
+    pub vault_query_index: Option<crate::query::VaultQueryIndex>,
+    pub health_dashboard_open: bool,
+    pub health_filter_tab: HealthFilterTab,
+    pub health_scroll: ScrollHandle,
     pub active_backlinks: Vec<BacklinkEntry>,
     pub active_unlinked_mentions: Vec<UnlinkedMention>,
     pub vault_tags: Vec<VaultTagRow>,
@@ -528,6 +543,10 @@ impl VmdApp {
             explorer_context_menu: None,
             vault_index: None,
             okf_bundle: None,
+            vault_query_index: None,
+            health_dashboard_open: false,
+            health_filter_tab: HealthFilterTab::All,
+            health_scroll: ScrollHandle::new(),
             active_backlinks: Vec::new(),
             active_unlinked_mentions: Vec::new(),
             vault_tags: Vec::new(),
@@ -4163,7 +4182,7 @@ impl VmdApp {
 
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let (vault_index, okf_bundle, okf_entries, backlinks, unlinked, tags, git_info) = bg
+            let (vault_index, okf_bundle, okf_entries, backlinks, unlinked, tags, git_info, query_index) = bg
                 .spawn(async move {
                     let index = VaultIndex::build(&root);
                     let okf = if okf_enabled {
@@ -4185,7 +4204,8 @@ impl VmdApp {
                         .unwrap_or_default();
                     let tags = collect_vault_tags(&root);
                     let git_info = crate::git::query_workspace_git_info(&root);
-                    (index, okf, okf_entries, links, mentions, tags, git_info)
+                    let query_index = crate::query::build_vault_query_index(&root, okf_enabled);
+                    (index, okf, okf_entries, links, mentions, tags, git_info, query_index)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -4200,10 +4220,156 @@ impl VmdApp {
                 this.active_unlinked_mentions = unlinked;
                 this.vault_tags = tags;
                 this.git_info = git_info;
+                this.vault_query_index = Some(query_index);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    // ========================================================================
+    // Vault & OKF Health Dashboard + Live Query Helpers
+    // ========================================================================
+
+    pub fn toggle_health_dashboard(&mut self, cx: &mut Context<Self>) {
+        if self.health_dashboard_open {
+            self.close_health_dashboard(cx);
+        } else {
+            self.health_dashboard_open = true;
+            self.settings_open = false;
+            self.graph_open = false;
+            self.diff_view_open = false;
+            self.refresh_vault_and_backlinks(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn close_health_dashboard(&mut self, cx: &mut Context<Self>) {
+        if self.health_dashboard_open {
+            self.health_dashboard_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn copy_live_query_markdown(&mut self, markdown: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(markdown));
+        self.set_status("Copied live query table as GFM Markdown", cx);
+    }
+
+    fn reload_open_tab_if_matching(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let norm = normalize_path(path);
+        let opts = self.settings.dialect_options();
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.path.as_deref().is_some_and(|p| normalize_path(p) == norm))
+            && let Ok(fresh) = std::fs::read_to_string(&norm)
+        {
+            tab.update_content_and_reparse_with_options(fresh, opts);
+            tab.mark_saved();
+            tab.sync_editor_value(window, cx);
+        }
+    }
+
+    pub fn health_repair_touch_stale(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match crate::query::repair_touch_stale_note(&path, 90) {
+            Ok(next_date) => {
+                self.reload_open_tab_if_matching(&path, window, cx);
+                self.refresh_vault_and_backlinks(cx);
+                self.set_status(format!("Extended stale_after to {next_date}"), cx);
+            }
+            Err(err) => self.set_status(format!("Repair failed: {err}"), cx),
+        }
+    }
+
+    pub fn health_repair_create_note(
+        &mut self,
+        source_path: PathBuf,
+        target_raw: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((root, is_okf)) = self
+            .vault_query_index
+            .as_ref()
+            .map(|idx| (idx.root.clone(), idx.is_okf_bundle))
+        else {
+            return;
+        };
+        match crate::query::repair_create_missing_note(&root, is_okf, &source_path, &target_raw) {
+            Ok(created) => {
+                self.explorer.refresh();
+                self.refresh_vault_and_backlinks(cx);
+                self.close_health_dashboard(cx);
+                self.open_file_path(created, window, cx);
+                self.set_status(format!("Created missing note for `{target_raw}`"), cx);
+            }
+            Err(err) => self.set_status(format!("Create failed: {err}"), cx),
+        }
+    }
+
+    pub fn health_repair_add_to_index(
+        &mut self,
+        note_path: PathBuf,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((root, is_okf)) = self
+            .vault_query_index
+            .as_ref()
+            .map(|idx| (idx.root.clone(), idx.is_okf_bundle))
+        else {
+            return;
+        };
+        match crate::query::repair_add_to_index(&root, is_okf, &note_path, &title) {
+            Ok(index_path) => {
+                self.reload_open_tab_if_matching(&index_path, window, cx);
+                self.refresh_vault_and_backlinks(cx);
+                self.set_status(format!("Linked `{title}` in index"), cx);
+            }
+            Err(err) => self.set_status(format!("Index update failed: {err}"), cx),
+        }
+    }
+
+    pub fn health_repair_index_all_unindexed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((root, is_okf, items)) = self.vault_query_index.as_ref().map(|idx| {
+            (
+                idx.root.clone(),
+                idx.is_okf_bundle,
+                idx.health.unindexed_concepts.clone(),
+            )
+        }) else {
+            return;
+        };
+        let mut added = 0usize;
+        let mut last_idx_path = None;
+        for item in items {
+            if let Ok(p) = crate::query::repair_add_to_index(&root, is_okf, &item.path, &item.title)
+            {
+                added += 1;
+                last_idx_path = Some(p);
+            }
+        }
+        if let Some(p) = last_idx_path {
+            self.reload_open_tab_if_matching(&p, window, cx);
+        }
+        self.refresh_vault_and_backlinks(cx);
+        self.set_status(format!("Added {added} concept(s) to index.md"), cx);
     }
 
     // ========================================================================
@@ -5181,6 +5347,7 @@ impl VmdApp {
             PaletteActionKind::ToggleDualSyncScroll => self.toggle_dual_sync_scroll(window, cx),
             PaletteActionKind::FormatTable => self.format_table_in_focused_editor(window, cx),
             PaletteActionKind::InsertTable => self.insert_table_in_focused_editor(window, cx),
+            PaletteActionKind::ToggleHealthDashboard => self.toggle_health_dashboard(cx),
             PaletteActionKind::ToggleWritingSquigglies => self.toggle_writing_squigglies(window, cx),
             PaletteActionKind::ToggleWritingPopover => self.toggle_writing_popover(window, cx),
             PaletteActionKind::ToggleSpellCheck => {
@@ -7668,6 +7835,15 @@ impl VmdApp {
         self.insert_table_in_focused_editor(window, cx);
     }
 
+    fn on_toggle_health_dashboard(
+        &mut self,
+        _: &ToggleHealthDashboardAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_health_dashboard(cx);
+    }
+
     fn on_apply_writing_fix(
         &mut self,
         action: &ApplyWritingFixAction,
@@ -7809,6 +7985,11 @@ impl VmdApp {
         }
         if self.diff_view_open {
             self.close_diff_view(window, cx);
+            return;
+        }
+        if self.health_dashboard_open {
+            self.close_health_dashboard(cx);
+            window.focus(&self.focus_handle, cx);
             return;
         }
         if self.graph_open {
@@ -7965,6 +8146,9 @@ impl Render for VmdApp {
 
         let main_surface: AnyElement = if self.settings_open {
             render_settings_surface(self, &palette, cx).into_any_element()
+        } else if self.health_dashboard_open {
+            crate::ui::health::render_health_dashboard_surface(self, &palette, cx)
+                .into_any_element()
         } else if self.graph_open {
             render_graph_surface(self, &palette, viewport, cx).into_any_element()
         } else if let Some(tab) = self.active_tab() {
@@ -9066,6 +9250,7 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_toggle_dual_sync_scroll))
             .on_action(cx.listener(Self::on_format_table))
             .on_action(cx.listener(Self::on_insert_table))
+            .on_action(cx.listener(Self::on_toggle_health_dashboard))
             .on_action(cx.listener(Self::on_apply_writing_fix))
             .on_action(cx.listener(Self::on_learn_writing_word))
             .on_action(cx.listener(Self::on_ignore_writing_word))
@@ -9255,6 +9440,8 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-alt-y", ToggleDualSyncScrollAction, None),
         KeyBinding::new("cmd-alt-y", ToggleDualSyncScrollAction, None),
         KeyBinding::new("alt-shift-f", FormatTableAction, None),
+        KeyBinding::new("ctrl-alt-h", ToggleHealthDashboardAction, None),
+        KeyBinding::new("cmd-alt-h", ToggleHealthDashboardAction, None),
         KeyBinding::new("ctrl-/", ToggleShortcutsHelpAction, None),
         KeyBinding::new("cmd-/", ToggleShortcutsHelpAction, None),
         KeyBinding::new("shift-f1", ToggleShortcutsHelpAction, None),

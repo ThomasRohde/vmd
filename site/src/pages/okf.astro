@@ -7,6 +7,8 @@ const toc = [
   { id: 'root-relative-links', label: 'Root-relative link resolution' },
   { id: 'concept-card', label: 'Concept cards, trust, and freshness' },
   { id: 'typed-graph', label: 'Typed GPU Vault Graph View' },
+  { id: 'live-queries', label: 'Live Embedded Query Tables (vmd-query)' },
+  { id: 'health-dashboard', label: 'Vault & OKF Health Dashboard' },
   { id: 'authoring', label: 'Authoring, autocomplete, and rename' },
   { id: 'okf-cli-mcp', label: 'OKF CLI and MCP workflows' },
 ];
@@ -131,6 +133,30 @@ const toc = [
       Connected OKF concept graph with six color-coded types, live note filtering, local hop scopes, and catalog hubs hidden cleanly.
     </figcaption>
   </figure>
+
+  <h2 id="live-queries">Live Embedded Query Tables (<code>vmd-query</code> / <code>okf-query</code>)</h2>
+  <p>
+    Embed live, clickable Dataview-style tables directly inside any <code>index.md</code> or dashboard note using fenced <code>vmd-query</code> or <code>okf-query</code> blocks (or type <code>/query</code> in the editor). Filter by <code>type</code>, <code>status</code>, <code>trust</code>, hierarchical <code>tag</code>, <code>stale</code>, <code>unindexed</code>, <code>folder</code>, <code>search</code>, or custom YAML <code>where: key=value</code> clauses, choose columns, and sort by any frontmatter field:
+  </p>
+  <div class="code-block">
+    <button class="copy-code-btn" type="button">Copy</button>
+    <pre><code>{String.raw`\`\`\`vmd-query
+title: Active Systems Catalog
+type: system, architecture
+status: stable
+trust: human-reviewed
+columns: title, type, status, trust, updated
+sort: updated desc
+\`\`\``}</code></pre>
+  </div>
+  <p>
+    Clicking any row opens that note immediately, and clicking <strong>Copy MD</strong> exports the live evaluated result as a static aligned GFM Markdown table.
+  </p>
+
+  <h2 id="health-dashboard">Vault &amp; OKF Health Dashboard (<kbd>Ctrl+Alt+H</kbd>)</h2>
+  <p>
+    Press <kbd>Ctrl+Alt+H</kbd> or click the <strong>Health</strong> badge in the Explorer OKF bar to open the dedicated Health Dashboard. Inspect a 0–100% workspace Health Score alongside filterable lists of <strong>Stale Notes</strong>, <strong>Broken Links</strong>, <strong>Orphan Pages</strong>, and <strong>Unindexed OKF Concepts</strong>—each equipped with safe 1-click repair actions (<strong>Touch +90d</strong>, <strong>Create Note</strong>, <strong>Add to index.md</strong>, and <strong>Add All to index.md</strong>).
+  </p>
 
   <h2 id="authoring">Authoring, autocomplete, and rename</h2>
   <ul>

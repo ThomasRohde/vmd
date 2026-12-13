@@ -1,5 +1,6 @@
 pub mod diff;
 pub mod graph;
+pub mod health;
 pub mod overlays;
 pub mod palette;
 pub mod settings;

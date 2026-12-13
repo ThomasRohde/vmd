@@ -11,6 +11,7 @@ mod dialects;
 mod editor_tools;
 mod export;
 mod git;
+mod query;
 mod ipc;
 mod markdown;
 mod mcp;

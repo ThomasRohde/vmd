@@ -375,6 +375,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 label: "Open Interactive GPU Vault Graph",
             },
             ShortcutRow {
+                keys: "Ctrl+Alt+H",
+                label: "Open Vault & OKF Health Dashboard (1-click repairs)",
+            },
+            ShortcutRow {
                 keys: "Ctrl+Shift+F",
                 label: "Search across workspace / vault",
             },
