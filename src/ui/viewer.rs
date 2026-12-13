@@ -2116,10 +2116,18 @@ pub(crate) fn render_block(
         )
         .into_any_element(),
 
-        BlockKind::Table(table) => {
-            render_table(app, tab.id, block_idx, table, palette, base_font, code_font, cx)
-                .into_any_element()
-        }
+        BlockKind::Table(table) => render_table(
+            app,
+            tab.id,
+            block_idx,
+            block.source_range.clone(),
+            table,
+            palette,
+            base_font,
+            code_font,
+            cx,
+        )
+        .into_any_element(),
 
         BlockKind::ThematicBreak => div()
             .w_full()
@@ -3079,12 +3087,25 @@ fn render_table(
     app: &VmdApp,
     tab_id: u64,
     block_idx: usize,
+    source_range: Range<usize>,
     table: &Table,
     palette: &VmdPalette,
     base_font: &Font,
     code_font: &Font,
     cx: &mut Context<VmdApp>,
 ) -> impl IntoElement {
+    if let Some(editor_state) = app.inline_table_editor.as_ref()
+        && editor_state.tab_id == tab_id
+        && editor_state.block_idx == block_idx
+    {
+        return crate::ui::table_editor::render_inline_visual_table_editor(
+            editor_state,
+            palette,
+            cx,
+        )
+        .into_any_element();
+    }
+
     let mut bold_font = base_font.clone();
     bold_font.weight = FontWeight::SEMIBOLD;
 
@@ -3190,6 +3211,29 @@ fn render_table(
                         .items_center()
                         .gap(px(4.))
                         .text_size(px(10.))
+                        .child(
+                            div()
+                                .id(("tbl-edit-visual", block_idx))
+                                .px(px(7.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(palette.accent_soft)
+                                .text_color(palette.accent)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .tooltip(tip("Edit this table visually in place (spreadsheet grid)"))
+                                .hover(|s| s.bg(palette.accent).text_color(rgb(0xffffff)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_inline_table_editor(
+                                        tab_id,
+                                        block_idx,
+                                        source_range.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child("Edit"),
+                        )
                         .child(
                             div()
                                 .id(("tbl-copy-csv", block_idx))
@@ -3335,6 +3379,7 @@ fn render_table(
                         .child(text_el)
                 }))
         }))
+        .into_any_element()
 }
 
 fn render_live_query_block(

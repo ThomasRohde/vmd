@@ -440,6 +440,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 label: "Open Slash Commands (/mermaid, /graphviz, /math, /callout, /table, /toc, /okf-frontmatter)",
             },
             ShortcutRow {
+                keys: "Alt+Shift+T",
+                label: "Insert Markdown table (10×8 hover grid picker)",
+            },
+            ShortcutRow {
                 keys: "Alt+Shift+F",
                 label: "Auto-format & align GFM Markdown table(s)",
             },

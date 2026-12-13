@@ -5,8 +5,8 @@ use gpui_kit::*;
 use crate::app::{
     CloseSidePaneAction, CloseTabAction, CopyAgentContext, CopyReviewPrompt, GoToHeadingAction,
     ModeEdit, ModeSplit, ModeView, NavBackAction, NavForwardAction, NewFileAction,
-    NextExternalChange, OpenToSideAction, SaveFileAction, SidebarTab, ToggleBookmarkAction,
-    VmdApp,
+    NextExternalChange, OpenTablePickerAction, OpenToSideAction, SaveFileAction, SidebarTab,
+    ToggleBookmarkAction, VmdApp,
 };
 use crate::state::ViewMode;
 use crate::ui::palette::PaletteMode;
@@ -315,6 +315,38 @@ pub fn render_tab_bar(
                                 }))
                                 .child(Icon::new(IconName::LayoutDashboard).size(px(12.)))
                                 .child(if dual_open { "Side ●" } else { "Side" }),
+                        )
+                        .child(
+                            div()
+                                .id("tabbar-insert-table-btn")
+                                .h(px(24.))
+                                .px(px(7.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .rounded(px(4.))
+                                .text_xs()
+                                .cursor_pointer()
+                                .bg(if app.table_picker_open {
+                                    palette.accent_soft
+                                } else {
+                                    transparent_black()
+                                })
+                                .text_color(if app.table_picker_open {
+                                    palette.accent
+                                } else {
+                                    palette.fg_muted
+                                })
+                                .tooltip(tip_action(
+                                    "Insert Table (Interactive Hover Grid Picker)",
+                                    OpenTablePickerAction,
+                                ))
+                                .hover(|s| s.bg(palette.hover_bg).text_color(palette.fg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_table_picker(cx);
+                                }))
+                                .child(Icon::new(IconName::Plus).size(px(11.)))
+                                .child("Table"),
                         )
                         .when(active_has_path, |el| {
                             el.child(

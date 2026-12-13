@@ -1273,6 +1273,400 @@ pub fn navigate_table_cell(
     Some((content.to_string(), trimmed_start))
 }
 
+// ============================================================================
+// Contextual Structural Table Editor & Visual Grid Serializer
+// ============================================================================
+
+/// Live cursor coordinates inside a GFM table (used to drive the auto-appearing Table Toolbar).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableCursorContext {
+    /// `0` = header row, `1..=body_rows` = body row (`None` if cursor sits on delimiter line).
+    pub row_idx: Option<usize>,
+    pub col_idx: usize,
+    /// Number of body rows (excluding header & delimiter).
+    pub body_rows: usize,
+    pub col_count: usize,
+    pub active_align: ColumnAlign,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableEditOp {
+    InsertRowAbove,
+    InsertRowBelow,
+    DuplicateRow,
+    DeleteRow,
+    MoveRowUp,
+    MoveRowDown,
+    InsertColLeft,
+    InsertColRight,
+    DeleteCol,
+    MoveColLeft,
+    MoveColRight,
+    SetColAlign(ColumnAlign),
+    SortByCol { ascending: bool },
+}
+
+/// Normalized `(headers, alignments, body_rows)` extracted from raw GFM table text.
+pub type ParsedTableGrid = (Vec<String>, Vec<ColumnAlign>, Vec<Vec<String>>);
+
+/// Parses raw GFM table text (preserving inline Markdown syntax like `**bold**` and `[links](url)`)
+/// into `(headers, alignments, body_rows)` with normalized equal column widths.
+pub fn parse_raw_gfm_table_grid(raw_table: &str) -> Option<ParsedTableGrid> {
+    let raw_table = raw_table.strip_prefix('\u{feff}').unwrap_or(raw_table);
+    let lines: Vec<&str> = raw_table
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    let mut alignments = parse_delimiter_row(lines[1])?;
+    let mut headers = split_gfm_table_cells(lines[0]);
+    let mut rows: Vec<Vec<String>> = lines[2..]
+        .iter()
+        .map(|l| split_gfm_table_cells(l))
+        .collect();
+
+    let col_count = alignments
+        .len()
+        .max(headers.len())
+        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+        .max(1);
+    headers.resize(col_count, String::new());
+    alignments.resize(col_count, ColumnAlign::None);
+    for row in &mut rows {
+        row.resize(col_count, String::new());
+    }
+    Some((headers, alignments, rows))
+}
+
+/// Serializes `(headers, alignments, body_rows)` into a cleanly padded, aligned GFM table
+/// respecting `indent` and line-ending `nl`.
+pub fn serialize_gfm_table_grid(
+    headers: &[String],
+    alignments: &[ColumnAlign],
+    rows: &[Vec<String>],
+    indent: &str,
+    nl: &str,
+) -> String {
+    let col_count = headers
+        .len()
+        .max(alignments.len())
+        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+        .max(1);
+
+    let esc_cell = |s: &str| {
+        let mut out = String::with_capacity(s.len());
+        let mut in_code = false;
+        let mut prev_bs = false;
+        for ch in s.chars() {
+            match ch {
+                '\r' | '\n' => {
+                    out.push(' ');
+                    prev_bs = false;
+                }
+                '`' => {
+                    in_code = !in_code;
+                    out.push('`');
+                    prev_bs = false;
+                }
+                '|' if !in_code && !prev_bs => {
+                    out.push_str("\\|");
+                    prev_bs = false;
+                }
+                '\\' => {
+                    out.push('\\');
+                    prev_bs = !prev_bs;
+                }
+                _ => {
+                    out.push(ch);
+                    prev_bs = false;
+                }
+            }
+        }
+        out.trim().to_string()
+    };
+
+    let norm_headers: Vec<String> = (0..col_count)
+        .map(|c| esc_cell(headers.get(c).map(String::as_str).unwrap_or("")))
+        .collect();
+    let norm_rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            (0..col_count)
+                .map(|c| esc_cell(r.get(c).map(String::as_str).unwrap_or("")))
+                .collect()
+        })
+        .collect();
+
+    let mut raw_lines = Vec::with_capacity(2 + norm_rows.len());
+    let mut hdr_line = String::from(indent);
+    hdr_line.push('|');
+    for cell in &norm_headers {
+        hdr_line.push_str(&format!(" {cell} |"));
+    }
+    raw_lines.push(hdr_line);
+
+    let mut delim_line = String::from(indent);
+    delim_line.push('|');
+    for c in 0..col_count {
+        let d = match alignments.get(c).copied().unwrap_or(ColumnAlign::None) {
+            ColumnAlign::Left => ":---",
+            ColumnAlign::Center => ":---:",
+            ColumnAlign::Right => "---:",
+            ColumnAlign::None => "---",
+        };
+        delim_line.push_str(&format!(" {d} |"));
+    }
+    raw_lines.push(delim_line);
+
+    for row in &norm_rows {
+        let mut r_line = String::from(indent);
+        r_line.push('|');
+        for cell in row {
+            r_line.push_str(&format!(" {cell} |"));
+        }
+        raw_lines.push(r_line);
+    }
+
+    let refs: Vec<&str> = raw_lines.iter().map(String::as_str).collect();
+    format_table_lines(&refs, nl)
+}
+
+/// Inspects whether `cursor_byte` sits inside a GFM table and returns live row/column coordinates
+/// and active column alignment for the contextual Table Editing Toolbar.
+pub fn inspect_table_at_cursor(content: &str, cursor_byte: usize) -> Option<TableCursorContext> {
+    let (bom_len, body) = if let Some(stripped) = content.strip_prefix('\u{feff}') {
+        ('\u{feff}'.len_utf8(), stripped)
+    } else {
+        (0, content)
+    };
+    let clamped = cursor_byte.saturating_sub(bom_len).min(body.len());
+    let spans = collect_line_spans(body);
+    let tables = find_gfm_table_blocks(body, &spans);
+    let (s, e) = tables.iter().copied().find(|&(s, e)| {
+        clamped >= spans[s].start && clamped <= spans[e - 1].content_end
+    })?;
+
+    let aligns = parse_delimiter_row(&body[spans[s + 1].start..spans[s + 1].content_end])?;
+    let col_count = aligns
+        .len()
+        .max(split_gfm_table_cells(&body[spans[s].start..spans[s].content_end]).len())
+        .max(1);
+    let body_rows = e.saturating_sub(s + 2);
+
+    // Locate which line contains `clamped`
+    let cur_li = (s..e)
+        .find(|&li| clamped >= spans[li].start && clamped <= spans[li].content_end)
+        .unwrap_or(s);
+    let row_idx = if cur_li == s {
+        Some(0)
+    } else if cur_li == s + 1 {
+        None
+    } else {
+        Some(cur_li - (s + 1)) // 1-based body row index
+    };
+
+    let ranges = table_line_cell_ranges(body, spans[cur_li].start, spans[cur_li].content_end);
+    let col_idx = ranges
+        .iter()
+        .position(|r| clamped >= r.start.saturating_sub(1) && clamped <= r.end + 1)
+        .unwrap_or(0)
+        .min(col_count - 1);
+    let active_align = aligns.get(col_idx).copied().unwrap_or(ColumnAlign::None);
+
+    Some(TableCursorContext {
+        row_idx,
+        col_idx,
+        body_rows,
+        col_count,
+        active_align,
+    })
+}
+
+/// Applies a structural `TableEditOp` (row/col insert, delete, move, duplicate, alignment, or
+/// in-place column sort) to the GFM table containing `cursor_byte`.
+/// Preserves UTF-8 BOM, CRLF/LF, indentation, auto-realigns the table, and places the cursor
+/// cleanly inside the target cell.
+pub fn apply_table_edit_op(
+    content: &str,
+    cursor_byte: usize,
+    op: TableEditOp,
+) -> Option<(String, usize)> {
+    let (bom, body) = if let Some(stripped) = content.strip_prefix('\u{feff}') {
+        ("\u{feff}", stripped)
+    } else {
+        ("", content)
+    };
+    let nl = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let body_cursor = cursor_byte.saturating_sub(bom.len()).min(body.len());
+
+    let spans = collect_line_spans(body);
+    let tables = find_gfm_table_blocks(body, &spans);
+    let (s, e) = tables.iter().copied().find(|&(s, e)| {
+        body_cursor >= spans[s].start && body_cursor <= spans[e - 1].content_end
+    })?;
+
+    let ctx = inspect_table_at_cursor(body, body_cursor)?;
+    let block_start = spans[s].start;
+    let block_end = spans[e - 1].content_end;
+    let header_line = &body[spans[s].start..spans[s].content_end];
+    let indent_len = header_line.len() - header_line.trim_start().len();
+    let indent = &header_line[..indent_len];
+
+    let (mut headers, mut aligns, mut rows) = parse_raw_gfm_table_grid(&body[block_start..block_end])?;
+    let mut target_row = ctx.row_idx.unwrap_or(0); // 0 = header, 1.. = body
+    let mut target_col = ctx.col_idx.min(headers.len().saturating_sub(1));
+
+    match op {
+        TableEditOp::InsertRowAbove => {
+            let insert_at = target_row.saturating_sub(1);
+            rows.insert(insert_at, vec![String::new(); headers.len()]);
+            target_row = insert_at + 1;
+        }
+        TableEditOp::InsertRowBelow => {
+            let insert_at = if target_row == 0 {
+                0
+            } else {
+                target_row.min(rows.len())
+            };
+            rows.insert(insert_at, vec![String::new(); headers.len()]);
+            target_row = insert_at + 1;
+        }
+        TableEditOp::DuplicateRow => {
+            if target_row == 0 {
+                rows.insert(0, headers.clone());
+                target_row = 1;
+            } else {
+                let idx = (target_row - 1).min(rows.len().saturating_sub(1));
+                if let Some(cloned) = rows.get(idx).cloned() {
+                    rows.insert(idx + 1, cloned);
+                    target_row = idx + 2;
+                }
+            }
+        }
+        TableEditOp::DeleteRow => {
+            if target_row >= 1 && rows.len() > 1 {
+                let idx = (target_row - 1).min(rows.len() - 1);
+                rows.remove(idx);
+                target_row = (idx + 1).min(rows.len());
+            } else if target_row >= 1 && rows.len() == 1 {
+                rows[0].fill(String::new());
+            }
+        }
+        TableEditOp::MoveRowUp => {
+            if target_row >= 2 && target_row <= rows.len() {
+                rows.swap(target_row - 1, target_row - 2);
+                target_row -= 1;
+            }
+        }
+        TableEditOp::MoveRowDown => {
+            if target_row >= 1 && target_row < rows.len() {
+                rows.swap(target_row - 1, target_row);
+                target_row += 1;
+            }
+        }
+        TableEditOp::InsertColLeft => {
+            let at = target_col.min(headers.len());
+            headers.insert(at, format!("Column {}", headers.len() + 1));
+            aligns.insert(at, ColumnAlign::None);
+            for r in &mut rows {
+                r.insert(at, String::new());
+            }
+            target_col = at;
+        }
+        TableEditOp::InsertColRight => {
+            let at = (target_col + 1).min(headers.len());
+            headers.insert(at, format!("Column {}", headers.len() + 1));
+            aligns.insert(at, ColumnAlign::None);
+            for r in &mut rows {
+                r.insert(at, String::new());
+            }
+            target_col = at;
+        }
+        TableEditOp::DeleteCol => {
+            if headers.len() > 1 {
+                let at = target_col.min(headers.len() - 1);
+                headers.remove(at);
+                aligns.remove(at);
+                for r in &mut rows {
+                    if at < r.len() {
+                        r.remove(at);
+                    }
+                }
+                target_col = at.min(headers.len() - 1);
+            }
+        }
+        TableEditOp::MoveColLeft => {
+            if target_col > 0 && target_col < headers.len() {
+                headers.swap(target_col, target_col - 1);
+                aligns.swap(target_col, target_col - 1);
+                for r in &mut rows {
+                    r.swap(target_col, target_col - 1);
+                }
+                target_col -= 1;
+            }
+        }
+        TableEditOp::MoveColRight => {
+            if target_col + 1 < headers.len() {
+                headers.swap(target_col, target_col + 1);
+                aligns.swap(target_col, target_col + 1);
+                for r in &mut rows {
+                    r.swap(target_col, target_col + 1);
+                }
+                target_col += 1;
+            }
+        }
+        TableEditOp::SetColAlign(align) => {
+            if let Some(slot) = aligns.get_mut(target_col) {
+                *slot = align;
+            }
+        }
+        TableEditOp::SortByCol { ascending } => {
+            let c = target_col;
+            rows.sort_by(|a, b| {
+                let ta = a.get(c).map(String::as_str).unwrap_or("");
+                let tb = b.get(c).map(String::as_str).unwrap_or("");
+                let ord = match (parse_numeric_cell(ta), parse_numeric_cell(tb)) {
+                    (Some(na), Some(nb)) => na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal),
+                    _ => ta.trim().to_ascii_lowercase().cmp(&tb.trim().to_ascii_lowercase()),
+                };
+                if ascending { ord } else { ord.reverse() }
+            });
+        }
+    }
+
+    let formatted = serialize_gfm_table_grid(&headers, &aligns, &rows, indent, nl);
+    let mut updated = String::with_capacity(content.len() + formatted.len());
+    updated.push_str(bom);
+    updated.push_str(&body[..block_start]);
+    updated.push_str(&formatted);
+    updated.push_str(&body[block_end..]);
+
+    // Map `(target_row, target_col)` back to the exact byte offset inside the formatted table!
+    let f_spans = collect_line_spans(&formatted);
+    let target_line_in_table = if target_row == 0 {
+        0
+    } else {
+        (target_row + 1).min(f_spans.len().saturating_sub(1))
+    };
+    let cell_offset = table_line_cell_ranges(
+        &formatted,
+        f_spans[target_line_in_table].start,
+        f_spans[target_line_in_table].content_end,
+    )
+    .get(target_col)
+    .map_or(f_spans[target_line_in_table].start, |r| {
+        formatted[r.clone()]
+            .find(|c: char| !c.is_whitespace())
+            .map_or(r.start, |o| r.start + o)
+    });
+    let new_cursor = (bom.len() + block_start + cell_offset).min(updated.len());
+
+    Some((updated, new_cursor))
+}
+
 fn parse_numeric_cell(s: &str) -> Option<f64> {
     let cleaned: String = s
         .trim()
@@ -1595,5 +1989,54 @@ mod tests {
         let exported_md = table_to_markdown(table, &asc);
         assert!(exported_md.contains("| Alpha |    $25 |"));
         assert!(exported_md.contains("| Gamma | $1,000 |"));
+    }
+
+    #[test]
+    fn structural_table_ops_mutate_rows_cols_alignment_and_sort_cleanly() {
+        let raw = "\u{feff}| Name | Score |\r\n| :--- | ---: |\r\n| Beta | $120 |\r\n| Alpha | $25 |\r\n";
+        let beta_pos = raw.find("Beta").unwrap();
+        let ctx = inspect_table_at_cursor(raw, beta_pos).unwrap();
+        assert_eq!(ctx.row_idx, Some(1));
+        assert_eq!(ctx.col_idx, 0);
+        assert_eq!(ctx.body_rows, 2);
+        assert_eq!(ctx.col_count, 2);
+        assert_eq!(ctx.active_align, ColumnAlign::Left);
+
+        // Insert column to the right
+        let (with_col, cur) = apply_table_edit_op(raw, beta_pos, TableEditOp::InsertColRight).unwrap();
+        assert!(with_col.starts_with('\u{feff}'));
+        assert!(with_col.contains("\r\n"));
+        assert!(with_col.contains("Column 3"));
+        let ctx2 = inspect_table_at_cursor(&with_col, cur).unwrap();
+        assert_eq!(ctx2.col_count, 3);
+        assert_eq!(ctx2.col_idx, 1);
+
+        // Set center alignment on new column
+        let (centered, cur2) =
+            apply_table_edit_op(&with_col, cur, TableEditOp::SetColAlign(ColumnAlign::Center)).unwrap();
+        let ctx3 = inspect_table_at_cursor(&centered, cur2).unwrap();
+        assert_eq!(ctx3.active_align, ColumnAlign::Center);
+
+        // Sort numerically by Score column ascending
+        let score_pos = centered.find("$120").unwrap();
+        let (sorted, _) = apply_table_edit_op(
+            &centered,
+            score_pos,
+            TableEditOp::SortByCol { ascending: true },
+        )
+        .unwrap();
+        let pos_alpha = sorted.find("Alpha").unwrap();
+        let pos_beta = sorted.find("Beta").unwrap();
+        assert!(pos_alpha < pos_beta);
+
+        // Grid round-trip preserves inline Markdown formatting inside cells
+        let md_grid = "| **Title** | Link |\n| --- | :---: |\n| `vmd` | [Docs](https://example.com) |\n";
+        let (h, a, r) = parse_raw_gfm_table_grid(md_grid).unwrap();
+        assert_eq!(h, vec!["**Title**", "Link"]);
+        assert_eq!(a, vec![ColumnAlign::None, ColumnAlign::Center]);
+        assert_eq!(r[0], vec!["`vmd`", "[Docs](https://example.com)"]);
+        let serialized = serialize_gfm_table_grid(&h, &a, &r, "", "\n");
+        assert!(serialized.contains("| **Title** |            Link             |"));
+        assert!(serialized.contains("| `vmd`     | [Docs](https://example.com) |"));
     }
 }

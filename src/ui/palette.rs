@@ -706,12 +706,12 @@ fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
         },
         PaletteItem {
             icon: IconName::Plus,
-            title: "Edit: Insert Markdown Table (3×3)".to_string(),
+            title: "Edit: Insert Markdown Table… (Interactive Grid Picker)".to_string(),
             detail: Some(
-                "Insert a pre-aligned GFM Markdown table at the cursor (or type /table in editor)"
+                "Pick custom table dimensions from a 10×8 hover grid (or type /table in editor)"
                     .to_string(),
             ),
-            shortcut: None,
+            shortcut: Some("Alt+Shift+T"),
             action: PaletteActionKind::InsertTable,
         },
         PaletteItem {

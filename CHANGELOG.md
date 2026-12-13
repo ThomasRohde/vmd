@@ -22,6 +22,18 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.11.0] - 2026-12-13
+
+### Added
+
+- **Interactive Markdown Table Studio (`src/ui/table_editor.rs`, `src/editor_tools.rs`, `src/app.rs`, `src/ui/viewer.rs`, `src/ui/tabs.rs`)**:
+  - **10×8 Hover-Grid Table Picker (`Alt+Shift+T` / Tab Bar `+ Table` / Command Palette)**: Sweep across a live accent-highlighted 10×8 grid (with `cols × rows` dimension badge and `2×3`, `3×4`, `4×5`, `6×4` presets) to insert a cleanly aligned GFM table and focus header cell `(0, 0)`.
+  - **Contextual Table Controls Bar (Edit, Split & Dual-Pane Modes)**: Automatically slides open above the focused editor whenever the cursor enters any GFM table with a live coordinate badge (`Table · R2 C3 (4×3)`) and 1-click controls for inserting/duplicating/moving/deleting rows and columns, setting column alignment (`Left`, `Center`, `Right`), sorting numerically/lexicographically in-place (`Sort▲`/`Sort▼`), and auto-aligning (`Alt+Shift+F`) — preserving UTF-8 BOM, CRLF/LF, indentation, and inline Markdown.
+  - **Visual Inline Spreadsheet-Style Table Editor (View Mode)**: Click **`Edit`** on any rendered table card to edit cells directly in-place with `Tab` / `Shift+Tab` (auto-appending rows at bottom-right), `Enter` / `Shift+Enter`, `Esc` (save & close), subtle `+` column and `+ Add Row` edge handles, a full structural mini-toolbar, and **`Done`** / **`Cancel`** committing cleanly aligned GFM back to the source range.
+  - Updated GitHub Pages manual (`site/src/pages/editor-and-pkm.astro`, `site/src/pages/shortcuts-and-settings.astro`).
+
+---
+
 ## [1.10.0] - 2026-12-13
 
 ### Added

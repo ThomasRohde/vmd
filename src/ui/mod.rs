@@ -7,6 +7,7 @@ pub mod settings;
 pub mod sidebar;
 pub mod slides;
 pub mod status_bar;
+pub mod table_editor;
 pub mod tabs;
 pub mod theme;
 pub mod tooltip;

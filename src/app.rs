@@ -138,6 +138,7 @@ actions!(
         ToggleDualSyncScrollAction,
         FormatTableAction,
         InsertTableAction,
+        OpenTablePickerAction,
         ToggleHealthDashboardAction,
         OpenWorkspaceReplace,
         SmartPasteHtmlAction,
@@ -212,6 +213,21 @@ pub struct ReviewDraftTarget {
     pub start_line: usize,
     pub end_line: usize,
     pub excerpt: String,
+}
+
+/// Live in-place visual spreadsheet-style table editor state for View mode.
+pub struct InlineTableEditorState {
+    pub tab_id: u64,
+    pub block_idx: usize,
+    pub source_range: Range<usize>,
+    pub indent: String,
+    pub headers: Vec<String>,
+    pub alignments: Vec<crate::markdown::ColumnAlign>,
+    pub rows: Vec<Vec<String>>,
+    /// `(row_idx, col_idx)` where `row_idx == 0` is header and `1..=rows.len()` are body rows.
+    pub active_cell: (usize, usize),
+    pub cell_input: Entity<InputState>,
+    _cell_sub: Subscription,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -391,6 +407,11 @@ pub struct VmdApp {
     pub diff_scroll: ScrollHandle,
     /// Per-table sort state keyed by `(tab.id, block_idx) -> (column_index, ascending)`.
     pub table_sorts: HashMap<(u64, usize), (usize, bool)>,
+    /// Floating 10×8 hover-grid table size picker modal (`Alt+Shift+T`).
+    pub table_picker_open: bool,
+    pub table_picker_hover: (usize, usize),
+    /// Active visual inline spreadsheet-style table editor in View mode.
+    pub inline_table_editor: Option<InlineTableEditorState>,
     pub graph_scope: GraphScope,
     pub graph_hide_orphans: bool,
     pub graph_hide_indexes: bool,
@@ -597,6 +618,9 @@ impl VmdApp {
             diff_error: None,
             diff_scroll: ScrollHandle::new(),
             table_sorts: HashMap::new(),
+            table_picker_open: false,
+            table_picker_hover: (3, 3),
+            inline_table_editor: None,
             graph_scope: GraphScope::Global,
             graph_hide_orphans: false,
             graph_hide_indexes: false,
@@ -2671,6 +2695,10 @@ impl VmdApp {
                 state.set_spell_checker(Some(spell_checker), cx);
                 sync_editor_writing_diagnostics(state, &existing_issues, show_squigglies);
             });
+            cx.observe(&editor, |_, _, cx| {
+                cx.notify();
+            })
+            .detach();
             let sub = cx.subscribe_in(&editor, window, move |this, editor, event, _window, cx| {
                 if matches!(event, InputEvent::Change) {
                     let Some(pos) = this.tabs.iter().position(|t| t.id == tab_id) else {
@@ -5264,6 +5292,47 @@ impl VmdApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.insert_sized_table_in_focused_editor(3, 2, window, cx);
+    }
+
+    pub fn toggle_table_picker(&mut self, cx: &mut Context<Self>) {
+        self.table_picker_open = !self.table_picker_open;
+        if self.table_picker_open {
+            self.table_picker_hover = (3, 3);
+            self.palette_mode = None;
+            self.theme_picker_open = false;
+            self.shortcuts_help_open = false;
+        }
+        cx.notify();
+    }
+
+    pub fn close_table_picker(&mut self, cx: &mut Context<Self>) {
+        if self.table_picker_open {
+            self.table_picker_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn set_table_picker_hover(&mut self, cols: usize, rows: usize, cx: &mut Context<Self>) {
+        let clamped = (
+            cols.clamp(1, crate::ui::table_editor::GRID_MAX_COLS),
+            rows.clamp(1, crate::ui::table_editor::GRID_MAX_ROWS),
+        );
+        if self.table_picker_hover != clamped {
+            self.table_picker_hover = clamped;
+            cx.notify();
+        }
+    }
+
+    /// Inserts an aligned GFM table with `cols` columns and `body_rows` body rows at the cursor.
+    pub fn insert_sized_table_in_focused_editor(
+        &mut self,
+        cols: usize,
+        body_rows: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.table_picker_open = false;
         let Some(tab_idx) = self.focused_tab_index() else {
             return;
         };
@@ -5291,7 +5360,7 @@ impl VmdApp {
         };
         let clamped = cursor_byte.min(content.len());
         let needs_leading_nl = clamped > 0 && !content[..clamped].ends_with('\n');
-        let table_md = crate::editor_tools::default_markdown_table(3, 2);
+        let table_md = crate::editor_tools::default_markdown_table(cols, body_rows);
         let snippet = if needs_leading_nl {
             format!("\n\n{table_md}\n")
         } else {
@@ -5317,7 +5386,368 @@ impl VmdApp {
         if self.auto_save && self.tabs.get(tab_idx).is_some_and(|t| t.path.is_some()) {
             self.schedule_autosave(cx);
         }
-        self.set_status("Inserted 3×3 Markdown table", cx);
+        self.set_status(
+            format!("Inserted {}×{} Markdown table", cols, body_rows + 1),
+            cx,
+        );
+    }
+
+    /// Applies a structural `TableEditOp` from the auto-appearing Contextual Table Toolbar.
+    pub fn apply_table_edit_op_in_focused_editor(
+        &mut self,
+        op: crate::editor_tools::TableEditOp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.focused_tab_index() else {
+            return;
+        };
+        let Some(editor) = self.tabs.get(tab_idx).and_then(|t| t.editor.clone()) else {
+            return;
+        };
+        let (content, cursor_byte) = {
+            let st = editor.read(cx);
+            (st.value().to_string(), st.cursor())
+        };
+        let Some((updated, new_cursor)) =
+            crate::editor_tools::apply_table_edit_op(&content, cursor_byte, op)
+        else {
+            return;
+        };
+        let opts = self.settings.dialect_options();
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            tab.update_content_and_reparse_with_options(updated.clone(), opts);
+            tab.sync_editor_value(window, cx);
+        }
+        let pos = crate::editor_tools::byte_offset_to_lsp_pos(&updated, new_cursor);
+        editor.update(cx, |st, cx| {
+            st.set_cursor_position(pos, window, cx);
+            st.focus(window, cx);
+        });
+        if self.auto_save && self.tabs.get(tab_idx).is_some_and(|t| t.path.is_some()) {
+            self.schedule_autosave(cx);
+        }
+        cx.notify();
+    }
+
+    // ========================================================================
+    // Visual Inline Spreadsheet-Style Table Editor (View Mode)
+    // ========================================================================
+
+    pub fn open_inline_table_editor(
+        &mut self,
+        tab_id: u64,
+        block_idx: usize,
+        source_range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let start = source_range.start.min(tab.content.len());
+        let end = source_range.end.min(tab.content.len());
+        if start >= end || !tab.content.is_char_boundary(start) || !tab.content.is_char_boundary(end)
+        {
+            return;
+        }
+        // Expand `start` back to start-of-line to preserve any leading indentation cleanly
+        let line_start = tab.content[..start].rfind('\n').map_or(0, |i| i + 1);
+        let raw_slice = &tab.content[line_start..end];
+        let trimmed_slice = raw_slice.trim_end_matches(['\r', '\n']);
+        let exact_end = line_start + trimmed_slice.len();
+        let first_line = trimmed_slice.lines().next().unwrap_or("");
+        let indent_len = first_line.len() - first_line.trim_start().len();
+        let indent = first_line[..indent_len].to_string();
+
+        let Some((headers, alignments, rows)) =
+            crate::editor_tools::parse_raw_gfm_table_grid(trimmed_slice)
+        else {
+            self.set_status("Could not parse table for inline editing", cx);
+            return;
+        };
+
+        let initial_val = headers.first().cloned().unwrap_or_default();
+        let cell_input = cx.new(|cx| InputState::new(window, cx).default_value(initial_val));
+        let cell_sub = cx.subscribe_in(&cell_input, window, |this, inp, ev, _window, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let val = inp.read(cx).value().to_string();
+                if let Some(st) = this.inline_table_editor.as_mut() {
+                    let (r, c) = st.active_cell;
+                    if r == 0 {
+                        if let Some(slot) = st.headers.get_mut(c) {
+                            *slot = val;
+                        }
+                    } else if let Some(row) = st.rows.get_mut(r - 1)
+                        && let Some(slot) = row.get_mut(c)
+                    {
+                        *slot = val;
+                    }
+                }
+            }
+        });
+        cell_input.update(cx, |st, cx| st.focus(window, cx));
+
+        self.inline_table_editor = Some(InlineTableEditorState {
+            tab_id,
+            block_idx,
+            source_range: line_start..exact_end,
+            indent,
+            headers,
+            alignments,
+            rows,
+            active_cell: (0, 0),
+            cell_input,
+            _cell_sub: cell_sub,
+        });
+        cx.notify();
+    }
+
+    fn inline_table_sync_input_to_active_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(st) = self.inline_table_editor.as_ref() else {
+            return;
+        };
+        let (r, c) = st.active_cell;
+        let val = if r == 0 {
+            st.headers.get(c).cloned().unwrap_or_default()
+        } else {
+            st.rows
+                .get(r - 1)
+                .and_then(|row| row.get(c))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let inp = st.cell_input.clone();
+        inp.update(cx, |s, cx| {
+            s.set_value(val, window, cx);
+            s.focus(window, cx);
+        });
+    }
+
+    pub fn inline_table_select_cell(
+        &mut self,
+        row: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(st) = self.inline_table_editor.as_mut() {
+            let max_r = st.rows.len();
+            let max_c = st.headers.len().saturating_sub(1);
+            st.active_cell = (row.min(max_r), col.min(max_c));
+        }
+        self.inline_table_sync_input_to_active_cell(window, cx);
+        cx.notify();
+    }
+
+    pub fn inline_table_step_cell(
+        &mut self,
+        forward: bool,
+        vertical: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(st) = self.inline_table_editor.as_mut() {
+            let cols = st.headers.len().max(1);
+            let total_rows = st.rows.len() + 1;
+            let (r, c) = st.active_cell;
+            if vertical {
+                if forward {
+                    if r + 1 < total_rows {
+                        st.active_cell = (r + 1, c);
+                    } else {
+                        st.rows.push(vec![String::new(); cols]);
+                        st.active_cell = (st.rows.len(), c);
+                    }
+                } else {
+                    st.active_cell = (r.saturating_sub(1), c);
+                }
+            } else if forward {
+                if c + 1 < cols {
+                    st.active_cell = (r, c + 1);
+                } else if r + 1 < total_rows {
+                    st.active_cell = (r + 1, 0);
+                } else {
+                    st.rows.push(vec![String::new(); cols]);
+                    st.active_cell = (st.rows.len(), 0);
+                }
+            } else if c > 0 {
+                st.active_cell = (r, c - 1);
+            } else if r > 0 {
+                st.active_cell = (r - 1, cols - 1);
+            }
+        }
+        self.inline_table_sync_input_to_active_cell(window, cx);
+        cx.notify();
+    }
+
+    pub fn inline_table_append_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(st) = self.inline_table_editor.as_mut() {
+            let cols = st.headers.len().max(1);
+            st.rows.push(vec![String::new(); cols]);
+            st.active_cell = (st.rows.len(), 0);
+        }
+        self.inline_table_sync_input_to_active_cell(window, cx);
+        cx.notify();
+    }
+
+    pub fn inline_table_append_col(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(st) = self.inline_table_editor.as_mut() {
+            let next_c = st.headers.len();
+            st.headers.push(format!("Column {}", next_c + 1));
+            st.alignments.push(crate::markdown::ColumnAlign::None);
+            for r in &mut st.rows {
+                r.push(String::new());
+            }
+            st.active_cell = (0, next_c);
+        }
+        self.inline_table_sync_input_to_active_cell(window, cx);
+        cx.notify();
+    }
+
+    pub fn inline_table_apply_op(
+        &mut self,
+        op: crate::editor_tools::TableEditOp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(st) = self.inline_table_editor.as_mut() {
+            let (mut r, mut c) = st.active_cell;
+            let cols = st.headers.len().max(1);
+            match op {
+                crate::editor_tools::TableEditOp::InsertRowAbove => {
+                    let at = r.saturating_sub(1);
+                    st.rows.insert(at, vec![String::new(); cols]);
+                    r = at + 1;
+                }
+                crate::editor_tools::TableEditOp::InsertRowBelow => {
+                    let at = if r == 0 { 0 } else { r.min(st.rows.len()) };
+                    st.rows.insert(at, vec![String::new(); cols]);
+                    r = at + 1;
+                }
+                crate::editor_tools::TableEditOp::MoveRowUp => {
+                    if r >= 2 && r <= st.rows.len() {
+                        st.rows.swap(r - 1, r - 2);
+                        r -= 1;
+                    }
+                }
+                crate::editor_tools::TableEditOp::MoveRowDown => {
+                    if r >= 1 && r < st.rows.len() {
+                        st.rows.swap(r - 1, r);
+                        r += 1;
+                    }
+                }
+                crate::editor_tools::TableEditOp::DeleteRow => {
+                    if r >= 1 && st.rows.len() > 1 {
+                        st.rows.remove((r - 1).min(st.rows.len() - 1));
+                        r = r.min(st.rows.len());
+                    } else if r >= 1 && st.rows.len() == 1 {
+                        st.rows[0].fill(String::new());
+                    }
+                }
+                crate::editor_tools::TableEditOp::InsertColLeft => {
+                    let at = c.min(st.headers.len());
+                    st.headers.insert(at, format!("Column {}", st.headers.len() + 1));
+                    st.alignments.insert(at, crate::markdown::ColumnAlign::None);
+                    for row in &mut st.rows {
+                        row.insert(at, String::new());
+                    }
+                    c = at;
+                }
+                crate::editor_tools::TableEditOp::InsertColRight => {
+                    let at = (c + 1).min(st.headers.len());
+                    st.headers.insert(at, format!("Column {}", st.headers.len() + 1));
+                    st.alignments.insert(at, crate::markdown::ColumnAlign::None);
+                    for row in &mut st.rows {
+                        row.insert(at, String::new());
+                    }
+                    c = at;
+                }
+                crate::editor_tools::TableEditOp::MoveColLeft => {
+                    if c > 0 && c < st.headers.len() {
+                        st.headers.swap(c, c - 1);
+                        st.alignments.swap(c, c - 1);
+                        for row in &mut st.rows {
+                            row.swap(c, c - 1);
+                        }
+                        c -= 1;
+                    }
+                }
+                crate::editor_tools::TableEditOp::MoveColRight => {
+                    if c + 1 < st.headers.len() {
+                        st.headers.swap(c, c + 1);
+                        st.alignments.swap(c, c + 1);
+                        for row in &mut st.rows {
+                            row.swap(c, c + 1);
+                        }
+                        c += 1;
+                    }
+                }
+                crate::editor_tools::TableEditOp::DeleteCol => {
+                    if st.headers.len() > 1 {
+                        let at = c.min(st.headers.len() - 1);
+                        st.headers.remove(at);
+                        st.alignments.remove(at);
+                        for row in &mut st.rows {
+                            if at < row.len() {
+                                row.remove(at);
+                            }
+                        }
+                        c = at.min(st.headers.len() - 1);
+                    }
+                }
+                crate::editor_tools::TableEditOp::SetColAlign(align) => {
+                    if let Some(slot) = st.alignments.get_mut(c) {
+                        *slot = align;
+                    }
+                }
+                _ => {}
+            }
+            st.active_cell = (r, c);
+        }
+        self.inline_table_sync_input_to_active_cell(window, cx);
+        cx.notify();
+    }
+
+    pub fn commit_inline_table_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(st) = self.inline_table_editor.take() else {
+            return;
+        };
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.id == st.tab_id) else {
+            return;
+        };
+        let content = self.tabs[tab_idx].content.clone();
+        let nl = if content.contains("\r\n") { "\r\n" } else { "\n" };
+        let start = st.source_range.start.min(content.len());
+        let end = st.source_range.end.min(content.len());
+        if start <= end && content.is_char_boundary(start) && content.is_char_boundary(end) {
+            let serialized = crate::editor_tools::serialize_gfm_table_grid(
+                &st.headers,
+                &st.alignments,
+                &st.rows,
+                &st.indent,
+                nl,
+            );
+            let mut updated = String::with_capacity(content.len() + serialized.len());
+            updated.push_str(&content[..start]);
+            updated.push_str(&serialized);
+            updated.push_str(&content[end..]);
+            let opts = self.settings.dialect_options();
+            self.tabs[tab_idx].update_content_and_reparse_with_options(updated, opts);
+            self.tabs[tab_idx].sync_editor_value(window, cx);
+            if self.auto_save && self.tabs[tab_idx].path.is_some() {
+                self.schedule_autosave(cx);
+            }
+            self.set_status("Updated Markdown table", cx);
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn cancel_inline_table_editor(&mut self, cx: &mut Context<Self>) {
+        if self.inline_table_editor.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub fn navigate_focused_table_cell(
@@ -5518,7 +5948,7 @@ impl VmdApp {
             PaletteActionKind::SwapPanes => self.swap_panes(window, cx),
             PaletteActionKind::ToggleDualSyncScroll => self.toggle_dual_sync_scroll(window, cx),
             PaletteActionKind::FormatTable => self.format_table_in_focused_editor(window, cx),
-            PaletteActionKind::InsertTable => self.insert_table_in_focused_editor(window, cx),
+            PaletteActionKind::InsertTable => self.toggle_table_picker(cx),
             PaletteActionKind::ToggleHealthDashboard => self.toggle_health_dashboard(cx),
             PaletteActionKind::OpenWorkspaceReplace => self.open_workspace_replace(window, cx),
             PaletteActionKind::SmartPasteHtml => {
@@ -8217,6 +8647,15 @@ impl VmdApp {
         self.insert_table_in_focused_editor(window, cx);
     }
 
+    fn on_open_table_picker(
+        &mut self,
+        _: &OpenTablePickerAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_table_picker(cx);
+    }
+
     fn on_toggle_health_dashboard(
         &mut self,
         _: &ToggleHealthDashboardAction,
@@ -8352,6 +8791,14 @@ impl VmdApp {
         }
         if self.frontmatter_add_open {
             self.cancel_frontmatter_property(window, cx);
+            return;
+        }
+        if self.table_picker_open {
+            self.close_table_picker(cx);
+            return;
+        }
+        if self.inline_table_editor.is_some() {
+            self.commit_inline_table_editor(window, cx);
             return;
         }
         if self.lightbox.is_some() {
@@ -8591,6 +9038,25 @@ impl Render for VmdApp {
                                     })
                                     .unwrap_or(false)
                             });
+                        let table_ctx = {
+                            let st = editor.read(cx);
+                            crate::editor_tools::inspect_table_at_cursor(
+                                st.value().as_ref(),
+                                st.cursor(),
+                            )
+                        };
+                        let editor_stack = div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .when_some(table_ctx, |el, ctx| {
+                                el.child(
+                                    crate::ui::table_editor::render_contextual_table_toolbar(
+                                        &ctx, 1, &palette, cx,
+                                    ),
+                                )
+                            })
+                            .child(div().flex_1().min_h_0().w_full().child(editor_widget));
                         if self.zen_mode && self.settings.zen_center_editor {
                             let col_w = (self.settings.reader_max_width.max(760) + 120) as f32;
                             div()
@@ -8628,7 +9094,7 @@ impl Render for VmdApp {
                                         .w_full()
                                         .max_w(px(col_w))
                                         .h_full()
-                                        .child(editor_widget),
+                                        .child(editor_stack),
                                 )
                                 .into_any_element()
                         } else if self.zen_mode {
@@ -8658,7 +9124,7 @@ impl Render for VmdApp {
                                         this.set_active_pane(ActivePane::Primary, cx);
                                     }),
                                 )
-                                .child(editor_widget)
+                                .child(editor_stack)
                                 .into_any_element()
                         } else {
                             div()
@@ -8686,7 +9152,7 @@ impl Render for VmdApp {
                                         this.set_active_pane(ActivePane::Primary, cx);
                                     }),
                                 )
-                                .child(editor_widget)
+                                .child(editor_stack)
                                 .into_any_element()
                         }
                     } else {
@@ -8698,6 +9164,13 @@ impl Render for VmdApp {
                         let app_weak = cx.entity().downgrade();
                         let editor_for_menu = editor.clone();
                         let writing_shared = tab.writing_shared.clone();
+                        let table_ctx = {
+                            let st = editor.read(cx);
+                            crate::editor_tools::inspect_table_at_cursor(
+                                st.value().as_ref(),
+                                st.cursor(),
+                            )
+                        };
                         div()
                             .key_context("VmdEditor")
                             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -8716,6 +9189,8 @@ impl Render for VmdApp {
                                 }
                             }))
                             .size_full()
+                            .flex()
+                            .flex_col()
                             .bg(palette.editor_bg)
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -8723,26 +9198,35 @@ impl Render for VmdApp {
                                     this.set_active_pane(ActivePane::Primary, cx);
                                 }),
                             )
+                            .when_some(table_ctx, |el, ctx| {
+                                el.child(
+                                    crate::ui::table_editor::render_contextual_table_toolbar(
+                                        &ctx, 2, &palette, cx,
+                                    ),
+                                )
+                            })
                             .child(
-                                Editor::new(editor)
-                                    .bordered(false)
-                                    .appearance(false)
-                                    .h_full()
-                                    .w_full()
-                                    .context_menu(move |menu, _, cx| {
-                                        build_editor_writing_context_menu(
-                                            menu,
-                                            editor_for_menu.read(cx),
-                                            &writing_shared,
-                                        )
-                                    })
-                                    .on_paste(move |clip, window, cx| {
-                                        app_weak
-                                            .update(cx, |this, cx| {
-                                                this.handle_editor_paste(clip, window, cx)
-                                            })
-                                            .unwrap_or(false)
-                                    }),
+                                div().flex_1().min_h_0().w_full().child(
+                                    Editor::new(editor)
+                                        .bordered(false)
+                                        .appearance(false)
+                                        .h_full()
+                                        .w_full()
+                                        .context_menu(move |menu, _, cx| {
+                                            build_editor_writing_context_menu(
+                                                menu,
+                                                editor_for_menu.read(cx),
+                                                &writing_shared,
+                                            )
+                                        })
+                                        .on_paste(move |clip, window, cx| {
+                                            app_weak
+                                                .update(cx, |this, cx| {
+                                                    this.handle_editor_paste(clip, window, cx)
+                                                })
+                                                .unwrap_or(false)
+                                        }),
+                                ),
                             )
                             .into_any_element()
                     } else {
@@ -8798,6 +9282,13 @@ impl Render for VmdApp {
                         let app_weak = cx.entity().downgrade();
                         let editor_for_menu = editor.clone();
                         let writing_shared = sec_tab.writing_shared.clone();
+                        let sec_table_ctx = {
+                            let st = editor.read(cx);
+                            crate::editor_tools::inspect_table_at_cursor(
+                                st.value().as_ref(),
+                                st.cursor(),
+                            )
+                        };
                         div()
                             .key_context("VmdEditor")
                             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -8816,6 +9307,8 @@ impl Render for VmdApp {
                                 }
                             }))
                             .size_full()
+                            .flex()
+                            .flex_col()
                             .bg(palette.editor_bg)
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -8823,26 +9316,35 @@ impl Render for VmdApp {
                                     this.set_active_pane(ActivePane::Secondary, cx);
                                 }),
                             )
+                            .when_some(sec_table_ctx, |el, ctx| {
+                                el.child(
+                                    crate::ui::table_editor::render_contextual_table_toolbar(
+                                        &ctx, 3, &palette, cx,
+                                    ),
+                                )
+                            })
                             .child(
-                                Editor::new(editor)
-                                    .bordered(false)
-                                    .appearance(false)
-                                    .h_full()
-                                    .w_full()
-                                    .context_menu(move |menu, _, cx| {
-                                        build_editor_writing_context_menu(
-                                            menu,
-                                            editor_for_menu.read(cx),
-                                            &writing_shared,
-                                        )
-                                    })
-                                    .on_paste(move |clip, window, cx| {
-                                        app_weak
-                                            .update(cx, |this, cx| {
-                                                this.handle_editor_paste(clip, window, cx)
-                                            })
-                                            .unwrap_or(false)
-                                    }),
+                                div().flex_1().min_h_0().w_full().child(
+                                    Editor::new(editor)
+                                        .bordered(false)
+                                        .appearance(false)
+                                        .h_full()
+                                        .w_full()
+                                        .context_menu(move |menu, _, cx| {
+                                            build_editor_writing_context_menu(
+                                                menu,
+                                                editor_for_menu.read(cx),
+                                                &writing_shared,
+                                            )
+                                        })
+                                        .on_paste(move |clip, window, cx| {
+                                            app_weak
+                                                .update(cx, |this, cx| {
+                                                    this.handle_editor_paste(clip, window, cx)
+                                                })
+                                                .unwrap_or(false)
+                                        }),
+                                ),
                             )
                             .into_any_element()
                     } else {
@@ -9649,6 +10151,7 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_toggle_dual_sync_scroll))
             .on_action(cx.listener(Self::on_format_table))
             .on_action(cx.listener(Self::on_insert_table))
+            .on_action(cx.listener(Self::on_open_table_picker))
             .on_action(cx.listener(Self::on_toggle_health_dashboard))
             .on_action(cx.listener(Self::on_open_workspace_replace))
             .on_action(cx.listener(Self::on_smart_paste_html))
@@ -9709,6 +10212,11 @@ impl Render for VmdApp {
             })
             .when(self.shortcuts_help_open, |el| {
                 el.child(render_shortcuts_help_modal(self, &palette, cx))
+            })
+            .when(self.table_picker_open, |el| {
+                el.child(crate::ui::table_editor::render_table_grid_picker_modal(
+                    self, &palette, cx,
+                ))
             })
             .when(show_palette, |el| {
                 el.child(render_palette_modal(self, &palette, cx))
@@ -9841,6 +10349,7 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-alt-y", ToggleDualSyncScrollAction, None),
         KeyBinding::new("cmd-alt-y", ToggleDualSyncScrollAction, None),
         KeyBinding::new("alt-shift-f", FormatTableAction, None),
+        KeyBinding::new("alt-shift-t", OpenTablePickerAction, None),
         KeyBinding::new("ctrl-alt-h", ToggleHealthDashboardAction, None),
         KeyBinding::new("cmd-alt-h", ToggleHealthDashboardAction, None),
         KeyBinding::new("ctrl-shift-h", OpenWorkspaceReplace, None),
