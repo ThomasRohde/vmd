@@ -217,6 +217,8 @@ pub struct VmdSettings {
     pub sync_split_scroll: bool,
     pub double_click_to_edit: bool,
     pub editor_paste_obsidian_embed: bool,
+    pub editor_assets_folder: String,
+    pub smart_paste_html: bool,
 
     // Spell & Grammar Checking
     pub writing_engine: WritingEngine,
@@ -282,6 +284,8 @@ impl Default for VmdSettings {
             sync_split_scroll: true,
             double_click_to_edit: true,
             editor_paste_obsidian_embed: false,
+            editor_assets_folder: "assets".to_string(),
+            smart_paste_html: true,
             writing_engine: WritingEngine::Harper,
             writing_spell_check: true,
             writing_grammar_check: true,

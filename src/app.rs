@@ -139,6 +139,8 @@ actions!(
         FormatTableAction,
         InsertTableAction,
         ToggleHealthDashboardAction,
+        OpenWorkspaceReplace,
+        SmartPasteHtmlAction,
         ToggleShortcutsHelpAction,
         ToggleShortcutsHelpViewAction,
         OpenSettingsAction,
@@ -307,11 +309,18 @@ pub struct VmdApp {
     pub find_matches: Vec<usize>,
     pub find_cursor: usize,
 
-    // Workspace Search Sidebar (`Ctrl+Shift+F`)
+    // Workspace Search & Replace Sidebar (`Ctrl+Shift+F` / `Ctrl+Shift+H`)
     pub workspace_search_input: Option<Entity<InputState>>,
     workspace_search_sub: Option<Subscription>,
     pub workspace_search_hits: Vec<SearchHit>,
     pub workspace_search_total: usize,
+    pub workspace_replace_open: bool,
+    pub workspace_replace_input: Option<Entity<InputState>>,
+    workspace_replace_sub: Option<Subscription>,
+    pub workspace_replace_case: bool,
+    pub workspace_replace_whole_word: bool,
+    pub workspace_replace_plan: crate::workspace::WorkspaceReplacePlan,
+    pub workspace_replace_excluded: HashSet<(PathBuf, usize)>,
 
     // Inline Human Review Annotation Composer
     pub review_draft: Option<ReviewDraftTarget>,
@@ -532,6 +541,13 @@ impl VmdApp {
             workspace_search_sub: None,
             workspace_search_hits: Vec::new(),
             workspace_search_total: 0,
+            workspace_replace_open: false,
+            workspace_replace_input: None,
+            workspace_replace_sub: None,
+            workspace_replace_case: false,
+            workspace_replace_whole_word: false,
+            workspace_replace_plan: crate::workspace::WorkspaceReplacePlan::default(),
+            workspace_replace_excluded: HashSet::new(),
             review_draft: None,
             review_input: None,
             review_input_sub: None,
@@ -4941,7 +4957,11 @@ impl VmdApp {
             return true;
         };
 
-        let saved_path = match crate::clipboard_img::save_pasted_png(&base_dir, &png_bytes) {
+        let saved_path = match crate::clipboard_img::save_pasted_png_in_dir(
+            &base_dir,
+            &self.settings.editor_assets_folder,
+            &png_bytes,
+        ) {
             Ok(p) => p,
             Err(err) => {
                 self.set_status(err, cx);
@@ -4970,6 +4990,158 @@ impl VmdApp {
         self.refresh_vault_and_backlinks(cx);
         self.set_status(format!("Pasted image -> {md_snippet}"), cx);
         true
+    }
+
+    /// Unified paste handler for Markdown editors:
+    /// 1. When clipboard has no plain text, attempts PNG/DIB screenshot paste.
+    /// 2. When `smart_paste_html` is enabled and clipboard has rich HTML tables or links,
+    ///    converts them into clean GFM Markdown automatically.
+    pub fn handle_editor_paste(
+        &mut self,
+        clip: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if clip.text().is_none_or(|t| t.is_empty()) {
+            return self.try_paste_clipboard_image(window, cx);
+        }
+        if self.settings.smart_paste_html {
+            return self.try_smart_paste_html(window, cx);
+        }
+        false
+    }
+
+    /// Reads rich `CF_HTML` from the Windows clipboard and inserts clean GFM Markdown if it
+    /// contains structured tables or hyperlinks. Returns `true` if handled.
+    pub fn try_smart_paste_html(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(raw_html) = crate::clipboard_img::read_clipboard_html() else {
+            return false;
+        };
+        let Some(md) = crate::clipboard_img::html_to_smart_markdown(&raw_html) else {
+            return false;
+        };
+        let Some(tab_idx) = self.focused_tab_index() else {
+            return false;
+        };
+        if let Some(editor) = self.tabs.get(tab_idx).and_then(|t| t.editor.clone()) {
+            editor.update(cx, |state, cx| {
+                state.replace(md.clone(), window, cx);
+            });
+            self.set_status("Smart-pasted rich HTML as GFM Markdown", cx);
+            return true;
+        }
+        false
+    }
+
+    /// Handles native OS file/folder drag-and-drop onto the VMD window:
+    /// - Folders open as the active workspace root
+    /// - Images copy into the configurable `assets/` folder and insert Markdown/Obsidian embeds
+    /// - Markdown/text files open directly as tabs
+    pub fn handle_external_paths_drop(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut opened_docs = 0usize;
+        let mut embedded_images = 0usize;
+        let mut dropped_snippets: Vec<String> = Vec::new();
+
+        for raw_path in paths {
+            if raw_path.is_dir() {
+                self.open_folder_path(raw_path.clone(), cx);
+                self.set_status(
+                    format!(
+                        "Opened dropped folder `{}`",
+                        raw_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| raw_path.display().to_string())
+                    ),
+                    cx,
+                );
+                continue;
+            }
+
+            if crate::clipboard_img::is_supported_image_path(raw_path) {
+                let base_dir = self
+                    .focused_tab_index()
+                    .and_then(|i| self.tabs.get(i))
+                    .and_then(|t| t.path.as_ref())
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf)
+                    .or_else(|| self.explorer.root.clone());
+                if let Some(base) = base_dir {
+                    match crate::clipboard_img::save_dropped_image(
+                        &base,
+                        &self.settings.editor_assets_folder,
+                        raw_path,
+                    ) {
+                        Ok(saved) => {
+                            let snippet = format_pasted_image_markdown(
+                                &saved,
+                                &base,
+                                self.settings.editor_paste_obsidian_embed,
+                            );
+                            dropped_snippets.push(snippet);
+                            embedded_images += 1;
+                        }
+                        Err(err) => self.set_status(err, cx),
+                    }
+                } else {
+                    self.set_status("Save note or open a folder before dropping images", cx);
+                }
+                continue;
+            }
+
+            if raw_path.is_file() {
+                self.open_file_path(raw_path.clone(), window, cx);
+                opened_docs += 1;
+            }
+        }
+
+        if !dropped_snippets.is_empty() {
+            let combined = dropped_snippets.join("\n");
+            if let Some(tab_idx) = self.focused_tab_index() {
+                if self
+                    .tabs
+                    .get(tab_idx)
+                    .is_some_and(|t| t.mode == ViewMode::View)
+                    && self.active_pane == ActivePane::Primary
+                {
+                    self.set_view_mode(ViewMode::Split, window, cx);
+                }
+                self.ensure_editor_subscribed_for_tab(tab_idx, window, cx);
+                if let Some(editor) = self.tabs.get(tab_idx).and_then(|t| t.editor.clone()) {
+                    editor.update(cx, |st, cx| {
+                        st.replace(combined, window, cx);
+                    });
+                }
+            }
+            self.explorer.refresh();
+            self.refresh_vault_and_backlinks(cx);
+            self.set_status(
+                format!(
+                    "Embedded {} dropped image{} into `{}/`",
+                    embedded_images,
+                    if embedded_images == 1 { "" } else { "s" },
+                    self.settings.editor_assets_folder
+                ),
+                cx,
+            );
+        } else if opened_docs > 0 {
+            self.set_status(
+                format!(
+                    "Opened {} dropped file{}",
+                    opened_docs,
+                    if opened_docs == 1 { "" } else { "s" }
+                ),
+                cx,
+            );
+        }
     }
 
     // ========================================================================
@@ -5348,6 +5520,12 @@ impl VmdApp {
             PaletteActionKind::FormatTable => self.format_table_in_focused_editor(window, cx),
             PaletteActionKind::InsertTable => self.insert_table_in_focused_editor(window, cx),
             PaletteActionKind::ToggleHealthDashboard => self.toggle_health_dashboard(cx),
+            PaletteActionKind::OpenWorkspaceReplace => self.open_workspace_replace(window, cx),
+            PaletteActionKind::SmartPasteHtml => {
+                if !self.try_smart_paste_html(window, cx) {
+                    self.set_status("No rich HTML table or links found on clipboard", cx);
+                }
+            }
             PaletteActionKind::ToggleWritingSquigglies => self.toggle_writing_squigglies(window, cx),
             PaletteActionKind::ToggleWritingPopover => self.toggle_writing_popover(window, cx),
             PaletteActionKind::ToggleSpellCheck => {
@@ -5561,7 +5739,211 @@ impl VmdApp {
             self.workspace_search_hits.clear();
             self.workspace_search_total = 0;
         }
+        if self.workspace_replace_open {
+            self.run_workspace_replace_preview(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    // ========================================================================
+    // Multi-File Workspace Find & Replace (`Ctrl+Shift+H`)
+    // ========================================================================
+
+    pub fn open_workspace_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Search;
+        self.workspace_replace_open = true;
+        self.ensure_workspace_search_input(window, cx);
+        self.ensure_workspace_replace_input(window, cx);
+        self.run_workspace_replace_preview(cx);
+        if let Some(inp) = &self.workspace_search_input {
+            let empty_search = inp.read(cx).value().trim().is_empty();
+            if empty_search {
+                inp.update(cx, |st, cx| st.focus(window, cx));
+            } else if let Some(rinp) = &self.workspace_replace_input {
+                rinp.update(cx, |st, cx| st.focus(window, cx));
+            }
+        }
         cx.notify();
+    }
+
+    pub fn toggle_workspace_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace_replace_open = !self.workspace_replace_open;
+        if self.workspace_replace_open {
+            self.ensure_workspace_replace_input(window, cx);
+            self.run_workspace_replace_preview(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn ensure_workspace_replace_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace_replace_input.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with…"));
+            let sub = cx.subscribe_in(&input, window, |this, _, event, _window, cx| {
+                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    this.run_workspace_replace_preview(cx);
+                }
+            });
+            self.workspace_replace_input = Some(input);
+            self.workspace_replace_sub = Some(sub);
+        }
+    }
+
+    pub fn toggle_workspace_replace_case(&mut self, cx: &mut Context<Self>) {
+        self.workspace_replace_case = !self.workspace_replace_case;
+        self.run_workspace_replace_preview(cx);
+    }
+
+    pub fn toggle_workspace_replace_whole_word(&mut self, cx: &mut Context<Self>) {
+        self.workspace_replace_whole_word = !self.workspace_replace_whole_word;
+        self.run_workspace_replace_preview(cx);
+    }
+
+    pub fn exclude_workspace_replace_match(
+        &mut self,
+        abs_path: PathBuf,
+        byte_start: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace_replace_excluded
+            .insert((abs_path, byte_start));
+        cx.notify();
+    }
+
+    pub fn run_workspace_replace_preview(&mut self, cx: &mut Context<Self>) {
+        let query = self
+            .workspace_search_input
+            .as_ref()
+            .map(|i| i.read(cx).value().to_string())
+            .unwrap_or_default();
+        let replacement = self
+            .workspace_replace_input
+            .as_ref()
+            .map(|i| i.read(cx).value().to_string())
+            .unwrap_or_default();
+        self.workspace_replace_excluded.clear();
+
+        let target = self
+            .explorer
+            .root
+            .clone()
+            .or_else(|| self.active_tab().and_then(|t| t.path.clone()));
+        if let Some(root) = target
+            && !query.is_empty()
+        {
+            self.workspace_replace_plan = crate::workspace::plan_workspace_replace(
+                &root,
+                &query,
+                &replacement,
+                self.workspace_replace_case,
+                self.workspace_replace_whole_word,
+                250,
+            );
+        } else {
+            self.workspace_replace_plan = crate::workspace::WorkspaceReplacePlan::default();
+        }
+        cx.notify();
+    }
+
+    pub fn apply_single_workspace_replace(
+        &mut self,
+        abs_path: PathBuf,
+        byte_start: usize,
+        byte_end: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let replacement = self.workspace_replace_plan.replacement.clone();
+        match crate::workspace::apply_workspace_replace_matches(
+            &abs_path,
+            &[(byte_start, byte_end)],
+            &replacement,
+        ) {
+            Ok(n) if n > 0 => {
+                self.reload_open_tab_if_matching(&abs_path, window, cx);
+                self.run_workspace_search(cx);
+                self.refresh_git_info_async(cx);
+                self.set_status("Replaced 1 occurrence", cx);
+            }
+            Ok(_) => {}
+            Err(err) => self.set_status(err, cx),
+        }
+    }
+
+    pub fn apply_file_workspace_replace(
+        &mut self,
+        abs_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let replacement = self.workspace_replace_plan.replacement.clone();
+        let ranges: Vec<(usize, usize)> = self
+            .workspace_replace_plan
+            .files
+            .iter()
+            .filter(|g| g.abs_path == abs_path)
+            .flat_map(|g| g.matches.iter())
+            .filter(|m| {
+                !self
+                    .workspace_replace_excluded
+                    .contains(&(m.abs_path.clone(), m.byte_start))
+            })
+            .map(|m| (m.byte_start, m.byte_end))
+            .collect();
+        match crate::workspace::apply_workspace_replace_matches(&abs_path, &ranges, &replacement) {
+            Ok(n) => {
+                self.reload_open_tab_if_matching(&abs_path, window, cx);
+                self.run_workspace_search(cx);
+                self.refresh_git_info_async(cx);
+                self.set_status(format!("Replaced {n} occurrence(s) in file"), cx);
+            }
+            Err(err) => self.set_status(err, cx),
+        }
+    }
+
+    pub fn apply_all_workspace_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let replacement = self.workspace_replace_plan.replacement.clone();
+        let groups = self.workspace_replace_plan.files.clone();
+        let mut total_replaced = 0usize;
+        let mut files_touched = 0usize;
+
+        for group in groups {
+            let ranges: Vec<(usize, usize)> = group
+                .matches
+                .iter()
+                .filter(|m| {
+                    !self
+                        .workspace_replace_excluded
+                        .contains(&(m.abs_path.clone(), m.byte_start))
+                })
+                .map(|m| (m.byte_start, m.byte_end))
+                .collect();
+            if ranges.is_empty() {
+                continue;
+            }
+            if let Ok(n) = crate::workspace::apply_workspace_replace_matches(
+                &group.abs_path,
+                &ranges,
+                &replacement,
+            ) && n > 0
+            {
+                total_replaced += n;
+                files_touched += 1;
+                self.reload_open_tab_if_matching(&group.abs_path, window, cx);
+            }
+        }
+
+        self.run_workspace_search(cx);
+        self.refresh_vault_and_backlinks(cx);
+        self.set_status(
+            format!("Replaced {total_replaced} occurrence(s) across {files_touched} file(s)"),
+            cx,
+        );
     }
 
     // ========================================================================
@@ -7844,6 +8226,26 @@ impl VmdApp {
         self.toggle_health_dashboard(cx);
     }
 
+    fn on_open_workspace_replace(
+        &mut self,
+        _: &OpenWorkspaceReplace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_workspace_replace(window, cx);
+    }
+
+    fn on_smart_paste_html(
+        &mut self,
+        _: &SmartPasteHtmlAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.try_smart_paste_html(window, cx) {
+            self.set_status("No rich HTML table or links found on clipboard", cx);
+        }
+    }
+
     fn on_apply_writing_fix(
         &mut self,
         action: &ApplyWritingFixAction,
@@ -8183,12 +8585,9 @@ impl Render for VmdApp {
                                 )
                             })
                             .on_paste(move |clip, window, cx| {
-                                if clip.text().is_some_and(|t| !t.is_empty()) {
-                                    return false;
-                                }
                                 app_weak
                                     .update(cx, |this, cx| {
-                                        this.try_paste_clipboard_image(window, cx)
+                                        this.handle_editor_paste(clip, window, cx)
                                     })
                                     .unwrap_or(false)
                             });
@@ -8338,12 +8737,9 @@ impl Render for VmdApp {
                                         )
                                     })
                                     .on_paste(move |clip, window, cx| {
-                                        if clip.text().is_some_and(|t| !t.is_empty()) {
-                                            return false;
-                                        }
                                         app_weak
                                             .update(cx, |this, cx| {
-                                                this.try_paste_clipboard_image(window, cx)
+                                                this.handle_editor_paste(clip, window, cx)
                                             })
                                             .unwrap_or(false)
                                     }),
@@ -8441,12 +8837,9 @@ impl Render for VmdApp {
                                         )
                                     })
                                     .on_paste(move |clip, window, cx| {
-                                        if clip.text().is_some_and(|t| !t.is_empty()) {
-                                            return false;
-                                        }
                                         app_weak
                                             .update(cx, |this, cx| {
-                                                this.try_paste_clipboard_image(window, cx)
+                                                this.handle_editor_paste(clip, window, cx)
                                             })
                                             .unwrap_or(false)
                                     }),
@@ -9180,6 +9573,12 @@ impl Render for VmdApp {
         div()
             .id("vmd-root")
             .relative()
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.handle_external_paths_drop(paths.paths(), window, cx);
+            }))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.border_2().border_color(palette.accent)
+            })
             .key_context(if self.slide_mode {
                 "VmdSlideDeck"
             } else {
@@ -9251,6 +9650,8 @@ impl Render for VmdApp {
             .on_action(cx.listener(Self::on_format_table))
             .on_action(cx.listener(Self::on_insert_table))
             .on_action(cx.listener(Self::on_toggle_health_dashboard))
+            .on_action(cx.listener(Self::on_open_workspace_replace))
+            .on_action(cx.listener(Self::on_smart_paste_html))
             .on_action(cx.listener(Self::on_apply_writing_fix))
             .on_action(cx.listener(Self::on_learn_writing_word))
             .on_action(cx.listener(Self::on_ignore_writing_word))
@@ -9442,6 +9843,10 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("alt-shift-f", FormatTableAction, None),
         KeyBinding::new("ctrl-alt-h", ToggleHealthDashboardAction, None),
         KeyBinding::new("cmd-alt-h", ToggleHealthDashboardAction, None),
+        KeyBinding::new("ctrl-shift-h", OpenWorkspaceReplace, None),
+        KeyBinding::new("cmd-shift-h", OpenWorkspaceReplace, None),
+        KeyBinding::new("ctrl-shift-alt-v", SmartPasteHtmlAction, None),
+        KeyBinding::new("cmd-shift-alt-v", SmartPasteHtmlAction, None),
         KeyBinding::new("ctrl-/", ToggleShortcutsHelpAction, None),
         KeyBinding::new("cmd-/", ToggleShortcutsHelpAction, None),
         KeyBinding::new("shift-f1", ToggleShortcutsHelpAction, None),

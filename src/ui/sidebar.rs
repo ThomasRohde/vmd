@@ -427,13 +427,24 @@ fn render_search_body(
 ) -> impl IntoElement {
     let hits = app.workspace_search_hits.clone();
     let total = app.workspace_search_total;
+    let replace_open = app.workspace_replace_open;
+    let case_sensitive = app.workspace_replace_case;
+    let whole_word = app.workspace_replace_whole_word;
+    let plan = app.workspace_replace_plan.clone();
+    let excluded = app.workspace_replace_excluded.clone();
+    let active_replace_count: usize = plan
+        .files
+        .iter()
+        .flat_map(|g| g.matches.iter())
+        .filter(|m| !excluded.contains(&(m.abs_path.clone(), m.byte_start)))
+        .count();
 
     div()
         .flex()
         .flex_col()
         .w_full()
         .p(px(10.))
-        .gap(px(10.))
+        .gap(px(8.))
         .child(if let Some(inp) = &app.workspace_search_input {
             Input::new(inp)
                 .prefix(Icon::new(IconName::Search).size(px(13.)))
@@ -443,10 +454,350 @@ fn render_search_body(
             div()
                 .text_xs()
                 .text_color(palette.fg_muted)
-                .child("Press Ctrl+Shift+F to search.")
+                .child("Press Ctrl+Shift+F to search or Ctrl+Shift+H to replace.")
                 .into_any_element()
         })
-        .when(total > 0, |el| {
+        // Replace toggle + Match Case (Aa) + Whole Word (ab) toolbar
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .id("ws-toggle-replace")
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(if replace_open {
+                            palette.accent
+                        } else {
+                            palette.border_subtle
+                        })
+                        .bg(if replace_open {
+                            palette.accent_soft
+                        } else {
+                            palette.code_bg
+                        })
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if replace_open {
+                            palette.accent
+                        } else {
+                            palette.fg_muted
+                        })
+                        .cursor_pointer()
+                        .tooltip(tip("Toggle multi-file Find & Replace (Ctrl+Shift+H)"))
+                        .hover(|s| s.border_color(palette.accent).text_color(palette.fg))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_workspace_replace(window, cx);
+                        }))
+                        .child(if replace_open {
+                            "▾ Replace"
+                        } else {
+                            "▸ Replace"
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .id("ws-replace-case")
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(3.))
+                                .border_1()
+                                .border_color(if case_sensitive {
+                                    palette.accent
+                                } else {
+                                    palette.border_subtle
+                                })
+                                .bg(if case_sensitive {
+                                    palette.accent_soft
+                                } else {
+                                    transparent_black()
+                                })
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if case_sensitive {
+                                    palette.accent
+                                } else {
+                                    palette.fg_muted
+                                })
+                                .cursor_pointer()
+                                .tooltip(tip("Match Case"))
+                                .hover(|s| s.bg(palette.hover_bg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_workspace_replace_case(cx);
+                                }))
+                                .child("Aa"),
+                        )
+                        .child(
+                            div()
+                                .id("ws-replace-word")
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(3.))
+                                .border_1()
+                                .border_color(if whole_word {
+                                    palette.accent
+                                } else {
+                                    palette.border_subtle
+                                })
+                                .bg(if whole_word {
+                                    palette.accent_soft
+                                } else {
+                                    transparent_black()
+                                })
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if whole_word {
+                                    palette.accent
+                                } else {
+                                    palette.fg_muted
+                                })
+                                .cursor_pointer()
+                                .tooltip(tip("Match Whole Word"))
+                                .hover(|s| s.bg(palette.hover_bg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_workspace_replace_whole_word(cx);
+                                }))
+                                .child("ab"),
+                        ),
+                ),
+        )
+        // Replacement input + Replace All button
+        .when(replace_open, |el| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .when_some(app.workspace_replace_input.as_ref(), |col, rinp| {
+                        col.child(Input::new(rinp).cleanable(true))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(palette.fg_muted)
+                                    .child(if plan.total_matches == 0 {
+                                        "No matches to replace".to_string()
+                                    } else {
+                                        format!(
+                                            "{active_replace_count} of {} match(es) in {} file(s)",
+                                            plan.total_matches,
+                                            plan.files.len()
+                                        )
+                                    }),
+                            )
+                            .when(active_replace_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .id("ws-replace-all-btn")
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(px(4.))
+                                        .bg(palette.accent)
+                                        .text_color(rgb(0xffffff))
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .cursor_pointer()
+                                        .tooltip(tip(
+                                            "Apply all non-excluded replacements across workspace files",
+                                        ))
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.apply_all_workspace_replace(window, cx);
+                                        }))
+                                        .child(format!("Replace All ({active_replace_count})")),
+                                )
+                            }),
+                    ),
+            )
+        })
+        // Grouped per-file / per-match Replace Preview
+        .when(replace_open, |el| {
+            el.children(plan.files.into_iter().enumerate().map(|(fi, group)| {
+                let file_path_for_all = group.abs_path.clone();
+                let visible_matches: Vec<_> = group
+                    .matches
+                    .into_iter()
+                    .filter(|m| !excluded.contains(&(m.abs_path.clone(), m.byte_start)))
+                    .collect();
+                let visible_count = visible_matches.len();
+                div()
+                    .id(("ws-rep-file", fi))
+                    .when(visible_count == 0, |d| d.hidden())
+                    .w_full()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .bg(palette.code_bg)
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(5.))
+                            .bg(palette.sidebar_bg)
+                            .border_b_1()
+                            .border_color(palette.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.link)
+                                    .truncate()
+                                    .child(format!("{} ({visible_count})", group.file_rel)),
+                            )
+                            .child(
+                                div()
+                                    .id(("ws-rep-file-apply", fi))
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(palette.accent_soft)
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.accent)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.accent).text_color(rgb(0xffffff)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.apply_file_workspace_replace(
+                                            file_path_for_all.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Replace File"),
+                            ),
+                    )
+                    .children(visible_matches.into_iter().enumerate().map(|(mi, m)| {
+                        let jump_path = m.abs_path.clone();
+                        let jump_line = m.line;
+                        let apply_path = m.abs_path.clone();
+                        let skip_path = m.abs_path.clone();
+                        let b_start = m.byte_start;
+                        let b_end = m.byte_end;
+                        div()
+                            .id(("ws-rep-match", fi * 1000 + mi))
+                            .px(px(8.))
+                            .py(px(5.))
+                            .border_b_1()
+                            .border_color(palette.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.hover_bg))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_file_path(jump_path.clone(), window, cx);
+                                this.scroll_to_source_line(jump_line, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(palette.fg_muted)
+                                            .child(format!("L{}", m.line)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .id(("ws-rep-one", fi * 1000 + mi))
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(3.))
+                                                    .bg(rgba(0x3fb95022))
+                                                    .text_size(px(10.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(palette.success)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.opacity(0.85))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.apply_single_workspace_replace(
+                                                                apply_path.clone(),
+                                                                b_start,
+                                                                b_end,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("Replace"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("ws-rep-skip", fi * 1000 + mi))
+                                                    .px(px(4.))
+                                                    .py(px(1.))
+                                                    .rounded(px(3.))
+                                                    .text_size(px(10.))
+                                                    .text_color(palette.fg_muted)
+                                                    .cursor_pointer()
+                                                    .tooltip(tip("Skip / exclude this occurrence"))
+                                                    .hover(|s| {
+                                                        s.bg(palette.hover_bg)
+                                                            .text_color(palette.fg)
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.exclude_workspace_replace_match(
+                                                            skip_path.clone(),
+                                                            b_start,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("×"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(palette.danger)
+                                    .truncate()
+                                    .child(format!("- {}", m.line_preview)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(palette.success)
+                                    .truncate()
+                                    .child(format!("+ {}", m.replaced_preview)),
+                            )
+                    }))
+            }))
+        })
+        // Standard Workspace Search results (when Replace mode is collapsed)
+        .when(!replace_open && total > 0, |el| {
             el.child(
                 div()
                     .text_size(px(11.))
@@ -454,7 +805,7 @@ fn render_search_body(
                     .child(format!("{total} match(es) with section breadcrumbs")),
             )
         })
-        .when(hits.is_empty(), |el| {
+        .when(!replace_open && hits.is_empty(), |el| {
             el.child(
                 div()
                     .text_xs()
@@ -462,64 +813,66 @@ fn render_search_body(
                     .child("Type search terms to find across workspace Markdown files with enclosing H1 › H2 › H3 breadcrumbs."),
             )
         })
-        .children(hits.into_iter().enumerate().map(|(i, hit)| {
-            let target_path = hit.abs_path.clone();
-            let target_line = hit.line;
-            div()
-                .id(("ws-search-hit", i))
-                .w_full()
-                .px(px(8.))
-                .py(px(6.))
-                .rounded(px(5.))
-                .border_1()
-                .border_color(palette.border_subtle)
-                .bg(palette.code_bg)
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .cursor_pointer()
-                .hover(|s| s.border_color(palette.accent).bg(palette.hover_bg))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_file_path(target_path.clone(), window, cx);
-                    this.scroll_to_source_line(target_line, cx);
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.))
-                        .text_size(px(11.))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette.link)
-                                .truncate()
-                                .child(hit.file),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(palette.fg_muted)
-                                .flex_shrink_0()
-                                .child(format!("L{}", hit.line)),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(palette.accent)
-                        .truncate()
-                        .child(format!("§ {}", hit.breadcrumb)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.fg)
-                        .truncate()
-                        .child(hit.snippet),
-                )
-        }))
+        .when(!replace_open, |el| {
+            el.children(hits.into_iter().enumerate().map(|(i, hit)| {
+                let target_path = hit.abs_path.clone();
+                let target_line = hit.line;
+                div()
+                    .id(("ws-search-hit", i))
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .bg(palette.code_bg)
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(palette.accent).bg(palette.hover_bg))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_file_path(target_path.clone(), window, cx);
+                        this.scroll_to_source_line(target_line, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .text_size(px(11.))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.link)
+                                    .truncate()
+                                    .child(hit.file),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(palette.fg_muted)
+                                    .flex_shrink_0()
+                                    .child(format!("L{}", hit.line)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(palette.accent)
+                            .truncate()
+                            .child(format!("§ {}", hit.breadcrumb)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.fg)
+                            .truncate()
+                            .child(hit.snippet),
+                    )
+            }))
+        })
 }
 
 fn render_tasks_and_review_body(

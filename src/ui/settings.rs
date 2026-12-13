@@ -269,6 +269,22 @@ const ALL_SETTINGS: &[SettingMeta] = &[
         title: "Paste Clipboard Images as Obsidian ![[Embed]]",
         description: "When pasting screenshots into the editor (Ctrl+V / Ctrl+Shift+V), insert `![[pasted-....png]]` instead of portable Markdown `![](assets/pasted-....png)`.",
     },
+    SettingMeta {
+        id: "editor.assetsFolder",
+        category: SettingsCategory::Editor,
+        common: false,
+        prefix: "Editor",
+        title: "Image Assets Folder",
+        description: "Subfolder relative to the active note where pasted screenshots and drag-and-dropped images are automatically saved.",
+    },
+    SettingMeta {
+        id: "editor.smartPasteHtml",
+        category: SettingsCategory::Editor,
+        common: true,
+        prefix: "Editor",
+        title: "Smart Paste Rich HTML (Tables & Links -> GFM)",
+        description: "Automatically convert rich clipboard HTML tables and hyperlinks copied from browsers, Excel, Confluence, or Notion into clean GFM Markdown on Ctrl+V.",
+    },
     // Spell & Grammar Checking
     SettingMeta {
         id: "writing.spellCheck",
@@ -1414,6 +1430,63 @@ fn render_setting_row(
                     VmdSettings::default().editor_paste_obsidian_embed
             },
         ),
+        "editor.assetsFolder" => (
+            s.editor_assets_folder != d.editor_assets_folder,
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .children(["assets", "images", "attachments"].into_iter().enumerate().map(|(fi, folder)| {
+                    let active = s.editor_assets_folder.eq_ignore_ascii_case(folder);
+                    div()
+                        .id(("settings-assets-folder", fi))
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(if active {
+                            palette.accent
+                        } else {
+                            palette.border
+                        })
+                        .bg(if active {
+                            palette.accent_soft
+                        } else {
+                            palette.code_bg
+                        })
+                        .text_xs()
+                        .text_color(if active {
+                            palette.accent
+                        } else {
+                            palette.fg_muted
+                        })
+                        .cursor_pointer()
+                        .hover(|st| st.bg(palette.hover_bg))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.update_settings(window, cx, |st| {
+                                st.editor_assets_folder = folder.to_string();
+                            });
+                        }))
+                        .child(folder)
+                }))
+                .into_any_element(),
+            |s| s.editor_assets_folder = VmdSettings::default().editor_assets_folder,
+        ),
+        "editor.smartPasteHtml" => (
+            s.smart_paste_html != d.smart_paste_html,
+            bool_toggle(
+                meta.id,
+                s.smart_paste_html,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.update_settings(window, cx, |s| {
+                        s.smart_paste_html = !s.smart_paste_html;
+                    });
+                }),
+            )
+            .into_any_element(),
+            |s| s.smart_paste_html = VmdSettings::default().smart_paste_html,
+        ),
         "writing.spellCheck" => (
             s.writing_spell_check != d.writing_spell_check,
             bool_toggle(
@@ -2342,6 +2415,8 @@ fn count_modified(s: &VmdSettings, d: &VmdSettings) -> usize {
         s.sync_split_scroll != d.sync_split_scroll,
         s.double_click_to_edit != d.double_click_to_edit,
         s.editor_paste_obsidian_embed != d.editor_paste_obsidian_embed,
+        s.editor_assets_folder != d.editor_assets_folder,
+        s.smart_paste_html != d.smart_paste_html,
         s.mermaid_preset != d.mermaid_preset,
         s.mermaid_scale_tenths != d.mermaid_scale_tenths,
         s.frontmatter_expanded != d.frontmatter_expanded,

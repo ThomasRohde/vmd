@@ -15,9 +15,35 @@ pub fn read_clipboard_image_png() -> Result<Option<Vec<u8>>, String> {
     platform::read_png()
 }
 
-/// Saves PNG bytes into `<base_dir>/assets/pasted-<timestamp>.png` (creating `assets/` if needed).
-pub fn save_pasted_png(base_dir: &Path, png_bytes: &[u8]) -> Result<PathBuf, String> {
-    let assets_dir = base_dir.join("assets");
+/// Reads rich HTML markup (`CF_HTML` / `"HTML Format"`) from the OS clipboard if present.
+pub fn read_clipboard_html() -> Option<String> {
+    platform::read_html()
+}
+
+/// Returns `true` when `path` has a supported raster/vector image extension for drag-and-drop.
+pub fn is_supported_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp"
+            )
+        })
+}
+
+/// Saves PNG bytes into `<base_dir>/<assets_folder>/pasted-<timestamp>.png`.
+pub fn save_pasted_png_in_dir(
+    base_dir: &Path,
+    assets_folder: &str,
+    png_bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let folder = assets_folder.trim().trim_matches(['/', '\\']);
+    let assets_dir = if folder.is_empty() {
+        base_dir.join("assets")
+    } else {
+        base_dir.join(folder)
+    };
     std::fs::create_dir_all(&assets_dir)
         .map_err(|e| format!("Failed to create assets folder: {e}"))?;
 
@@ -41,6 +67,576 @@ pub fn save_pasted_png(base_dir: &Path, png_bytes: &[u8]) -> Result<PathBuf, Str
         }
     }
     Err("Could not allocate unique filename for pasted image".to_string())
+}
+
+/// Saves PNG bytes into `<base_dir>/assets/pasted-<timestamp>.png` (creating `assets/` if needed).
+#[allow(dead_code)]
+pub fn save_pasted_png(base_dir: &Path, png_bytes: &[u8]) -> Result<PathBuf, String> {
+    save_pasted_png_in_dir(base_dir, "assets", png_bytes)
+}
+
+/// Copies a dropped image file into `<base_dir>/<assets_folder>/` with safe deduplication.
+pub fn save_dropped_image(
+    base_dir: &Path,
+    assets_folder: &str,
+    src_image: &Path,
+) -> Result<PathBuf, String> {
+    let norm_src = crate::state::normalize_path(src_image);
+    let folder = assets_folder.trim().trim_matches(['/', '\\']);
+    let assets_dir = crate::state::normalize_path(&if folder.is_empty() {
+        base_dir.join("assets")
+    } else {
+        base_dir.join(folder)
+    });
+    // If already located inside the target assets folder, reuse it without duplicating!
+    if norm_src.starts_with(&assets_dir) && norm_src.is_file() {
+        return Ok(norm_src);
+    }
+
+    std::fs::create_dir_all(&assets_dir)
+        .map_err(|e| format!("Failed to create assets folder: {e}"))?;
+
+    let stem_raw = src_image
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "image".to_string());
+    let clean_stem: String = stem_raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let clean_stem = clean_stem.trim_matches('-');
+    let clean_stem = if clean_stem.is_empty() {
+        "image"
+    } else {
+        clean_stem
+    };
+    let ext = src_image
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+
+    for attempt in 0..100usize {
+        let fname = if attempt == 0 {
+            format!("{clean_stem}.{ext}")
+        } else {
+            format!("{clean_stem}-{attempt}.{ext}")
+        };
+        let target = assets_dir.join(fname);
+        if !target.exists() {
+            std::fs::copy(src_image, &target)
+                .map_err(|e| format!("Failed to copy dropped image: {e}"))?;
+            return Ok(crate::state::normalize_path(&target));
+        }
+    }
+    Err("Could not allocate unique filename for dropped image".to_string())
+}
+
+// ============================================================================
+// Smart Clipboard Paste: Rich HTML (Tables, Links, Lists, Headings) -> GFM
+// ============================================================================
+
+/// Extracts the HTML fragment from a Windows `CF_HTML` envelope (or returns raw HTML as-is).
+pub fn extract_cf_html_fragment(raw: &str) -> &str {
+    let parse_hdr = |key: &str| -> Option<usize> {
+        for line in raw.lines().take(12) {
+            if let Some(rest) = line.strip_prefix(key)
+                && let Ok(n) = rest.trim().parse::<usize>()
+            {
+                return Some(n);
+            }
+        }
+        None
+    };
+    if let (Some(sf), Some(ef)) = (parse_hdr("StartFragment:"), parse_hdr("EndFragment:"))
+        && sf < ef
+        && ef <= raw.len()
+        && raw.is_char_boundary(sf)
+        && raw.is_char_boundary(ef)
+    {
+        return &raw[sf..ef];
+    }
+    if let Some(s) = raw.find("<!--StartFragment-->") {
+        let start = s + "<!--StartFragment-->".len();
+        if let Some(rel_e) = raw[start..].find("<!--EndFragment-->") {
+            return &raw[start..start + rel_e];
+        }
+    }
+    raw
+}
+
+fn decode_html_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(rel_semi) = s[i..].find(';')
+            && rel_semi <= 10
+        {
+            let entity = &s[i + 1..i + rel_semi];
+            let decoded = match entity {
+                "amp" => Some("&".to_string()),
+                "lt" => Some("<".to_string()),
+                "gt" => Some(">".to_string()),
+                "quot" => Some("\"".to_string()),
+                "apos" | "#39" | "#x27" => Some("'".to_string()),
+                "nbsp" | "#160" => Some(" ".to_string()),
+                "mdash" => Some("—".to_string()),
+                "ndash" => Some("–".to_string()),
+                other => {
+                    if let Some(hex) = other.strip_prefix("#x").or_else(|| other.strip_prefix("#X"))
+                    {
+                        u32::from_str_radix(hex, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .map(|c| c.to_string())
+                    } else if let Some(dec) = other.strip_prefix('#') {
+                        dec.parse::<u32>()
+                            .ok()
+                            .and_then(char::from_u32)
+                            .map(|c| c.to_string())
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(rep) = decoded {
+                out.push_str(&rep);
+                i += rel_semi + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn extract_html_attr(attrs: &str, name: &str) -> Option<String> {
+    let lower = attrs.to_ascii_lowercase();
+    let needle = format!("{name}=");
+    let pos = lower.find(&needle)?;
+    let rest = attrs[pos + needle.len()..].trim_start();
+    if let Some(after_q) = rest.strip_prefix('"') {
+        let end = after_q.find('"')?;
+        Some(decode_html_entities(&after_q[..end]))
+    } else if let Some(after_q) = rest.strip_prefix('\'') {
+        let end = after_q.find('\'')?;
+        Some(decode_html_entities(&after_q[..end]))
+    } else {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '>')
+            .unwrap_or(rest.len());
+        Some(decode_html_entities(&rest[..end]))
+    }
+}
+
+fn find_tag_end(s: &str, start: usize) -> Option<usize> {
+    let mut in_single = false;
+    let mut in_double = false;
+    for (rel, ch) in s[start..].char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '>' if !in_single && !in_double => return Some(start + rel),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_closing_tag(s: &str, after_open: usize, tag_name: &str) -> Option<(usize, usize)> {
+    let mut depth = 1usize;
+    let mut i = after_open;
+    while let Some(rel_lt) = s[i..].find('<') {
+        let lt = i + rel_lt;
+        let Some(gt) = find_tag_end(s, lt) else {
+            break;
+        };
+        let inside = s[lt + 1..gt].trim();
+        if let Some(rest) = inside.strip_prefix('/') {
+            let name = rest
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
+            if name.eq_ignore_ascii_case(tag_name) {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((lt, gt + 1));
+                }
+            }
+        } else if !inside.starts_with('!') && !inside.ends_with('/') {
+            let name = inside
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
+            if name.eq_ignore_ascii_case(tag_name) {
+                depth += 1;
+            }
+        }
+        i = gt + 1;
+    }
+    None
+}
+
+fn render_inline_html(fragment: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < fragment.len() {
+        let Some(rel_lt) = fragment[i..].find('<') else {
+            out.push_str(&decode_html_entities(&fragment[i..]));
+            break;
+        };
+        if rel_lt > 0 {
+            out.push_str(&decode_html_entities(&fragment[i..i + rel_lt]));
+        }
+        let lt = i + rel_lt;
+        let Some(gt) = find_tag_end(fragment, lt) else {
+            out.push_str(&decode_html_entities(&fragment[lt..]));
+            break;
+        };
+        let inside = fragment[lt + 1..gt].trim();
+        let after_open = gt + 1;
+
+        if inside.starts_with("!--") || inside.starts_with('!') {
+            i = after_open;
+            continue;
+        }
+        if inside.starts_with('/') {
+            i = after_open;
+            continue;
+        }
+        let mut split = inside.splitn(2, |c: char| c.is_whitespace() || c == '/');
+        let tag = split.next().unwrap_or("").to_ascii_lowercase();
+        let attrs = split.next().unwrap_or("");
+
+        match tag.as_str() {
+            "br" => {
+                out.push(' ');
+                i = after_open;
+            }
+            "a" => {
+                if let Some((close_s, close_e)) = find_closing_tag(fragment, after_open, "a") {
+                    let inner = render_inline_html(&fragment[after_open..close_s]);
+                    let label = collapse_ws(&inner);
+                    if let Some(href) = extract_html_attr(attrs, "href")
+                        && !href.trim().is_empty()
+                        && !href.trim().to_ascii_lowercase().starts_with("javascript:")
+                    {
+                        if label.is_empty() {
+                            out.push_str(&href);
+                        } else {
+                            out.push_str(&format!("[{label}]({href})"));
+                        }
+                    } else {
+                        out.push_str(&label);
+                    }
+                    i = close_e;
+                } else {
+                    i = after_open;
+                }
+            }
+            "strong" | "b" => {
+                if let Some((close_s, close_e)) = find_closing_tag(fragment, after_open, &tag) {
+                    let inner = collapse_ws(&render_inline_html(&fragment[after_open..close_s]));
+                    if !inner.is_empty() {
+                        out.push_str(&format!("**{inner}**"));
+                    }
+                    i = close_e;
+                } else {
+                    i = after_open;
+                }
+            }
+            "em" | "i" => {
+                if let Some((close_s, close_e)) = find_closing_tag(fragment, after_open, &tag) {
+                    let inner = collapse_ws(&render_inline_html(&fragment[after_open..close_s]));
+                    if !inner.is_empty() {
+                        out.push_str(&format!("*{inner}*"));
+                    }
+                    i = close_e;
+                } else {
+                    i = after_open;
+                }
+            }
+            "code" => {
+                if let Some((close_s, close_e)) = find_closing_tag(fragment, after_open, "code") {
+                    let inner = collapse_ws(&render_inline_html(&fragment[after_open..close_s]));
+                    if !inner.is_empty() {
+                        out.push_str(&format!("`{inner}`"));
+                    }
+                    i = close_e;
+                } else {
+                    i = after_open;
+                }
+            }
+            "del" | "s" | "strike" => {
+                if let Some((close_s, close_e)) = find_closing_tag(fragment, after_open, &tag) {
+                    let inner = collapse_ws(&render_inline_html(&fragment[after_open..close_s]));
+                    if !inner.is_empty() {
+                        out.push_str(&format!("~~{inner}~~"));
+                    }
+                    i = close_e;
+                } else {
+                    i = after_open;
+                }
+            }
+            "script" | "style" => {
+                if let Some((_, close_e)) = find_closing_tag(fragment, after_open, &tag) {
+                    i = close_e;
+                } else {
+                    i = after_open;
+                }
+            }
+            _ => {
+                i = after_open;
+            }
+        }
+    }
+    out
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn convert_html_table(table_inner: &str) -> Option<String> {
+    let mut rows: Vec<(bool, Vec<String>)> = Vec::new();
+    let mut i = 0usize;
+    while let Some(rel_lt) = table_inner[i..].find('<') {
+        let lt = i + rel_lt;
+        let Some(gt) = find_tag_end(table_inner, lt) else {
+            break;
+        };
+        let inside = table_inner[lt + 1..gt].trim();
+        let tag = inside
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        if tag.eq_ignore_ascii_case("tr")
+            && let Some((tr_close_s, tr_close_e)) = find_closing_tag(table_inner, gt + 1, "tr")
+        {
+            let tr_inner = &table_inner[gt + 1..tr_close_s];
+            let mut cells = Vec::new();
+            let mut is_header_row = false;
+            let mut j = 0usize;
+            while let Some(c_rel) = tr_inner[j..].find('<') {
+                let c_lt = j + c_rel;
+                let Some(c_gt) = find_tag_end(tr_inner, c_lt) else {
+                    break;
+                };
+                let c_inside = tr_inner[c_lt + 1..c_gt].trim();
+                let c_tag = c_inside
+                    .split(|c: char| c.is_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if (c_tag == "th" || c_tag == "td")
+                    && let Some((cs, ce)) = find_closing_tag(tr_inner, c_gt + 1, &c_tag)
+                {
+                    if c_tag == "th" {
+                        is_header_row = true;
+                    }
+                    let txt = collapse_ws(&render_inline_html(&tr_inner[c_gt + 1..cs]))
+                        .replace('|', "\\|");
+                    cells.push(txt);
+                    j = ce;
+                    continue;
+                }
+                j = c_gt + 1;
+            }
+            if !cells.is_empty() {
+                rows.push((is_header_row, cells));
+            }
+            i = tr_close_e;
+            continue;
+        }
+        i = gt + 1;
+    }
+
+    if rows.is_empty() {
+        return None;
+    }
+    let col_count = rows.iter().map(|(_, r)| r.len()).max().unwrap_or(1).max(1);
+    let mut raw = String::new();
+    let header_cells = &rows[0].1;
+    raw.push('|');
+    for c in 0..col_count {
+        let cell = header_cells.get(c).map(String::as_str).unwrap_or("");
+        raw.push_str(&format!(" {cell} |"));
+    }
+    raw.push('\n');
+    raw.push('|');
+    for _ in 0..col_count {
+        raw.push_str(" --- |");
+    }
+    raw.push('\n');
+    for (_, cells) in rows.iter().skip(1) {
+        raw.push('|');
+        for c in 0..col_count {
+            let cell = cells.get(c).map(String::as_str).unwrap_or("");
+            raw.push_str(&format!(" {cell} |"));
+        }
+        raw.push('\n');
+    }
+    Some(
+        crate::editor_tools::format_gfm_table_at_cursor(&raw, 0)
+            .map(|(f, _, _)| f)
+            .unwrap_or(raw),
+    )
+}
+
+/// Converts rich clipboard HTML containing tables (`<table>`) or hyperlinks (`<a href=...>`)
+/// into clean GFM Markdown. Returns `None` for plain text / code snippets so normal paste
+/// remains untouched.
+pub fn html_to_smart_markdown(raw_html: &str) -> Option<String> {
+    let frag = extract_cf_html_fragment(raw_html).trim();
+    if frag.is_empty() {
+        return None;
+    }
+    let lower = frag.to_ascii_lowercase();
+    // Only engage Smart Paste when HTML contains genuine structured tables or hyperlinks!
+    let has_table = lower.contains("<table");
+    let has_link = lower.contains("<a ") && lower.contains("href=");
+    if !has_table && !has_link {
+        return None;
+    }
+
+    let mut blocks: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    let mut inline_buf = String::new();
+
+    let flush_inline = |buf: &mut String, blocks: &mut Vec<String>| {
+        let cleaned = collapse_ws(&render_inline_html(buf));
+        if !cleaned.is_empty() {
+            blocks.push(cleaned);
+        }
+        buf.clear();
+    };
+
+    while i < frag.len() {
+        let Some(rel_lt) = frag[i..].find('<') else {
+            inline_buf.push_str(&frag[i..]);
+            break;
+        };
+        if rel_lt > 0 {
+            inline_buf.push_str(&frag[i..i + rel_lt]);
+        }
+        let lt = i + rel_lt;
+        let Some(gt) = find_tag_end(frag, lt) else {
+            inline_buf.push_str(&frag[lt..]);
+            break;
+        };
+        let inside = frag[lt + 1..gt].trim();
+        let after_open = gt + 1;
+        let tag = inside
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        match tag.as_str() {
+            "table" => {
+                flush_inline(&mut inline_buf, &mut blocks);
+                if let Some((cs, ce)) = find_closing_tag(frag, after_open, "table") {
+                    if let Some(md_table) = convert_html_table(&frag[after_open..cs]) {
+                        blocks.push(md_table.trim_end().to_string());
+                    }
+                    i = ce;
+                } else {
+                    i = after_open;
+                }
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                flush_inline(&mut inline_buf, &mut blocks);
+                let level = tag[1..].parse::<usize>().unwrap_or(1);
+                if let Some((cs, ce)) = find_closing_tag(frag, after_open, &tag) {
+                    let text = collapse_ws(&render_inline_html(&frag[after_open..cs]));
+                    if !text.is_empty() {
+                        blocks.push(format!("{} {text}", "#".repeat(level)));
+                    }
+                    i = ce;
+                } else {
+                    i = after_open;
+                }
+            }
+            "ul" | "ol" => {
+                flush_inline(&mut inline_buf, &mut blocks);
+                let ordered = tag == "ol";
+                if let Some((cs, ce)) = find_closing_tag(frag, after_open, &tag) {
+                    let list_inner = &frag[after_open..cs];
+                    let mut list_lines = Vec::new();
+                    let mut j = 0usize;
+                    let mut idx = 1usize;
+                    while let Some(li_rel) = list_inner[j..].find('<') {
+                        let li_lt = j + li_rel;
+                        let Some(li_gt) = find_tag_end(list_inner, li_lt) else {
+                            break;
+                        };
+                        let li_tag = list_inner[li_lt + 1..li_gt]
+                            .trim()
+                            .split(|c: char| c.is_whitespace() || c == '/')
+                            .next()
+                            .unwrap_or("");
+                        if li_tag.eq_ignore_ascii_case("li")
+                            && let Some((ls, le)) = find_closing_tag(list_inner, li_gt + 1, "li")
+                        {
+                            let txt = collapse_ws(&render_inline_html(&list_inner[li_gt + 1..ls]));
+                            if !txt.is_empty() {
+                                if ordered {
+                                    list_lines.push(format!("{idx}. {txt}"));
+                                    idx += 1;
+                                } else {
+                                    list_lines.push(format!("- {txt}"));
+                                }
+                            }
+                            j = le;
+                            continue;
+                        }
+                        j = li_gt + 1;
+                    }
+                    if !list_lines.is_empty() {
+                        blocks.push(list_lines.join("\n"));
+                    }
+                    i = ce;
+                } else {
+                    i = after_open;
+                }
+            }
+            "p" | "div" => {
+                if !inside.starts_with('/') {
+                    flush_inline(&mut inline_buf, &mut blocks);
+                }
+                i = after_open;
+            }
+            "script" | "style" => {
+                if let Some((_, ce)) = find_closing_tag(frag, after_open, &tag) {
+                    i = ce;
+                } else {
+                    i = after_open;
+                }
+            }
+            _ => {
+                inline_buf.push_str(&frag[lt..after_open]);
+                i = after_open;
+            }
+        }
+    }
+    flush_inline(&mut inline_buf, &mut blocks);
+
+    let result = blocks.join("\n\n");
+    if result.trim().is_empty() {
+        None
+    } else {
+        Some(result)
+    }
 }
 
 fn format_utc_compact(unix_secs: u64) -> String {
@@ -255,12 +851,34 @@ mod platform {
 
         Ok(None)
     }
+
+    pub fn read_html() -> Option<String> {
+        let html_name: Vec<u16> = "HTML Format\0".encode_utf16().collect();
+        let cf_html = unsafe { RegisterClipboardFormatW(html_name.as_ptr()) };
+        if cf_html == 0 || unsafe { IsClipboardFormatAvailable(cf_html) == 0 } {
+            return None;
+        }
+        if unsafe { OpenClipboard(null_mut()) } == 0 {
+            return None;
+        }
+        let _guard = ClipboardGuard;
+        let bytes = unsafe { read_global_bytes(cf_html) }?;
+        let trimmed = match bytes.iter().position(|&b| b == 0) {
+            Some(nul) => &bytes[..nul],
+            None => &bytes[..],
+        };
+        String::from_utf8(trimmed.to_vec()).ok()
+    }
 }
 
 #[cfg(not(windows))]
 mod platform {
     pub fn read_png() -> Result<Option<Vec<u8>>, String> {
         Ok(None)
+    }
+
+    pub fn read_html() -> Option<String> {
+        None
     }
 }
 
@@ -285,5 +903,29 @@ mod tests {
         let png = dib_bytes_to_png(&dib).expect("DIB should encode to PNG");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(png.len() > 40);
+    }
+
+    #[test]
+    fn converts_rich_html_tables_and_links_to_clean_gfm_and_skips_plain_text() {
+        let html_table = "\
+Version:0.9\r\n\
+StartHTML:00000000\r\n\
+<!--StartFragment-->\
+<table><thead><tr><th>Service</th><th>Docs</th></tr></thead>\
+<tbody><tr><td><strong>VMD</strong></td><td><a href=\"https://thomasrohde.github.io/vmd/\">Manual</a></td></tr>\
+<tr><td>OKF</td><td>Specs &amp; <code>v0.2</code></td></tr></tbody></table>\
+<!--EndFragment-->";
+        let md = html_to_smart_markdown(html_table).expect("should convert HTML table");
+        assert!(md.contains("| Service | Docs"));
+        assert!(md.contains("| **VMD** | [Manual](https://thomasrohde.github.io/vmd/) |"));
+        assert!(md.contains("| OKF     | Specs & `v0.2`"));
+
+        let html_links = "<p>Read <a href=\"https://example.com\">Example</a> &mdash; fast!</p>";
+        let md_links = html_to_smart_markdown(html_links).expect("should convert HTML link");
+        assert_eq!(md_links, "Read [Example](https://example.com) — fast!");
+
+        // Plain code/prose without tables or links returns None so regular paste is untouched
+        let plain = "<pre><code>fn main() {}</code></pre>";
+        assert_eq!(html_to_smart_markdown(plain), None);
     }
 }

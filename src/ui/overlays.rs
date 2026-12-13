@@ -383,6 +383,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 label: "Search across workspace / vault",
             },
             ShortcutRow {
+                keys: "Ctrl+Shift+H",
+                label: "Workspace Find & Replace (multi-file preview & selective apply)",
+            },
+            ShortcutRow {
                 keys: "Ctrl+Shift+N",
                 label: "Create new note in vault",
             },
@@ -422,6 +426,14 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             ShortcutRow {
                 keys: "Ctrl+Shift+V",
                 label: "Paste clipboard image as PNG",
+            },
+            ShortcutRow {
+                keys: "Ctrl+Shift+Alt+V",
+                label: "Smart paste rich HTML tables & links as GFM Markdown",
+            },
+            ShortcutRow {
+                keys: "Drag & Drop",
+                label: "Drop .md/folders to open or images to auto-save & embed",
             },
             ShortcutRow {
                 keys: "/ (Editor)",

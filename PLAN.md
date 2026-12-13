@@ -12,7 +12,7 @@
 | 5 | Side-by-Side Document Comparison (Dual-File Split Tabs) | `Done` | Multi-Document Workspace |
 | 6 | Smart Markdown Table Tools & Editor Slash Commands (`/`) | `Done` | Authoring Experience |
 | 7 | Live Embedded OKF/Vault Query Tables (Dataview-Lite) & Health Dashboard | `Done` | OKF & Vault PKM |
-| 8 | Workspace Find & Replace (`Ctrl+Shift+H`), Drag-and-Drop & Smart Paste | `Planned` | Vault Productivity |
+| 8 | Workspace Find & Replace (`Ctrl+Shift+H`), Drag-and-Drop & Smart Paste | `Done` | Vault Productivity |
 
 ---
 
@@ -111,8 +111,8 @@
 
 ## Feature 8: Workspace Find & Replace (`Ctrl+Shift+H`), Drag-and-Drop & Smart Paste
 
-**Status:** `Planned`
+**Status:** `Done`
 
-- [ ] Multi-file Find & Replace panel (`Ctrl+Shift+H`) backed by the unified `.gitignore`-aware walker with per-file/per-match preview and selective apply.
-- [ ] Native window drag-and-drop for opening `.md` files/folders and dropping images into the editor (auto-saved to configurable `assets/` folder).
-- [ ] Smart clipboard paste converting rich HTML tables and links into clean GFM Markdown.
+- [x] Multi-file Find & Replace panel (`Ctrl+Shift+H`) backed by the unified `.gitignore`-aware walker with per-file/per-match preview and selective apply.
+- [x] Native window drag-and-drop for opening `.md` files/folders and dropping images into the editor (auto-saved to configurable `assets/` folder).
+- [x] Smart clipboard paste converting rich HTML tables and links into clean GFM Markdown.

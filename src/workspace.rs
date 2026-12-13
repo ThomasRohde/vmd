@@ -1732,6 +1732,269 @@ pub fn build_context_pack(target: &Path, token_budget: usize) -> ContextPackRepo
     }
 }
 
+// ============================================================================
+// Multi-File Workspace Find & Replace (`Ctrl+Shift+H`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct ReplaceMatchItem {
+    #[allow(dead_code)]
+    pub file_rel: String,
+    pub abs_path: PathBuf,
+    pub line: usize,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub line_preview: String,
+    pub replaced_preview: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplaceFileGroup {
+    pub file_rel: String,
+    pub abs_path: PathBuf,
+    pub matches: Vec<ReplaceMatchItem>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceReplacePlan {
+    #[allow(dead_code)]
+    pub query: String,
+    pub replacement: String,
+    #[allow(dead_code)]
+    pub case_sensitive: bool,
+    #[allow(dead_code)]
+    pub whole_word: bool,
+    pub files: Vec<ReplaceFileGroup>,
+    pub total_matches: usize,
+    #[allow(dead_code)]
+    pub truncated: bool,
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_literal_matches_in_text(
+    text: &str,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let bytes = text.as_bytes();
+
+    if case_sensitive {
+        let mut start = 0usize;
+        while let Some(rel) = text[start..].find(query) {
+            let s = start + rel;
+            let e = s + query.len();
+            let boundary_ok = !whole_word
+                || ((s == 0 || !is_word_byte(bytes[s - 1]))
+                    && (e == bytes.len() || !is_word_byte(bytes[e])));
+            if boundary_ok {
+                ranges.push((s, e));
+            }
+            start = e.max(s + 1);
+            while start < text.len() && !text.is_char_boundary(start) {
+                start += 1;
+            }
+        }
+    } else if text.is_ascii() && query.is_ascii() {
+        let hay = text.to_ascii_lowercase();
+        let needle = query.to_ascii_lowercase();
+        let mut start = 0usize;
+        while let Some(rel) = hay[start..].find(&needle) {
+            let s = start + rel;
+            let e = s + needle.len();
+            let boundary_ok = !whole_word
+                || ((s == 0 || !is_word_byte(bytes[s - 1]))
+                    && (e == bytes.len() || !is_word_byte(bytes[e])));
+            if boundary_ok {
+                ranges.push((s, e));
+            }
+            start = e.max(s + 1);
+        }
+    } else {
+        let needle_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+        let char_indices: Vec<(usize, char)> = text.char_indices().collect();
+        let mut ci = 0usize;
+        while ci < char_indices.len() {
+            let mut matched_len = 0usize;
+            let mut ok = true;
+            let mut ni = 0usize;
+            let mut cur = ci;
+            while ni < needle_chars.len() {
+                if cur >= char_indices.len() {
+                    ok = false;
+                    break;
+                }
+                let lower: Vec<char> = char_indices[cur].1.to_lowercase().collect();
+                if ni + lower.len() > needle_chars.len()
+                    || lower[..] != needle_chars[ni..ni + lower.len()]
+                {
+                    ok = false;
+                    break;
+                }
+                ni += lower.len();
+                cur += 1;
+                matched_len += 1;
+            }
+            if ok && matched_len > 0 {
+                let s = char_indices[ci].0;
+                let e = if cur < char_indices.len() {
+                    char_indices[cur].0
+                } else {
+                    text.len()
+                };
+                let boundary_ok = !whole_word
+                    || ((s == 0 || !is_word_byte(bytes[s - 1]))
+                        && (e == bytes.len() || !is_word_byte(bytes[e])));
+                if boundary_ok {
+                    ranges.push((s, e));
+                    ci = cur;
+                    continue;
+                }
+            }
+            ci += 1;
+        }
+    }
+
+    ranges
+}
+
+/// Scans workspace Markdown files (using the unified `.gitignore`-aware walker) and builds a
+/// per-file / per-match preview plan ready for selective or bulk replacement.
+pub fn plan_workspace_replace(
+    target: &Path,
+    query: &str,
+    replacement: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    max_matches: usize,
+) -> WorkspaceReplacePlan {
+    if query.is_empty() {
+        return WorkspaceReplacePlan {
+            query: String::new(),
+            replacement: replacement.to_string(),
+            case_sensitive,
+            whole_word,
+            files: Vec::new(),
+            total_matches: 0,
+            truncated: false,
+        };
+    }
+
+    let files = collect_workspace_markdown_files(target);
+    let base = if target.is_dir() {
+        Some(target)
+    } else {
+        target.parent()
+    };
+
+    let mut groups = Vec::new();
+    let mut total_matches = 0usize;
+    let mut kept_matches = 0usize;
+    let mut truncated = false;
+
+    for file in &files {
+        let Ok(content) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let ranges = find_literal_matches_in_text(&content, query, case_sensitive, whole_word);
+        if ranges.is_empty() {
+            continue;
+        }
+        let rel = relative_display(file, base);
+        let abs = normalize_path(file);
+        let mut items = Vec::new();
+
+        for (s, e) in ranges {
+            total_matches += 1;
+            if kept_matches >= max_matches {
+                truncated = true;
+                continue;
+            }
+            kept_matches += 1;
+            let line = byte_offset_to_line(&content, s);
+            let line_start = content[..s].rfind('\n').map_or(0, |i| i + 1);
+            let line_end = content[e..].find('\n').map_or(content.len(), |i| e + i);
+            let raw_line = content[line_start..line_end].trim_end_matches('\r');
+            let rel_s = s.saturating_sub(line_start).min(raw_line.len());
+            let rel_e = e.saturating_sub(line_start).min(raw_line.len());
+            let mut replaced_line = String::with_capacity(raw_line.len() + replacement.len());
+            replaced_line.push_str(&raw_line[..rel_s]);
+            replaced_line.push_str(replacement);
+            replaced_line.push_str(&raw_line[rel_e..]);
+
+            items.push(ReplaceMatchItem {
+                file_rel: rel.clone(),
+                abs_path: abs.clone(),
+                line,
+                byte_start: s,
+                byte_end: e,
+                line_preview: raw_line.trim().to_string(),
+                replaced_preview: replaced_line.trim().to_string(),
+            });
+        }
+
+        if !items.is_empty() {
+            groups.push(ReplaceFileGroup {
+                file_rel: rel,
+                abs_path: abs,
+                matches: items,
+            });
+        }
+    }
+
+    WorkspaceReplacePlan {
+        query: query.to_string(),
+        replacement: replacement.to_string(),
+        case_sensitive,
+        whole_word,
+        files: groups,
+        total_matches,
+        truncated,
+    }
+}
+
+/// Applies selected byte ranges inside `abs_path` in reverse order, preserving UTF-8 BOM,
+/// CRLF/LF line endings, and all untouched bytes verbatim.
+pub fn apply_workspace_replace_matches(
+    abs_path: &Path,
+    byte_ranges: &[(usize, usize)],
+    replacement: &str,
+) -> Result<usize, String> {
+    if byte_ranges.is_empty() {
+        return Ok(0);
+    }
+    let mut content =
+        std::fs::read_to_string(abs_path).map_err(|e| format!("Failed to read file: {e}"))?;
+    let mut sorted = byte_ranges.to_vec();
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut applied = 0usize;
+    let mut last_start = usize::MAX;
+    for (s, e) in sorted {
+        if s > e || e > content.len() || e > last_start {
+            continue;
+        }
+        if !content.is_char_boundary(s) || !content.is_char_boundary(e) {
+            continue;
+        }
+        content.replace_range(s..e, replacement);
+        last_start = s;
+        applied += 1;
+    }
+
+    if applied > 0 {
+        std::fs::write(abs_path, content).map_err(|e| format!("Failed to write file: {e}"))?;
+    }
+    Ok(applied)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1763,6 +2026,41 @@ mod tests {
         assert!(!deleted.contains("## Architecture"));
         assert!(deleted.contains("# Title"));
         assert!(deleted.contains("## Roadmap"));
+    }
+
+    #[test]
+    fn workspace_find_and_replace_supports_selective_apply_preserving_bom_and_crlf() {
+        let dir = std::env::temp_dir().join(format!(
+            "vmd_ws_replace_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let f1 = dir.join("a.md");
+        let f2 = dir.join("b.md");
+        std::fs::write(&f1, "\u{feff}# Alpha\r\nfoo bar foo_extra FOO\r\n").unwrap();
+        std::fs::write(&f2, "Keep foo here.\n").unwrap();
+
+        let plan = plan_workspace_replace(&dir, "foo", "baz", false, true, 100);
+        assert_eq!(plan.total_matches, 3);
+        assert_eq!(plan.files.len(), 2);
+
+        let a_group = plan.files.iter().find(|g| g.file_rel == "a.md").unwrap();
+        assert_eq!(a_group.matches.len(), 2);
+        let first = &a_group.matches[0];
+        let count = apply_workspace_replace_matches(
+            &a_group.abs_path,
+            &[(first.byte_start, first.byte_end)],
+            "baz",
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+
+        let updated = std::fs::read_to_string(&f1).unwrap();
+        assert_eq!(updated, "\u{feff}# Alpha\r\nbaz bar foo_extra FOO\r\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

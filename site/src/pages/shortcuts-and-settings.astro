@@ -40,6 +40,7 @@ const shortcuts = [
   { keys: 'Ctrl+Alt+C', action: 'Copy document as Rich HTML (CF_HTML) for Word, Outlook, Confluence & Notion', category: 'Export' },
   { keys: 'Ctrl+F / F3 / Shift+F3', action: 'Find inside active document and jump Next / Previous match', category: 'Search' },
   { keys: 'Ctrl+Shift+F', action: 'Search across workspace Markdown with heading breadcrumbs', category: 'Search' },
+  { keys: 'Ctrl+Shift+H', action: 'Workspace Find & Replace across .gitignore-aware Markdown files with per-match preview', category: 'Search' },
   { keys: 'Ctrl+Alt+D', action: 'Toggle Rich Markdown Git Diff Mode (compare vs HEAD, commits, or Live Agent Baseline)', category: 'Git & Sidecar' },
   { keys: 'Ctrl+Shift+L', action: 'Toggle Follow Agent auto-scroll mode', category: 'Git & Sidecar' },
   { keys: 'Ctrl+Shift+A', action: 'Toggle Pin Always-on-Top window state', category: 'Git & Sidecar' },
@@ -59,7 +60,9 @@ const shortcuts = [
   { keys: 'Ctrl+B / Ctrl+I', action: 'Wrap or unwrap bold (**text**) or italic (*text*) in editor', category: 'Editor' },
   { keys: 'Ctrl+K / Ctrl+Shift+K', action: 'Insert Markdown link or wrap inline code (`code`) in editor', category: 'Editor' },
   { keys: 'Ctrl+Shift+X', action: 'Toggle task checkbox (- [ ] / - [x]) on cursor line', category: 'Editor' },
-  { keys: 'Ctrl+V / Ctrl+Shift+V', action: 'Paste Windows clipboard PNG/DIB screenshot into assets/ and insert image link', category: 'Editor' },
+  { keys: 'Ctrl+V / Ctrl+Shift+V', action: 'Smart-paste rich HTML tables/links as GFM Markdown, or paste Windows clipboard PNG/DIB screenshot into assets/', category: 'Editor' },
+  { keys: 'Ctrl+Shift+Alt+V', action: 'Force Smart Paste of clipboard HTML tables & links as clean GFM Markdown', category: 'Editor' },
+  { keys: 'Drag & Drop onto Window', action: 'Open dropped .md files/folders or auto-save & embed dropped images into configurable assets/ folder', category: 'Workspace' },
 ];
 ---
 
@@ -179,7 +182,7 @@ const shortcuts = [
         </tr>
         <tr>
           <td><strong>Editor Ergonomics</strong></td>
-          <td>Word wrap, line numbers, visible whitespace, bidirectional block-accurate split scrolling, Double-Click-to-Edit in View mode, Obsidian embed syntax for pasted clipboard images, Daily Notes folder, Templates folder.</td>
+          <td>Word wrap, line numbers, visible whitespace, bidirectional block-accurate split scrolling, Double-Click-to-Edit in View mode, Smart Paste HTML tables/links as GFM, configurable image <code>assets/</code> folder, Obsidian embed syntax for pasted/dropped images, Daily Notes folder, Templates folder.</td>
         </tr>
         <tr>
           <td><strong>Spell &amp; Grammar Checking</strong></td>

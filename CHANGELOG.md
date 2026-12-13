@@ -22,6 +22,19 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.10.0] - 2026-12-13
+
+### Added
+
+- **Multi-File Workspace Find & Replace (`Ctrl+Shift+H`, `src/workspace.rs`, `src/ui/sidebar.rs`, `src/app.rs`)**:
+  - `.gitignore`-aware multi-file Find & Replace panel integrated into the Search sidebar with Match Case (`Aa`), Whole Word (`ab`), grouped per-file cards, per-match `-` / `+` line diff previews, match exclusion (`×`), and selective single-match, per-file, or **Replace All** apply preserving UTF-8 BOM and CRLF/LF while reloading open tabs automatically.
+- **Native Window Drag-and-Drop (`src/app.rs`, `src/clipboard_img.rs`, `src/state/settings.rs`, `src/ui/settings.rs`)**:
+  - Drag folders onto VMD to open workspaces, drag `.md` / text files to open tabs, or drag images (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`, `.bmp`) to copy them into the configurable `editor.assetsFolder` (`assets`, `images`, or `attachments`) with deduplication and insert portable Markdown or Obsidian `![[...]]` embeds.
+- **Smart Clipboard Paste (`Ctrl+V` / `Ctrl+Shift+Alt+V`, `src/clipboard_img.rs`, `src/app.rs`)**:
+  - Zero-extra-crate Win32 `CF_HTML` reader and pure-Rust HTML-to-GFM converter turning rich clipboard HTML tables, hyperlinks, headings, lists, entities, and inline formatting into clean aligned GFM Markdown (toggleable via `editor.smartPasteHtml`) while passing plain text/code verbatim, plus updated GitHub Pages documentation completing all 8 roadmap milestones in `PLAN.md`.
+
+---
+
 ## [1.9.0] - 2026-12-13
 
 ### Added

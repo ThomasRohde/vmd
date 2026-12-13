@@ -39,6 +39,8 @@ pub enum PaletteActionKind {
     FormatTable,
     InsertTable,
     ToggleHealthDashboard,
+    OpenWorkspaceReplace,
+    SmartPasteHtml,
     ToggleWritingSquigglies,
     ToggleWritingPopover,
     ToggleSpellCheck,
@@ -725,6 +727,26 @@ fn build_command_items(app: &VmdApp, query: &str) -> Vec<PaletteItem> {
             ),
             shortcut: Some("Ctrl+Alt+H"),
             action: PaletteActionKind::ToggleHealthDashboard,
+        },
+        PaletteItem {
+            icon: IconName::Search,
+            title: "Search: Workspace Find & Replace".to_string(),
+            detail: Some(
+                "Multi-file .gitignore-aware find & replace with per-file and per-match preview"
+                    .to_string(),
+            ),
+            shortcut: Some("Ctrl+Shift+H"),
+            action: PaletteActionKind::OpenWorkspaceReplace,
+        },
+        PaletteItem {
+            icon: IconName::Copy,
+            title: "Edit: Smart Paste HTML Table / Links as Markdown".to_string(),
+            detail: Some(
+                "Convert rich clipboard HTML tables and hyperlinks into clean GFM Markdown"
+                    .to_string(),
+            ),
+            shortcut: Some("Ctrl+Shift+Alt+V"),
+            action: PaletteActionKind::SmartPasteHtml,
         },
         PaletteItem {
             icon: IconName::ChevronLeft,
