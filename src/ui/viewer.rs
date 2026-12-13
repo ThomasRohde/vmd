@@ -3170,7 +3170,7 @@ fn render_table(
                         .gap(px(6.))
                         .text_size(px(10.))
                         .text_color(palette.fg_muted)
-                        .child(Icon::empty().path("icons/table-2.svg").size(px(11.)))
+                        .child(crate::ui::table_editor::icon_table().size(px(11.)))
                         .child(format!(
                             "{} row{} · {} col{}",
                             table.rows.len(),
@@ -3236,7 +3236,7 @@ fn render_table(
                                         cx,
                                     );
                                 }))
-                                .child(Icon::empty().path("icons/pencil.svg").size(px(10.)))
+                                .child(crate::ui::table_editor::icon_pencil().size(px(10.)))
                                 .child("Edit"),
                         )
                         .child(

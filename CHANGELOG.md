@@ -22,6 +22,16 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.11.2] - 2026-12-13
+
+### Fixed
+
+- **Embedded Inline SVG Table Icons (`src/ui/table_editor.rs`, `src/ui/tabs.rs`, `src/ui/viewer.rs`)**:
+  - Replaced unbundled `Icon::empty().path("icons/...")` lookups (which rendered blank when outside `gpui_kit::assets::Assets`'s default icon subset) with embedded 24×24 Lucide SVG bytes (`Icon::default().data(...)`) across Duplicate Row, Align Left/Center/Right, Sort Asc/Desc, Auto-Format, Table Badge, Discard `×`, Tab Bar Insert Table (`grid-2x2-plus`), and View-mode `Edit` (`pencil`).
+  - Added unit test `ui::table_editor::tests::all_table_icons_are_valid_inline_current_color_svgs` validating all 21 embedded SVGs.
+
+---
+
 ## [1.11.1] - 2026-12-13
 
 ### Improved

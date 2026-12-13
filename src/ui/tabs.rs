@@ -345,7 +345,7 @@ pub fn render_tab_bar(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_table_picker(cx);
                                 }))
-                                .child(Icon::empty().path("icons/grid-2x2-plus.svg").size(px(13.)))
+                                .child(crate::ui::table_editor::icon_grid_plus().size(px(13.)))
                                 .child("Table"),
                         )
                         .when(active_has_path, |el| {

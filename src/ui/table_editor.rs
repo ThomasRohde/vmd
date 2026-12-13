@@ -4,7 +4,7 @@
 //! 3. Visual Inline Spreadsheet-Style Table Editor in View mode
 
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -50,6 +50,54 @@ const SVG_COL_MOVE_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" wi
 /// Column bar on top with `×` below (Delete Column).
 const SVG_COL_DELETE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="3" width="8" height="10" rx="1.5"/><path d="m9 16 6 5"/><path d="m15 16-6 5"/></svg>"#;
 
+/// Lucide `copy-plus` (Duplicate Row).
+const SVG_ROW_DUPLICATE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="15" x2="15" y1="12" y2="18"/><line x1="12" x2="18" y1="15" y2="15"/><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>"#;
+
+/// Lucide `text-align-start` (Align Column Left).
+const SVG_ALIGN_LEFT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 5H3"/><path d="M15 12H3"/><path d="M17 19H3"/></svg>"#;
+
+/// Lucide `text-align-center` (Align Column Center).
+const SVG_ALIGN_CENTER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 5H3"/><path d="M17 12H7"/><path d="M19 19H5"/></svg>"#;
+
+/// Lucide `text-align-end` (Align Column Right).
+const SVG_ALIGN_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 5H3"/><path d="M21 12H9"/><path d="M21 19H7"/></svg>"#;
+
+/// Lucide `arrow-up-narrow-wide` (Sort Ascending).
+const SVG_SORT_ASC: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/><path d="M11 12h4"/><path d="M11 16h7"/><path d="M11 20h10"/></svg>"#;
+
+/// Lucide `arrow-down-wide-narrow` (Sort Descending).
+const SVG_SORT_DESC: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 16 4 4 4-4"/><path d="M7 20V4"/><path d="M11 4h10"/><path d="M11 8h7"/><path d="M11 12h4"/></svg>"#;
+
+/// Lucide `wand-sparkles` (Auto-Format & Align Table).
+const SVG_FORMAT_TABLE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/></svg>"#;
+
+/// Lucide `table-2` (Table badge & picker header).
+const SVG_TABLE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h18"/><path d="M9 3v18"/><rect x="3" y="3" width="18" height="18" rx="2"/></svg>"#;
+
+/// Lucide `grid-2x2-plus` (Insert Table button in Tab Bar).
+const SVG_GRID_PLUS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v17a1 1 0 0 1-1 1H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v6a1 1 0 0 1-1 1H3"/><path d="M16 19h6"/><path d="M19 22v-6"/></svg>"#;
+
+/// Lucide `pencil` (Edit Table button in View Mode).
+const SVG_PENCIL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>"#;
+
+/// Lucide `x` (Discard / Cancel edits).
+const SVG_CLOSE_X: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#;
+
+/// Reusable inline-SVG Lucide `table-2` icon (guaranteed bundled, never blank).
+pub fn icon_table() -> Icon {
+    Icon::default().data(SVG_TABLE)
+}
+
+/// Reusable inline-SVG Lucide `grid-2x2-plus` icon for the Tab Bar Insert Table button.
+pub fn icon_grid_plus() -> Icon {
+    Icon::default().data(SVG_GRID_PLUS)
+}
+
+/// Reusable inline-SVG Lucide `pencil` icon for the View-mode table Edit button.
+pub fn icon_pencil() -> Icon {
+    Icon::default().data(SVG_PENCIL)
+}
+
 #[derive(Clone, Copy)]
 enum TableIcon {
     RowInsertAbove,
@@ -72,26 +120,30 @@ enum TableIcon {
 }
 
 impl TableIcon {
-    fn into_icon(self) -> Icon {
+    fn svg_bytes(self) -> &'static [u8] {
         match self {
-            Self::RowInsertAbove => Icon::default().data(SVG_ROW_INSERT_ABOVE),
-            Self::RowInsertBelow => Icon::default().data(SVG_ROW_INSERT_BELOW),
-            Self::RowMoveUp => Icon::default().data(SVG_ROW_MOVE_UP),
-            Self::RowMoveDown => Icon::default().data(SVG_ROW_MOVE_DOWN),
-            Self::RowDuplicate => Icon::empty().path("icons/copy-plus.svg"),
-            Self::RowDelete => Icon::default().data(SVG_ROW_DELETE),
-            Self::ColInsertLeft => Icon::default().data(SVG_COL_INSERT_LEFT),
-            Self::ColInsertRight => Icon::default().data(SVG_COL_INSERT_RIGHT),
-            Self::ColMoveLeft => Icon::default().data(SVG_COL_MOVE_LEFT),
-            Self::ColMoveRight => Icon::default().data(SVG_COL_MOVE_RIGHT),
-            Self::ColDelete => Icon::default().data(SVG_COL_DELETE),
-            Self::AlignLeft => Icon::empty().path("icons/text-align-start.svg"),
-            Self::AlignCenter => Icon::empty().path("icons/text-align-center.svg"),
-            Self::AlignRight => Icon::empty().path("icons/text-align-end.svg"),
-            Self::SortAsc => Icon::empty().path("icons/arrow-up-narrow-wide.svg"),
-            Self::SortDesc => Icon::empty().path("icons/arrow-down-wide-narrow.svg"),
-            Self::FormatTable => Icon::empty().path("icons/wand-sparkles.svg"),
+            Self::RowInsertAbove => SVG_ROW_INSERT_ABOVE,
+            Self::RowInsertBelow => SVG_ROW_INSERT_BELOW,
+            Self::RowMoveUp => SVG_ROW_MOVE_UP,
+            Self::RowMoveDown => SVG_ROW_MOVE_DOWN,
+            Self::RowDuplicate => SVG_ROW_DUPLICATE,
+            Self::RowDelete => SVG_ROW_DELETE,
+            Self::ColInsertLeft => SVG_COL_INSERT_LEFT,
+            Self::ColInsertRight => SVG_COL_INSERT_RIGHT,
+            Self::ColMoveLeft => SVG_COL_MOVE_LEFT,
+            Self::ColMoveRight => SVG_COL_MOVE_RIGHT,
+            Self::ColDelete => SVG_COL_DELETE,
+            Self::AlignLeft => SVG_ALIGN_LEFT,
+            Self::AlignCenter => SVG_ALIGN_CENTER,
+            Self::AlignRight => SVG_ALIGN_RIGHT,
+            Self::SortAsc => SVG_SORT_ASC,
+            Self::SortDesc => SVG_SORT_DESC,
+            Self::FormatTable => SVG_FORMAT_TABLE,
         }
+    }
+
+    fn into_icon(self) -> Icon {
+        Icon::default().data(self.svg_bytes())
     }
 }
 
@@ -243,8 +295,7 @@ pub fn render_table_grid_picker_modal(
                                 .items_center()
                                 .gap(px(7.))
                                 .child(
-                                    Icon::empty()
-                                        .path("icons/table-2.svg")
+                                    icon_table()
                                         .size(px(14.))
                                         .text_color(palette.accent),
                                 )
@@ -435,7 +486,7 @@ pub fn render_contextual_table_toolbar(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.accent)
                         .tooltip(tip(coord_tip))
-                        .child(Icon::empty().path("icons/table-2.svg").size(px(12.)))
+                        .child(icon_table().size(px(12.)))
                         .child(coord_short),
                 )
                 // Rows pill group
@@ -867,7 +918,7 @@ pub fn render_inline_visual_table_editor(
                                 .gap(px(4.))
                                 .text_size(px(10.))
                                 .font_weight(FontWeight::BOLD)
-                                .child(Icon::empty().path("icons/table-2.svg").size(px(12.)))
+                                .child(icon_table().size(px(12.)))
                                 .child(format!("{col_count}×{total_rows}")),
                         )
                         // Rows icon group
@@ -1055,7 +1106,7 @@ pub fn render_inline_visual_table_editor(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.cancel_inline_table_editor(cx);
                                 }))
-                                .child(Icon::empty().path("icons/x.svg").size(px(13.))),
+                                .child(Icon::default().data(SVG_CLOSE_X).size(px(13.))),
                         )
                         .child(
                             div()
@@ -1076,7 +1127,7 @@ pub fn render_inline_visual_table_editor(
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.commit_inline_table_editor(window, cx);
                                 }))
-                                .child(Icon::empty().path("icons/check.svg").size(px(13.)))
+                                .child(Icon::new(IconName::Check).size(px(13.)))
                                 .child("Done"),
                         ),
                 ),
@@ -1107,7 +1158,7 @@ pub fn render_inline_visual_table_editor(
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.inline_table_append_col(window, cx);
                         }))
-                        .child(Icon::empty().path("icons/plus.svg").size(px(13.))),
+                        .child(Icon::new(IconName::Plus).size(px(13.))),
                 ),
         )
         // Body rows
@@ -1139,7 +1190,7 @@ pub fn render_inline_visual_table_editor(
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.inline_table_append_row(window, cx);
                         }))
-                        .child(Icon::empty().path("icons/plus.svg").size(px(12.)))
+                        .child(Icon::new(IconName::Plus).size(px(12.)))
                         .child("Add row"),
                 )
                 .child(
@@ -1149,4 +1200,43 @@ pub fn render_inline_visual_table_editor(
                         .child("Tab next · Shift+Tab prev · Enter next row · Esc save"),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SVG_CLOSE_X, SVG_GRID_PLUS, SVG_PENCIL, SVG_TABLE, TableIcon};
+
+    #[test]
+    fn all_table_icons_are_valid_inline_current_color_svgs() {
+        let all_svgs: &[&[u8]] = &[
+            TableIcon::RowInsertAbove.svg_bytes(),
+            TableIcon::RowInsertBelow.svg_bytes(),
+            TableIcon::RowMoveUp.svg_bytes(),
+            TableIcon::RowMoveDown.svg_bytes(),
+            TableIcon::RowDuplicate.svg_bytes(),
+            TableIcon::RowDelete.svg_bytes(),
+            TableIcon::ColInsertLeft.svg_bytes(),
+            TableIcon::ColInsertRight.svg_bytes(),
+            TableIcon::ColMoveLeft.svg_bytes(),
+            TableIcon::ColMoveRight.svg_bytes(),
+            TableIcon::ColDelete.svg_bytes(),
+            TableIcon::AlignLeft.svg_bytes(),
+            TableIcon::AlignCenter.svg_bytes(),
+            TableIcon::AlignRight.svg_bytes(),
+            TableIcon::SortAsc.svg_bytes(),
+            TableIcon::SortDesc.svg_bytes(),
+            TableIcon::FormatTable.svg_bytes(),
+            SVG_TABLE,
+            SVG_GRID_PLUS,
+            SVG_PENCIL,
+            SVG_CLOSE_X,
+        ];
+        for bytes in all_svgs {
+            let s = std::str::from_utf8(bytes).expect("valid utf-8 svg");
+            assert!(s.starts_with("<svg "), "missing <svg root: {s}");
+            assert!(s.contains(r#"viewBox="0 0 24 24""#), "missing 24x24 viewBox: {s}");
+            assert!(s.contains(r#"stroke="currentColor""#), "missing currentColor stroke: {s}");
+            assert!(s.ends_with("</svg>"), "missing closing </svg>: {s}");
+        }
+    }
 }
