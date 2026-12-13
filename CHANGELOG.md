@@ -22,6 +22,18 @@ VMD follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)** with Git tags prefixed
 
 ---
 
+## [1.12.0] - 2026-12-13
+
+### Added
+
+- **Table Cell Merge & Un-merge / Split (`src/ui/table_editor.rs`, `src/editor_tools.rs`, `src/markdown/ast.rs`, `src/markdown/parser.rs`, `src/ui/viewer.rs`, `src/export.rs`, `src/app.rs`)**:
+  - **Multi-Cell Selection & Merge/Split Controls**: In the visual inline table editor, drag across cells or `Shift+Click` to select a rectangular region and click **Merge Cells** (`colspan`, `rowspan`, or both — joining non-empty text cleanly) or **Un-merge / Split** to restore individual cells, with span-aware `Tab` / `Enter` navigation and row/column mutations.
+  - **Lossless GFM ↔ Portable HTML `<table>` Round-Trip**: Committing a table with merged cells automatically serializes clean, indented portable HTML `<table>` (`<thead>`/`<tbody>`, `colspan`, `rowspan`, `align`) with full `Ctrl+Z` / `Ctrl+Y` undo; un-merging all cells converts cleanly back to aligned GFM pipe Markdown.
+  - **Native GPUI CSS Grid Rendering & Export**: Standalone HTML `<table>` blocks parse directly into VMD's native `Table` AST (`CellSpan`), render seamlessly with GPUI CSS Grid in View/Split modes and the visual editor, and preserve `colspan` / `rowspan` in Standalone HTML and Rich Clipboard exports.
+  - Updated GitHub Pages documentation (`site/src/pages/editor-and-pkm.astro`).
+
+---
+
 ## [1.11.2] - 2026-12-13
 
 ### Fixed

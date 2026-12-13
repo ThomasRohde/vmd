@@ -83,6 +83,12 @@ const SVG_PENCIL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24"
 /// Lucide `x` (Discard / Cancel edits).
 const SVG_CLOSE_X: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#;
 
+/// Lucide `table-cells-merge` (Merge Selected Cells).
+const SVG_MERGE_CELLS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21v-6"/><path d="M12 9V3"/><path d="M3 15h18"/><path d="M3 9h18"/><rect width="18" height="18" x="3" y="3" rx="2"/></svg>"#;
+
+/// Lucide `table-cells-split` (Un-merge / Split Cell).
+const SVG_SPLIT_CELLS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V9"/><path d="M3 15h18"/><path d="M3 9h18"/><rect width="18" height="18" x="3" y="3" rx="2"/></svg>"#;
+
 /// Reusable inline-SVG Lucide `table-2` icon (guaranteed bundled, never blank).
 pub fn icon_table() -> Icon {
     Icon::default().data(SVG_TABLE)
@@ -117,6 +123,8 @@ enum TableIcon {
     SortAsc,
     SortDesc,
     FormatTable,
+    MergeCells,
+    SplitCells,
 }
 
 impl TableIcon {
@@ -139,6 +147,8 @@ impl TableIcon {
             Self::SortAsc => SVG_SORT_ASC,
             Self::SortDesc => SVG_SORT_DESC,
             Self::FormatTable => SVG_FORMAT_TABLE,
+            Self::MergeCells => SVG_MERGE_CELLS,
+            Self::SplitCells => SVG_SPLIT_CELLS,
         }
     }
 
@@ -692,6 +702,21 @@ pub fn render_inline_visual_table_editor(
     let rows = state.rows.clone();
     let alignments = state.alignments.clone();
     let cell_input = state.cell_input.clone();
+    let merge_rect = state.selected_merge_rect();
+    let vis_sel = state.visual_selection_bounds();
+    let multi_selecting = vis_sel.is_some();
+    let can_merge = merge_rect.is_some();
+    let can_unmerge = state.can_unmerge_active();
+    let has_merged = state.has_merged_cells();
+
+    let cell_in_sel = |r: usize, c: usize, rs: usize, cs: usize| -> bool {
+        let Some((sr1, sc1, sr2, sc2)) = merge_rect.or(vis_sel) else {
+            return false;
+        };
+        let er = r + rs - 1;
+        let ec = c + cs - 1;
+        r <= sr2 && er >= sr1 && c <= sc2 && ec >= sc1
+    };
 
     let ctrl_btn = |id: &'static str,
                     icon: TableIcon,
@@ -736,37 +761,79 @@ pub fn render_inline_visual_table_editor(
             .child(icon.into_icon().size(px(13.)))
     };
 
-    let mut header_cells = Vec::with_capacity(col_count);
+    let total_rows = rows.len() + 1;
+    let total_body_rows = rows.len();
+    let mut grid_cells: Vec<AnyElement> = Vec::with_capacity(total_rows * col_count);
+
+    // Header row (grid row 0 -> CSS row_start 1..2)
     for (c, text) in headers.into_iter().enumerate() {
-        let is_active = active_r == 0 && active_c == c;
+        if state.is_covered_non_anchor(0, c) {
+            continue;
+        }
+        let cs = state
+            .span_at(0, c)
+            .map_or(1, |s| s.colspan)
+            .min(col_count - c);
+        let is_active = !multi_selecting && active_r == 0 && active_c == c;
+        let is_selected = cell_in_sel(0, c, 1, cs);
         let align = alignments.get(c).copied().unwrap_or(ColumnAlign::None);
-        let cell_div = div()
+
+        let base = div()
             .id(("vtbl-hdr", c))
-            .flex_1()
+            .col_start((c + 1) as i16)
+            .col_end((c + 1 + cs) as i16)
+            .row_start(1)
+            .row_end(2)
             .min_w_0()
             .min_h(px(32.))
             .px(px(8.))
             .py(px(4.))
+            .bg(if is_active {
+                palette.editor_bg
+            } else if is_selected {
+                palette.accent_soft
+            } else {
+                palette.table_header_bg
+            })
+            .border_b_1()
+            .border_color(if is_selected {
+                palette.accent
+            } else {
+                palette.border
+            })
             .border_r_1()
-            .border_color(palette.border_subtle)
             .flex()
             .items_center()
             .when(align == ColumnAlign::Center, |d| d.justify_center())
-            .when(align == ColumnAlign::Right, |d| d.justify_end());
+            .when(align == ColumnAlign::Right, |d| d.justify_end())
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    this.inline_table_cell_hover_drag(0, c, cx);
+                }
+            }));
+
         let el = if is_active {
-            cell_div
-                .px(px(6.))
-                .bg(palette.editor_bg)
+            base.px(px(6.))
                 .border_2()
                 .border_color(palette.accent)
                 .child(Input::new(&cell_input).xsmall().appearance(false).w_full())
+                .into_any_element()
         } else {
-            cell_div
-                .cursor_text()
-                .hover(|s| s.bg(palette.hover_bg))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.inline_table_select_cell(0, c, window, cx);
-                }))
+            base.cursor_text()
+                .hover(|s| {
+                    if is_selected {
+                        s.bg(palette.accent_soft)
+                    } else {
+                        s.bg(palette.hover_bg)
+                    }
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.inline_table_cell_mouse_down(0, c, ev.modifiers.shift, window, cx);
+                    }),
+                )
                 .child(
                     div()
                         .text_xs()
@@ -783,47 +850,94 @@ pub fn render_inline_visual_table_editor(
                             text
                         }),
                 )
+                .into_any_element()
         };
-        header_cells.push(el);
+        grid_cells.push(el);
     }
 
-    let total_rows = rows.len() + 1;
-    let mut body_row_els = Vec::with_capacity(rows.len());
+    // Body rows (grid row 1..=total_body_rows -> CSS row_start 2..)
     for (ri, row) in rows.into_iter().enumerate() {
         let grid_r = ri + 1;
-        let striped = ri % 2 == 1;
-        let mut row_cells = Vec::with_capacity(col_count);
         for c in 0..col_count {
-            let is_active = active_r == grid_r && active_c == c;
+            if state.is_covered_non_anchor(grid_r, c) {
+                continue;
+            }
+            let (rs, cs) = state.span_at(grid_r, c).map_or((1, 1), |s| {
+                (
+                    s.rowspan.min(total_body_rows - ri),
+                    s.colspan.min(col_count - c),
+                )
+            });
+            let is_active = !multi_selecting && active_r == grid_r && active_c == c;
+            let is_selected = cell_in_sel(grid_r, c, rs, cs);
+            let striped = rs == 1 && ri % 2 == 1;
             let text = row.get(c).cloned().unwrap_or_default();
             let align = alignments.get(c).copied().unwrap_or(ColumnAlign::None);
-            let cell_div = div()
+
+            let base = div()
                 .id(("vtbl-cell", grid_r * 64 + c))
-                .flex_1()
+                .col_start((c + 1) as i16)
+                .col_end((c + 1 + cs) as i16)
+                .row_start((grid_r + 1) as i16)
+                .row_end((grid_r + 1 + rs) as i16)
                 .min_w_0()
                 .min_h(px(30.))
                 .px(px(8.))
                 .py(px(4.))
+                .bg(if is_active {
+                    palette.editor_bg
+                } else if is_selected {
+                    palette.accent_soft
+                } else if striped {
+                    palette.table_stripe_bg
+                } else {
+                    palette.editor_bg
+                })
                 .border_r_1()
-                .border_color(palette.border_subtle)
+                .border_b_1()
+                .border_color(if is_selected {
+                    palette.accent
+                } else {
+                    palette.border_subtle
+                })
                 .flex()
                 .items_center()
                 .when(align == ColumnAlign::Center, |d| d.justify_center())
-                .when(align == ColumnAlign::Right, |d| d.justify_end());
+                .when(align == ColumnAlign::Right, |d| d.justify_end())
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.inline_table_cell_hover_drag(grid_r, c, cx);
+                    }
+                }));
+
             let el = if is_active {
-                cell_div
-                    .px(px(6.))
-                    .bg(palette.editor_bg)
+                base.px(px(6.))
                     .border_2()
                     .border_color(palette.accent)
                     .child(Input::new(&cell_input).xsmall().appearance(false).w_full())
+                    .into_any_element()
             } else {
-                cell_div
-                    .cursor_text()
-                    .hover(|s| s.bg(palette.hover_bg))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.inline_table_select_cell(grid_r, c, window, cx);
-                    }))
+                base.cursor_text()
+                    .hover(|s| {
+                        if is_selected {
+                            s.bg(palette.accent_soft)
+                        } else {
+                            s.bg(palette.hover_bg)
+                        }
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.inline_table_cell_mouse_down(
+                                grid_r,
+                                c,
+                                ev.modifiers.shift,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -839,21 +953,19 @@ pub fn render_inline_visual_table_editor(
                                 text
                             }),
                     )
+                    .into_any_element()
             };
-            row_cells.push(el);
+            grid_cells.push(el);
         }
-        body_row_els.push(
-            div()
-                .w_full()
-                .flex()
-                .items_stretch()
-                .when(striped, |d| d.bg(palette.table_stripe_bg))
-                .border_b_1()
-                .border_color(palette.border_subtle)
-                .children(row_cells)
-                .child(div().w(px(28.)).flex_shrink_0()),
-        );
     }
+
+    let badge_text = if let Some((r1, c1, r2, c2)) = merge_rect {
+        format!("{}×{} sel", c2 - c1 + 1, r2 - r1 + 1)
+    } else if has_merged {
+        format!("{col_count}×{total_rows} · HTML")
+    } else {
+        format!("{col_count}×{total_rows}")
+    };
 
     div()
         .id(("inline-visual-table-editor", state.block_idx))
@@ -868,6 +980,12 @@ pub fn render_inline_visual_table_editor(
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.inline_table_end_drag(cx);
+            }),
+        )
         .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
             let key = ev.keystroke.key.as_str();
             let mods = ev.keystroke.modifiers;
@@ -919,7 +1037,7 @@ pub fn render_inline_visual_table_editor(
                                 .text_size(px(10.))
                                 .font_weight(FontWeight::BOLD)
                                 .child(icon_table().size(px(12.)))
-                                .child(format!("{col_count}×{total_rows}")),
+                                .child(badge_text),
                         )
                         // Rows icon group
                         .child(
@@ -1059,6 +1177,82 @@ pub fn render_inline_visual_table_editor(
                                     cx,
                                 )),
                         )
+                        // Merge & Un-merge cells pill group
+                        .child(
+                            icon_group(palette)
+                                .child(
+                                    div()
+                                        .id("vtbl-merge-cells")
+                                        .size(px(22.))
+                                        .rounded(px(4.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(if can_merge {
+                                            palette.accent_soft
+                                        } else {
+                                            transparent_black()
+                                        })
+                                        .text_color(if can_merge {
+                                            palette.accent
+                                        } else {
+                                            palette.fg_muted
+                                        })
+                                        .cursor_pointer()
+                                        .tooltip(tip(if can_merge {
+                                            "Merge selected cells (saves as portable HTML <table>)"
+                                        } else {
+                                            "Merge cells — drag or Shift+Click across 2+ cells first"
+                                        }))
+                                        .hover(|s| {
+                                            s.bg(palette.hover_bg).text_color(if can_merge {
+                                                palette.accent
+                                            } else {
+                                                palette.fg
+                                            })
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.inline_table_merge_selection(window, cx);
+                                        }))
+                                        .child(TableIcon::MergeCells.into_icon().size(px(13.))),
+                                )
+                                .child(
+                                    div()
+                                        .id("vtbl-split-cells")
+                                        .size(px(22.))
+                                        .rounded(px(4.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(if can_unmerge {
+                                            palette.accent_soft
+                                        } else {
+                                            transparent_black()
+                                        })
+                                        .text_color(if can_unmerge {
+                                            palette.accent
+                                        } else {
+                                            palette.fg_muted
+                                        })
+                                        .cursor_pointer()
+                                        .tooltip(tip(if can_unmerge {
+                                            "Un-merge / split merged cell (returns to GFM when all cells un-merged)"
+                                        } else {
+                                            "Un-merge / split cell — select a merged cell first"
+                                        }))
+                                        .hover(|s| {
+                                            s.bg(palette.hover_bg).text_color(if can_unmerge {
+                                                palette.accent
+                                            } else {
+                                                palette.fg
+                                            })
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.inline_table_unmerge_active(window, cx);
+                                        }))
+                                        .child(TableIcon::SplitCells.into_icon().size(px(13.))),
+                                ),
+                        )
                         // Sort icon group
                         .child(
                             icon_group(palette)
@@ -1132,22 +1326,29 @@ pub fn render_inline_visual_table_editor(
                         ),
                 ),
         )
-        // Header row + right-edge `+ Col` handle
+        // Interactive CSS Grid (supports merged colspan & rowspan cells + right-edge `+ Col` handle)
         .child(
             div()
                 .w_full()
                 .flex()
                 .items_stretch()
-                .bg(palette.table_header_bg)
-                .border_b_1()
-                .border_color(palette.border)
-                .children(header_cells)
-                // Subtle `+` column edge handle
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .grid()
+                        .grid_cols(col_count as u16)
+                        .children(grid_cells),
+                )
+                // Right-edge column append bar
                 .child(
                     div()
                         .id("vtbl-edge-add-col")
                         .w(px(28.))
                         .flex_shrink_0()
+                        .bg(palette.table_header_bg)
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1161,8 +1362,6 @@ pub fn render_inline_visual_table_editor(
                         .child(Icon::new(IconName::Plus).size(px(13.))),
                 ),
         )
-        // Body rows
-        .children(body_row_els)
         // Subtle `+ Add row` bottom edge handle + keyboard hint
         .child(
             div()
@@ -1197,7 +1396,7 @@ pub fn render_inline_visual_table_editor(
                     div()
                         .text_size(px(10.))
                         .text_color(palette.fg_muted)
-                        .child("Tab next · Shift+Tab prev · Enter next row · Esc save"),
+                        .child("Drag or Shift+Click to merge · Tab next · Esc save"),
                 ),
         )
 }
@@ -1226,6 +1425,8 @@ mod tests {
             TableIcon::SortAsc.svg_bytes(),
             TableIcon::SortDesc.svg_bytes(),
             TableIcon::FormatTable.svg_bytes(),
+            TableIcon::MergeCells.svg_bytes(),
+            TableIcon::SplitCells.svg_bytes(),
             SVG_TABLE,
             SVG_GRID_PLUS,
             SVG_PENCIL,

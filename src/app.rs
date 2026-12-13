@@ -224,10 +224,83 @@ pub struct InlineTableEditorState {
     pub headers: Vec<String>,
     pub alignments: Vec<crate::markdown::ColumnAlign>,
     pub rows: Vec<Vec<String>>,
+    /// Merged cell spans (`colspan > 1` or `rowspan > 1`). Empty for plain GFM tables.
+    pub spans: Vec<crate::markdown::CellSpan>,
     /// `(row_idx, col_idx)` where `row_idx == 0` is header and `1..=rows.len()` are body rows.
     pub active_cell: (usize, usize),
+    /// Multi-cell selection anchor for Shift+Click or drag selection (enables 1-click Merge).
+    pub selection_anchor: Option<(usize, usize)>,
+    /// True while dragging left mouse button across cells to expand a merge selection.
+    pub dragging_selection: bool,
     pub cell_input: Entity<InputState>,
     _cell_sub: Subscription,
+}
+
+impl InlineTableEditorState {
+    pub fn span_at(&self, row: usize, col: usize) -> Option<crate::markdown::CellSpan> {
+        self.spans
+            .iter()
+            .copied()
+            .find(|s| s.is_merged() && s.row == row && s.col == col)
+    }
+
+    pub fn is_covered_non_anchor(&self, row: usize, col: usize) -> bool {
+        self.spans
+            .iter()
+            .any(|s| s.is_merged() && s.contains(row, col) && !(s.row == row && s.col == col))
+    }
+
+    pub fn has_merged_cells(&self) -> bool {
+        self.spans.iter().any(|s| s.is_merged())
+    }
+
+    /// Returns the normalized selected rectangle `(r1, c1, r2, c2)` when 2+ cells are selected
+    /// (and the rectangle does not cross header↔body boundary).
+    pub fn selected_merge_rect(&self) -> Option<(usize, usize, usize, usize)> {
+        let anchor = self.selection_anchor?;
+        let rect = crate::editor_tools::normalize_merge_selection(
+            anchor,
+            self.active_cell,
+            &self.spans,
+            self.rows.len() + 1,
+            self.headers.len(),
+        )?;
+        let (r1, c1, r2, c2) = rect;
+        if r2 > r1 || c2 > c1 {
+            Some(rect)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the visual selection bounding box `(r1, c1, r2, c2)` even if it crosses header/body
+    /// or covers a single merged span, so selection highlighting always feels responsive.
+    pub fn visual_selection_bounds(&self) -> Option<(usize, usize, usize, usize)> {
+        let anchor = self.selection_anchor?;
+        if anchor == self.active_cell {
+            return None;
+        }
+        let r1 = anchor.0.min(self.active_cell.0);
+        let r2 = anchor.0.max(self.active_cell.0);
+        let c1 = anchor.1.min(self.active_cell.1);
+        let c2 = anchor.1.max(self.active_cell.1);
+        Some((r1, c1, r2, c2))
+    }
+
+    /// True if the active cell or any cell in the current selection belongs to a merged span.
+    pub fn can_unmerge_active(&self) -> bool {
+        if let Some((r1, c1, r2, c2)) = self.selected_merge_rect() {
+            return self.spans.iter().any(|s| {
+                s.is_merged()
+                    && s.row <= r2
+                    && s.end_row().saturating_sub(1) >= r1
+                    && s.col <= c2
+                    && s.end_col().saturating_sub(1) >= c1
+            });
+        }
+        let (r, c) = self.active_cell;
+        self.spans.iter().any(|s| s.is_merged() && s.contains(r, c))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5466,8 +5539,8 @@ impl VmdApp {
         let indent_len = first_line.len() - first_line.trim_start().len();
         let indent = first_line[..indent_len].to_string();
 
-        let Some((headers, alignments, rows)) =
-            crate::editor_tools::parse_raw_gfm_table_grid(trimmed_slice)
+        let Some((headers, alignments, rows, spans)) =
+            crate::editor_tools::parse_table_grid_any(trimmed_slice)
         else {
             self.set_status("Could not parse table for inline editing", cx);
             return;
@@ -5502,7 +5575,10 @@ impl VmdApp {
             headers,
             alignments,
             rows,
+            spans,
             active_cell: (0, 0),
+            selection_anchor: None,
+            dragging_selection: false,
             cell_input,
             _cell_sub: cell_sub,
         });
@@ -5530,19 +5606,143 @@ impl VmdApp {
         });
     }
 
-    pub fn inline_table_select_cell(
+    pub fn inline_table_cell_mouse_down(
         &mut self,
         row: usize,
         col: usize,
+        shift_held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut focus_input = true;
         if let Some(st) = self.inline_table_editor.as_mut() {
             let max_r = st.rows.len();
             let max_c = st.headers.len().saturating_sub(1);
-            st.active_cell = (row.min(max_r), col.min(max_c));
+            let target = (row.min(max_r), col.min(max_c));
+            if shift_held {
+                if st.selection_anchor.is_none() {
+                    st.selection_anchor = Some(st.active_cell);
+                }
+                st.active_cell = target;
+                st.dragging_selection = false;
+                focus_input = st.selection_anchor == Some(st.active_cell);
+            } else {
+                st.active_cell = target;
+                st.selection_anchor = Some(target);
+                st.dragging_selection = true;
+                focus_input = true;
+            }
+        }
+        if focus_input {
+            self.inline_table_sync_input_to_active_cell(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn inline_table_cell_hover_drag(
+        &mut self,
+        row: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(st) = self.inline_table_editor.as_mut()
+            && st.dragging_selection
+        {
+            let max_r = st.rows.len();
+            let max_c = st.headers.len().saturating_sub(1);
+            let target = (row.min(max_r), col.min(max_c));
+            if st.active_cell != target {
+                st.active_cell = target;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn inline_table_end_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(st) = self.inline_table_editor.as_mut()
+            && st.dragging_selection
+        {
+            st.dragging_selection = false;
+            if st.selection_anchor == Some(st.active_cell) {
+                st.selection_anchor = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn inline_table_merge_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut status: Option<String> = None;
+        if let Some(st) = self.inline_table_editor.as_mut() {
+            if let Some((r1, c1, r2, c2)) = st.selected_merge_rect() {
+                if crate::editor_tools::merge_table_cells(
+                    &mut st.headers,
+                    &mut st.rows,
+                    &mut st.spans,
+                    r1,
+                    c1,
+                    r2,
+                    c2,
+                ) {
+                    st.active_cell = (r1, c1);
+                    st.selection_anchor = None;
+                    st.dragging_selection = false;
+                    status = Some(format!("Merged {}×{} cells", c2 - c1 + 1, r2 - r1 + 1));
+                }
+            } else if st
+                .visual_selection_bounds()
+                .is_some_and(|(r1, _, r2, _)| r1 == 0 && r2 > 0)
+            {
+                status = Some("Cannot merge header cells with body rows".to_string());
+            } else {
+                status = Some("Shift+Click or drag across 2+ cells to merge".to_string());
+            }
         }
         self.inline_table_sync_input_to_active_cell(window, cx);
+        if let Some(msg) = status {
+            self.set_status(msg, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn inline_table_unmerge_active(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut split_count = 0usize;
+        if let Some(st) = self.inline_table_editor.as_mut() {
+            if let Some((r1, c1, r2, c2)) = st.selected_merge_rect() {
+                for r in r1..=r2 {
+                    for c in c1..=c2 {
+                        if crate::editor_tools::unmerge_table_cell(&mut st.spans, r, c) {
+                            split_count += 1;
+                        }
+                    }
+                }
+            } else {
+                let (r, c) = st.active_cell;
+                if crate::editor_tools::unmerge_table_cell(&mut st.spans, r, c) {
+                    split_count = 1;
+                }
+            }
+            st.selection_anchor = None;
+            st.dragging_selection = false;
+        }
+        self.inline_table_sync_input_to_active_cell(window, cx);
+        if split_count > 0 {
+            self.set_status(
+                if split_count == 1 {
+                    "Un-merged cell".to_string()
+                } else {
+                    format!("Un-merged {split_count} cells")
+                },
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -5554,33 +5754,68 @@ impl VmdApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(st) = self.inline_table_editor.as_mut() {
+            st.selection_anchor = None;
+            st.dragging_selection = false;
             let cols = st.headers.len().max(1);
             let total_rows = st.rows.len() + 1;
-            let (r, c) = st.active_cell;
+            let (mut r, mut c) = st.active_cell;
+            let cur_span = st.span_at(r, c);
             if vertical {
                 if forward {
-                    if r + 1 < total_rows {
-                        st.active_cell = (r + 1, c);
+                    let next_r = r + cur_span.map_or(1, |s| s.rowspan);
+                    if next_r < total_rows {
+                        r = next_r;
                     } else {
                         st.rows.push(vec![String::new(); cols]);
-                        st.active_cell = (st.rows.len(), c);
+                        r = st.rows.len();
                     }
                 } else {
-                    st.active_cell = (r.saturating_sub(1), c);
+                    r = r.saturating_sub(1);
                 }
+                // Snap to anchor if landing inside a merged cell
+                if let Some(sp) = st.spans.iter().copied().find(|s| s.is_merged() && s.contains(r, c))
+                {
+                    r = sp.row;
+                    c = sp.col;
+                }
+                st.active_cell = (r, c);
             } else if forward {
-                if c + 1 < cols {
-                    st.active_cell = (r, c + 1);
-                } else if r + 1 < total_rows {
-                    st.active_cell = (r + 1, 0);
-                } else {
-                    st.rows.push(vec![String::new(); cols]);
-                    st.active_cell = (st.rows.len(), 0);
+                let mut next_c = c + cur_span.map_or(1, |s| s.colspan);
+                let mut next_r = r;
+                loop {
+                    if next_c >= cols {
+                        next_c = 0;
+                        next_r += 1;
+                    }
+                    if next_r >= total_rows {
+                        st.rows.push(vec![String::new(); cols]);
+                        st.active_cell = (st.rows.len(), 0);
+                        break;
+                    }
+                    if !st.is_covered_non_anchor(next_r, next_c) {
+                        st.active_cell = (next_r, next_c);
+                        break;
+                    }
+                    next_c += 1;
                 }
-            } else if c > 0 {
-                st.active_cell = (r, c - 1);
-            } else if r > 0 {
-                st.active_cell = (r - 1, cols - 1);
+            } else {
+                let mut prev_r = r;
+                let mut prev_c = c;
+                loop {
+                    if prev_c > 0 {
+                        prev_c -= 1;
+                    } else if prev_r > 0 {
+                        prev_r -= 1;
+                        prev_c = cols - 1;
+                    } else {
+                        st.active_cell = (0, 0);
+                        break;
+                    }
+                    if !st.is_covered_non_anchor(prev_r, prev_c) {
+                        st.active_cell = (prev_r, prev_c);
+                        break;
+                    }
+                }
             }
         }
         self.inline_table_sync_input_to_active_cell(window, cx);
@@ -5617,35 +5852,70 @@ impl VmdApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut warn_msg: Option<&'static str> = None;
         if let Some(st) = self.inline_table_editor.as_mut() {
+            st.selection_anchor = None;
+            st.dragging_selection = false;
             let (mut r, mut c) = st.active_cell;
             let cols = st.headers.len().max(1);
             match op {
                 crate::editor_tools::TableEditOp::InsertRowAbove => {
                     let at = r.saturating_sub(1);
                     st.rows.insert(at, vec![String::new(); cols]);
+                    crate::editor_tools::adjust_spans_for_row_insert(&mut st.spans, at + 1);
                     r = at + 1;
                 }
                 crate::editor_tools::TableEditOp::InsertRowBelow => {
                     let at = if r == 0 { 0 } else { r.min(st.rows.len()) };
                     st.rows.insert(at, vec![String::new(); cols]);
+                    crate::editor_tools::adjust_spans_for_row_insert(&mut st.spans, at + 1);
                     r = at + 1;
                 }
                 crate::editor_tools::TableEditOp::MoveRowUp => {
                     if r >= 2 && r <= st.rows.len() {
-                        st.rows.swap(r - 1, r - 2);
-                        r -= 1;
+                        let blocked = st.spans.iter().any(|s| {
+                            s.rowspan > 1 && (s.contains(r, 0) || s.contains(r - 1, 0) || (s.row <= r && s.end_row() > r - 1))
+                        });
+                        if blocked {
+                            warn_msg = Some("Un-merge vertical cells before reordering these rows");
+                        } else {
+                            st.rows.swap(r - 1, r - 2);
+                            for sp in &mut st.spans {
+                                if sp.row == r {
+                                    sp.row = r - 1;
+                                } else if sp.row == r - 1 {
+                                    sp.row = r;
+                                }
+                            }
+                            r -= 1;
+                        }
                     }
                 }
                 crate::editor_tools::TableEditOp::MoveRowDown => {
                     if r >= 1 && r < st.rows.len() {
-                        st.rows.swap(r - 1, r);
-                        r += 1;
+                        let blocked = st.spans.iter().any(|s| {
+                            s.rowspan > 1 && (s.row <= r + 1 && s.end_row() > r)
+                        });
+                        if blocked {
+                            warn_msg = Some("Un-merge vertical cells before reordering these rows");
+                        } else {
+                            st.rows.swap(r - 1, r);
+                            for sp in &mut st.spans {
+                                if sp.row == r {
+                                    sp.row = r + 1;
+                                } else if sp.row == r + 1 {
+                                    sp.row = r;
+                                }
+                            }
+                            r += 1;
+                        }
                     }
                 }
                 crate::editor_tools::TableEditOp::DeleteRow => {
                     if r >= 1 && st.rows.len() > 1 {
-                        st.rows.remove((r - 1).min(st.rows.len() - 1));
+                        let idx = (r - 1).min(st.rows.len() - 1);
+                        st.rows.remove(idx);
+                        crate::editor_tools::adjust_spans_for_row_delete(&mut st.spans, idx + 1);
                         r = r.min(st.rows.len());
                     } else if r >= 1 && st.rows.len() == 1 {
                         st.rows[0].fill(String::new());
@@ -5658,6 +5928,7 @@ impl VmdApp {
                     for row in &mut st.rows {
                         row.insert(at, String::new());
                     }
+                    crate::editor_tools::adjust_spans_for_col_insert(&mut st.spans, at);
                     c = at;
                 }
                 crate::editor_tools::TableEditOp::InsertColRight => {
@@ -5667,26 +5938,55 @@ impl VmdApp {
                     for row in &mut st.rows {
                         row.insert(at, String::new());
                     }
+                    crate::editor_tools::adjust_spans_for_col_insert(&mut st.spans, at);
                     c = at;
                 }
                 crate::editor_tools::TableEditOp::MoveColLeft => {
                     if c > 0 && c < st.headers.len() {
-                        st.headers.swap(c, c - 1);
-                        st.alignments.swap(c, c - 1);
-                        for row in &mut st.rows {
-                            row.swap(c, c - 1);
+                        let blocked = st.spans.iter().any(|s| {
+                            s.colspan > 1 && (s.col <= c && s.end_col() > c - 1)
+                        });
+                        if blocked {
+                            warn_msg = Some("Un-merge horizontal cells before reordering these columns");
+                        } else {
+                            st.headers.swap(c, c - 1);
+                            st.alignments.swap(c, c - 1);
+                            for row in &mut st.rows {
+                                row.swap(c, c - 1);
+                            }
+                            for sp in &mut st.spans {
+                                if sp.col == c {
+                                    sp.col = c - 1;
+                                } else if sp.col == c - 1 {
+                                    sp.col = c;
+                                }
+                            }
+                            c -= 1;
                         }
-                        c -= 1;
                     }
                 }
                 crate::editor_tools::TableEditOp::MoveColRight => {
                     if c + 1 < st.headers.len() {
-                        st.headers.swap(c, c + 1);
-                        st.alignments.swap(c, c + 1);
-                        for row in &mut st.rows {
-                            row.swap(c, c + 1);
+                        let blocked = st.spans.iter().any(|s| {
+                            s.colspan > 1 && (s.col <= c + 1 && s.end_col() > c)
+                        });
+                        if blocked {
+                            warn_msg = Some("Un-merge horizontal cells before reordering these columns");
+                        } else {
+                            st.headers.swap(c, c + 1);
+                            st.alignments.swap(c, c + 1);
+                            for row in &mut st.rows {
+                                row.swap(c, c + 1);
+                            }
+                            for sp in &mut st.spans {
+                                if sp.col == c {
+                                    sp.col = c + 1;
+                                } else if sp.col == c + 1 {
+                                    sp.col = c;
+                                }
+                            }
+                            c += 1;
                         }
-                        c += 1;
                     }
                 }
                 crate::editor_tools::TableEditOp::DeleteCol => {
@@ -5699,17 +5999,20 @@ impl VmdApp {
                                 row.remove(at);
                             }
                         }
+                        crate::editor_tools::adjust_spans_for_col_delete(&mut st.spans, at);
                         c = at.min(st.headers.len() - 1);
                     }
                 }
                 crate::editor_tools::TableEditOp::DuplicateRow => {
                     if r == 0 {
                         st.rows.insert(0, st.headers.clone());
+                        crate::editor_tools::adjust_spans_for_row_insert(&mut st.spans, 1);
                         r = 1;
                     } else {
                         let idx = (r - 1).min(st.rows.len().saturating_sub(1));
                         if let Some(cloned) = st.rows.get(idx).cloned() {
                             st.rows.insert(idx + 1, cloned);
+                            crate::editor_tools::adjust_spans_for_row_insert(&mut st.spans, idx + 2);
                             r = idx + 2;
                         }
                     }
@@ -5720,38 +6023,49 @@ impl VmdApp {
                     }
                 }
                 crate::editor_tools::TableEditOp::SortByCol { ascending } => {
-                    let col_i = c;
-                    st.rows.sort_by(|a, b| {
-                        let ta = a.get(col_i).map(String::as_str).unwrap_or("");
-                        let tb = b.get(col_i).map(String::as_str).unwrap_or("");
-                        let parse_num = |s: &str| -> Option<f64> {
-                            let cleaned: String = s
-                                .trim()
-                                .chars()
-                                .filter(|ch| !matches!(ch, '$' | '€' | '£' | ',' | '%' | ' '))
-                                .collect();
-                            if cleaned.is_empty() {
-                                None
-                            } else {
-                                cleaned.parse::<f64>().ok()
-                            }
-                        };
-                        let ord = match (parse_num(ta), parse_num(tb)) {
-                            (Some(na), Some(nb)) => {
-                                na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
-                            }
-                            _ => ta
-                                .trim()
-                                .to_ascii_lowercase()
-                                .cmp(&tb.trim().to_ascii_lowercase()),
-                        };
-                        if ascending { ord } else { ord.reverse() }
-                    });
+                    if st.spans.iter().any(|s| s.row >= 1 && s.is_merged()) {
+                        warn_msg = Some("Un-merge body cells before sorting rows");
+                    } else {
+                        let col_i = c;
+                        st.rows.sort_by(|a, b| {
+                            let ta = a.get(col_i).map(String::as_str).unwrap_or("");
+                            let tb = b.get(col_i).map(String::as_str).unwrap_or("");
+                            let parse_num = |s: &str| -> Option<f64> {
+                                let cleaned: String = s
+                                    .trim()
+                                    .chars()
+                                    .filter(|ch| !matches!(ch, '$' | '€' | '£' | ',' | '%' | ' '))
+                                    .collect();
+                                if cleaned.is_empty() {
+                                    None
+                                } else {
+                                    cleaned.parse::<f64>().ok()
+                                }
+                            };
+                            let ord = match (parse_num(ta), parse_num(tb)) {
+                                (Some(na), Some(nb)) => {
+                                    na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
+                                }
+                                _ => ta
+                                    .trim()
+                                    .to_ascii_lowercase()
+                                    .cmp(&tb.trim().to_ascii_lowercase()),
+                            };
+                            if ascending { ord } else { ord.reverse() }
+                        });
+                    }
                 }
+            }
+            if let Some(sp) = st.spans.iter().copied().find(|s| s.is_merged() && s.contains(r, c)) {
+                r = sp.row;
+                c = sp.col;
             }
             st.active_cell = (r, c);
         }
         self.inline_table_sync_input_to_active_cell(window, cx);
+        if let Some(msg) = warn_msg {
+            self.set_status(msg, cx);
+        }
         cx.notify();
     }
 
@@ -5767,10 +6081,12 @@ impl VmdApp {
         let start = st.source_range.start.min(content.len());
         let end = st.source_range.end.min(content.len());
         if start <= end && content.is_char_boundary(start) && content.is_char_boundary(end) {
-            let serialized = crate::editor_tools::serialize_gfm_table_grid(
+            let has_merged = st.has_merged_cells();
+            let serialized = crate::editor_tools::serialize_table_with_spans(
                 &st.headers,
                 &st.alignments,
                 &st.rows,
+                &st.spans,
                 &st.indent,
                 nl,
             );
@@ -5784,7 +6100,14 @@ impl VmdApp {
             if self.auto_save && self.tabs[tab_idx].path.is_some() {
                 self.schedule_autosave(cx);
             }
-            self.set_status("Updated Markdown table", cx);
+            self.set_status(
+                if has_merged {
+                    "Updated table (saved as portable HTML <table> with merged cells)"
+                } else {
+                    "Updated Markdown table"
+                },
+                cx,
+            );
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();

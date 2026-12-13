@@ -3124,13 +3124,115 @@ fn render_table(
             .unwrap_or(ColumnAlign::None)
     };
 
-    let active_sort = app.table_sorts.get(&(tab_id, block_idx)).copied();
+    let has_merged = table.has_merged_cells();
+    let active_sort = if has_merged {
+        None
+    } else {
+        app.table_sorts.get(&(tab_id, block_idx)).copied()
+    };
     let row_order: Vec<usize> = match active_sort {
         Some((sort_col, asc)) => {
             crate::editor_tools::sort_table_row_indices(table, sort_col, asc)
         }
         None => (0..table.rows.len()).collect(),
     };
+
+    // Pre-build CSS Grid cells when merged spans are present (`colspan` / `rowspan`)
+    let mut merged_grid_cells: Vec<AnyElement> = Vec::new();
+    if has_merged {
+        let total_body_rows = table.rows.len();
+        if !table.headers.is_empty() {
+            for c in 0..col_count {
+                if table.is_covered_non_anchor(0, c) {
+                    continue;
+                }
+                let cs = table.span_at(0, c).map_or(1, |s| s.colspan).min(col_count - c);
+                let cell = table.headers.get(c).map(Vec::as_slice).unwrap_or(&[]);
+                let align = align_of(c);
+                let text_el = render_interactive_inlines(
+                    app,
+                    ("th-m", block_idx * 64 + c),
+                    cell,
+                    &bold_font,
+                    code_font,
+                    palette.fg_heading,
+                    palette,
+                    cx,
+                );
+                merged_grid_cells.push(
+                    div()
+                        .col_start((c + 1) as i16)
+                        .col_end((c + 1 + cs) as i16)
+                        .row_start(1)
+                        .row_end(2)
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .bg(palette.table_header_bg)
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .when(c + cs < col_count, |d| {
+                            d.border_r_1().border_color(palette.border_subtle)
+                        })
+                        .flex()
+                        .items_center()
+                        .when(align == ColumnAlign::Center, |d| d.justify_center())
+                        .when(align == ColumnAlign::Right, |d| d.justify_end())
+                        .text_size(px(13.))
+                        .child(text_el)
+                        .into_any_element(),
+                );
+            }
+        }
+        for (ri, row) in table.rows.iter().enumerate() {
+            let grid_r = ri + 1;
+            for c in 0..col_count {
+                if table.is_covered_non_anchor(grid_r, c) {
+                    continue;
+                }
+                let (rs, cs) = table
+                    .span_at(grid_r, c)
+                    .map_or((1, 1), |s| (s.rowspan.min(total_body_rows - ri), s.colspan.min(col_count - c)));
+                let cell = row.get(c).map(Vec::as_slice).unwrap_or(&[]);
+                let align = align_of(c);
+                let text_el = render_interactive_inlines(
+                    app,
+                    ("td-m", block_idx * 1000 + ri * 32 + c),
+                    cell,
+                    base_font,
+                    code_font,
+                    palette.fg,
+                    palette,
+                    cx,
+                );
+                let striped = rs == 1 && ri % 2 == 1;
+                merged_grid_cells.push(
+                    div()
+                        .col_start((c + 1) as i16)
+                        .col_end((c + 1 + cs) as i16)
+                        .row_start((grid_r + 1) as i16)
+                        .row_end((grid_r + 1 + rs) as i16)
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .when(striped, |d| d.bg(palette.table_stripe_bg))
+                        .when(c + cs < col_count, |d| {
+                            d.border_r_1().border_color(palette.border_subtle)
+                        })
+                        .when(ri + rs < total_body_rows, |d| {
+                            d.border_b_1().border_color(palette.border_subtle)
+                        })
+                        .flex()
+                        .items_center()
+                        .when(align == ColumnAlign::Center, |d| d.justify_center())
+                        .when(align == ColumnAlign::Right, |d| d.justify_end())
+                        .text_size(px(13.))
+                        .child(text_el)
+                        .into_any_element(),
+                );
+            }
+        }
+    }
 
     let table_for_csv = table.clone();
     let table_for_tsv = table.clone();
@@ -3178,6 +3280,22 @@ fn render_table(
                             col_count,
                             if col_count == 1 { "" } else { "s" }
                         ))
+                        .when(has_merged, |el| {
+                            el.child(
+                                div()
+                                    .id(("tbl-merged-badge", block_idx))
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(palette.accent_soft)
+                                    .text_color(palette.accent)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .tooltip(tip(
+                                        "Contains merged cells (saved as portable HTML <table>)",
+                                    ))
+                                    .child("Merged"),
+                            )
+                        })
                         .when_some(active_sort, |el, (col, asc)| {
                             let col_name = table
                                 .headers
@@ -3301,7 +3419,16 @@ fn render_table(
                         ),
                 ),
         )
-        .when(!table.headers.is_empty(), |el| {
+        .when(has_merged, |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .grid()
+                    .grid_cols(col_count as u16)
+                    .children(merged_grid_cells),
+            )
+        })
+        .when(!has_merged && !table.headers.is_empty(), |el| {
             el.child(
                 div()
                     .w_full()
@@ -3357,33 +3484,35 @@ fn render_table(
                     })),
             )
         })
-        .children(row_order.into_iter().enumerate().map(|(vis_idx, r_idx)| {
-            let striped = vis_idx % 2 == 1;
-            let row = table.rows.get(r_idx).map(Vec::as_slice).unwrap_or(&[]);
-            div()
-                .w_full()
-                .flex()
-                .when(striped, |el| el.bg(palette.table_stripe_bg))
-                .when(vis_idx + 1 < table.rows.len(), |el| {
-                    el.border_b_1().border_color(palette.border_subtle)
-                })
-                .children((0..col_count).map(|c| {
-                    let cell = row.get(c).map(Vec::as_slice).unwrap_or(&[]);
-                    let text_el = render_interactive_inlines(
-                        app,
-                        ("td", block_idx * 1000 + r_idx * 30 + c),
-                        cell,
-                        base_font,
-                        code_font,
-                        palette.fg,
-                        palette,
-                        cx,
-                    );
-                    table_cell_div(align_of(c), c + 1 < col_count, palette)
-                        .text_size(px(13.))
-                        .child(text_el)
-                }))
-        }))
+        .when(!has_merged, |el| {
+            el.children(row_order.into_iter().enumerate().map(|(vis_idx, r_idx)| {
+                let striped = vis_idx % 2 == 1;
+                let row = table.rows.get(r_idx).map(Vec::as_slice).unwrap_or(&[]);
+                div()
+                    .w_full()
+                    .flex()
+                    .when(striped, |el| el.bg(palette.table_stripe_bg))
+                    .when(vis_idx + 1 < table.rows.len(), |el| {
+                        el.border_b_1().border_color(palette.border_subtle)
+                    })
+                    .children((0..col_count).map(|c| {
+                        let cell = row.get(c).map(Vec::as_slice).unwrap_or(&[]);
+                        let text_el = render_interactive_inlines(
+                            app,
+                            ("td", block_idx * 1000 + r_idx * 30 + c),
+                            cell,
+                            base_font,
+                            code_font,
+                            palette.fg,
+                            palette,
+                            cx,
+                        );
+                        table_cell_div(align_of(c), c + 1 < col_count, palette)
+                            .text_size(px(13.))
+                            .child(text_el)
+                    }))
+            }))
+        })
         .into_any_element()
 }
 

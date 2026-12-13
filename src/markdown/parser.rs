@@ -815,10 +815,39 @@ impl DocBuilder {
             Container::HtmlBlock { html, range } => {
                 let trimmed = html.trim().to_string();
                 if !trimmed.is_empty() {
-                    self.push_block(Block {
-                        kind: BlockKind::HtmlBlock(trimmed),
-                        source_range: range,
-                    });
+                    if let Some((raw_headers, alignments, raw_rows, spans)) =
+                        crate::editor_tools::parse_html_table_grid(&trimmed)
+                    {
+                        let parse_cell = |cell: String| -> Vec<Inline> {
+                            if cell.is_empty() {
+                                return Vec::new();
+                            }
+                            let mini = parse_markdown_with_options(&cell, self.dialect_opts);
+                            match mini.blocks.into_iter().next().map(|b| b.kind) {
+                                Some(BlockKind::Paragraph(inlines)) => inlines,
+                                _ => vec![Inline::Text(cell)],
+                            }
+                        };
+                        let headers = raw_headers.into_iter().map(parse_cell).collect();
+                        let rows = raw_rows
+                            .into_iter()
+                            .map(|row| row.into_iter().map(parse_cell).collect())
+                            .collect();
+                        self.push_block(Block {
+                            kind: BlockKind::Table(Table {
+                                alignments,
+                                headers,
+                                rows,
+                                spans,
+                            }),
+                            source_range: range,
+                        });
+                    } else {
+                        self.push_block(Block {
+                            kind: BlockKind::HtmlBlock(trimmed),
+                            source_range: range,
+                        });
+                    }
                 }
             }
             Container::Table {
@@ -833,6 +862,7 @@ impl DocBuilder {
                         alignments,
                         headers,
                         rows,
+                        spans: Vec::new(),
                     }),
                     source_range: range,
                 });

@@ -14,7 +14,7 @@ use lsp_types::{
 
 use crate::cli::heading_slug;
 use crate::dialects::obsidian::{VaultIndex, VaultTagRow};
-use crate::markdown::{ColumnAlign, Inline, Table, parse_markdown};
+use crate::markdown::{CellSpan, ColumnAlign, Inline, Table, parse_markdown};
 
 /// Lightweight snapshot shared between `VmdApp` and every editor's `VmdCompletionProvider`.
 #[derive(Debug, Clone, Default)]
@@ -1679,6 +1679,602 @@ fn parse_numeric_cell(s: &str) -> Option<f64> {
     cleaned.parse::<f64>().ok()
 }
 
+// ============================================================================
+// Merged Cell Spans + Portable HTML <table> ↔ GFM Round-Trip Engine
+// ============================================================================
+
+/// Normalized `(headers, alignments, body_rows, spans)` extracted from either a GFM pipe table
+/// or a portable HTML `<table>` (preserving `colspan` and `rowspan`).
+pub type ParsedTableGridWithSpans = (
+    Vec<String>,
+    Vec<ColumnAlign>,
+    Vec<Vec<String>>,
+    Vec<CellSpan>,
+);
+
+/// Parses either a GFM pipe table or an HTML `<table>` block into a unified grid + merge spans.
+pub fn parse_table_grid_any(raw_block: &str) -> Option<ParsedTableGridWithSpans> {
+    if let Some((h, a, r)) = parse_raw_gfm_table_grid(raw_block) {
+        return Some((h, a, r, Vec::new()));
+    }
+    parse_html_table_grid(raw_block)
+}
+
+/// Parses a standalone HTML `<table>...</table>` block (including `<thead>`, `<tbody>`, `<tr>`,
+/// `<th>`, `<td>`, `colspan`, `rowspan`, and `align` / `style="text-align:..."`) into a normalized
+/// rectangular grid with explicit `CellSpan` entries.
+pub fn parse_html_table_grid(raw_html: &str) -> Option<ParsedTableGridWithSpans> {
+    let trimmed = raw_html.strip_prefix('\u{feff}').unwrap_or(raw_html).trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("<table") || !lower.ends_with("</table>") {
+        return None;
+    }
+    // Ensure this block contains exactly one top-level <table>...</table>
+    if lower.matches("<table").count() != 1 || lower.matches("</table>").count() != 1 {
+        return None;
+    }
+
+    type RawHtmlCell = (bool, usize, usize, ColumnAlign, String);
+    // Extract raw `<tr>...</tr>` slices in document order
+    let mut raw_rows: Vec<Vec<RawHtmlCell>> = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel_tr) = lower[pos..].find("<tr") {
+        let tr_open_start = pos + rel_tr;
+        let Some(after_open_rel) = lower[tr_open_start..].find('>') else {
+            break;
+        };
+        let tr_inner_start = tr_open_start + after_open_rel + 1;
+        let next_tr = lower[tr_inner_start..]
+            .find("<tr")
+            .map(|o| tr_inner_start + o);
+        let tr_close = lower[tr_inner_start..]
+            .find("</tr>")
+            .map(|o| tr_inner_start + o);
+        let tr_inner_end = match (tr_close, next_tr) {
+            (Some(c), Some(n)) => c.min(n),
+            (Some(c), None) => c,
+            (None, Some(n)) => n,
+            (None, None) => trimmed.len(),
+        };
+        let tr_slice = &trimmed[tr_inner_start..tr_inner_end];
+        let tr_lower = &lower[tr_inner_start..tr_inner_end];
+
+        let mut cells = Vec::new();
+        let mut cpos = 0usize;
+        while cpos < tr_lower.len() {
+            let next_th = tr_lower[cpos..].find("<th").map(|o| (cpos + o, true));
+            let next_td = tr_lower[cpos..].find("<td").map(|o| (cpos + o, false));
+            let next_cell = match (next_th, next_td) {
+                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let Some((cell_start, is_th)) = next_cell else {
+                break;
+            };
+            // Ensure `<th` / `<td` is followed by whitespace, `>`, or `/` (not `<thead`)
+            let tag_end_idx = cell_start + 3;
+            let next_ch = tr_lower.as_bytes().get(tag_end_idx).copied();
+            if !matches!(next_ch, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+                cpos = tag_end_idx;
+                continue;
+            }
+            let Some(gt_rel) = tr_lower[cell_start..].find('>') else {
+                break;
+            };
+            let open_tag = &tr_slice[cell_start..cell_start + gt_rel + 1];
+            let inner_start = cell_start + gt_rel + 1;
+            let close_tag = if is_th { "</th>" } else { "</td>" };
+            let inner_end = tr_lower[inner_start..]
+                .find(close_tag)
+                .map(|o| inner_start + o)
+                .unwrap_or(tr_slice.len());
+            let inner_raw = &tr_slice[inner_start..inner_end];
+
+            let colspan = parse_html_usize_attr(open_tag, "colspan").unwrap_or(1).max(1);
+            let rowspan = parse_html_usize_attr(open_tag, "rowspan").unwrap_or(1).max(1);
+            let align = parse_html_align_attr(open_tag);
+            let text = clean_html_table_cell_text(inner_raw);
+            cells.push((is_th, rowspan, colspan, align, text));
+
+            cpos = (inner_end + close_tag.len()).min(tr_lower.len());
+        }
+
+        if !cells.is_empty() {
+            raw_rows.push(cells);
+        }
+        pos = tr_close.map_or(tr_inner_end, |c| (c + 5).min(lower.len()));
+    }
+
+    if raw_rows.is_empty() {
+        return None;
+    }
+
+    let total_rows = raw_rows.len();
+    let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); total_rows];
+    let mut grid: Vec<Vec<String>> = vec![Vec::new(); total_rows];
+    let mut col_aligns: Vec<ColumnAlign> = Vec::new();
+    let mut spans: Vec<CellSpan> = Vec::new();
+    let mut max_cols = 0usize;
+
+    for (r, cells) in raw_rows.into_iter().enumerate() {
+        let mut c = 0usize;
+        for (_is_th, raw_rs, raw_cs, align, text) in cells {
+            while c < occupied[r].len() && occupied[r][c] {
+                c += 1;
+            }
+            // Prevent spans from crossing header row 0 into body rows `>= 1`
+            let max_rs = if r == 0 {
+                1
+            } else {
+                total_rows.saturating_sub(r).max(1)
+            };
+            let rs = raw_rs.clamp(1, max_rs);
+            let cs = raw_cs.clamp(1, 32);
+            let end_col = c + cs;
+            max_cols = max_cols.max(end_col);
+
+            if col_aligns.len() < end_col {
+                col_aligns.resize(end_col, ColumnAlign::None);
+            }
+            if align != ColumnAlign::None && col_aligns[c] == ColumnAlign::None {
+                col_aligns[c] = align;
+            }
+
+            for dr in 0..rs {
+                let rr = r + dr;
+                if occupied[rr].len() < end_col {
+                    occupied[rr].resize(end_col, false);
+                }
+                if grid[rr].len() < end_col {
+                    grid[rr].resize(end_col, String::new());
+                }
+                for dc in 0..cs {
+                    occupied[rr][c + dc] = true;
+                }
+            }
+            grid[r][c] = text;
+
+            if rs > 1 || cs > 1 {
+                spans.push(CellSpan {
+                    row: r,
+                    col: c,
+                    rowspan: rs,
+                    colspan: cs,
+                });
+            }
+            c = end_col;
+        }
+    }
+
+    let col_count = max_cols.max(1);
+    col_aligns.resize(col_count, ColumnAlign::None);
+    for row in &mut grid {
+        row.resize(col_count, String::new());
+    }
+
+    let headers = grid.remove(0);
+    let rows = grid;
+    Some((headers, col_aligns, rows, spans))
+}
+
+fn parse_html_usize_attr(open_tag: &str, attr_name: &str) -> Option<usize> {
+    let lower = open_tag.to_ascii_lowercase();
+    let idx = lower.find(attr_name)?;
+    let rest = open_tag[idx + attr_name.len()..].trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let digits = if let Some(quoted) = rest.strip_prefix('"') {
+        quoted.split('"').next()?
+    } else if let Some(quoted) = rest.strip_prefix('\'') {
+        quoted.split('\'').next()?
+    } else {
+        rest.split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .next()?
+    };
+    digits.trim().parse::<usize>().ok()
+}
+
+fn parse_html_align_attr(open_tag: &str) -> ColumnAlign {
+    let lower = open_tag.to_ascii_lowercase();
+    if let Some(idx) = lower.find("align") {
+        let rest = lower[idx + 5..].trim_start();
+        if let Some(rest) = rest.strip_prefix('=') {
+            let val = rest
+                .trim_start()
+                .trim_matches(['"', '\''])
+                .split(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '>' || c == ';')
+                .next()
+                .unwrap_or("");
+            match val {
+                "left" | "start" => return ColumnAlign::Left,
+                "center" => return ColumnAlign::Center,
+                "right" | "end" => return ColumnAlign::Right,
+                _ => {}
+            }
+        }
+    }
+    if let Some(idx) = lower.find("text-align") {
+        let rest = lower[idx + 10..].trim_start();
+        if let Some(rest) = rest.strip_prefix(':') {
+            let val = rest
+                .trim_start()
+                .split(|c: char| c.is_whitespace() || c == ';' || c == '"' || c == '\'' || c == '>')
+                .next()
+                .unwrap_or("");
+            match val {
+                "left" | "start" => return ColumnAlign::Left,
+                "center" => return ColumnAlign::Center,
+                "right" | "end" => return ColumnAlign::Right,
+                _ => {}
+            }
+        }
+    }
+    ColumnAlign::None
+}
+
+fn clean_html_table_cell_text(raw: &str) -> String {
+    let mut s = raw
+        .replace("<br/>", " ")
+        .replace("<br />", " ")
+        .replace("<br>", " ")
+        .replace("<BR>", " ");
+    // Strip any wrapping HTML tags inside cells while keeping inner text intact
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    s = out
+        .replace("&nbsp;", " ")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn escape_html_table_cell(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' | '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Serializes a table grid back to Markdown:
+/// - If `spans` has no merged cells (`rowspan > 1 || colspan > 1`), emits cleanly aligned GFM pipe syntax.
+/// - If any cell is merged, emits clean, indented portable HTML `<table>` with `colspan` / `rowspan`
+///   and `align` attributes (supported by GitHub, Obsidian, VS Code, browsers, and VMD).
+pub fn serialize_table_with_spans(
+    headers: &[String],
+    alignments: &[ColumnAlign],
+    rows: &[Vec<String>],
+    spans: &[CellSpan],
+    indent: &str,
+    nl: &str,
+) -> String {
+    let active_spans: Vec<CellSpan> = spans.iter().copied().filter(|s| s.is_merged()).collect();
+    if active_spans.is_empty() {
+        return serialize_gfm_table_grid(headers, alignments, rows, indent, nl);
+    }
+
+    let col_count = headers
+        .len()
+        .max(alignments.len())
+        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+        .max(1);
+
+    let span_at = |r: usize, c: usize| -> Option<CellSpan> {
+        active_spans
+            .iter()
+            .copied()
+            .find(|s| s.row == r && s.col == c)
+    };
+    let is_covered = |r: usize, c: usize| -> bool {
+        active_spans
+            .iter()
+            .any(|s| s.contains(r, c) && !(s.row == r && s.col == c))
+    };
+    let align_attr = |c: usize| -> &'static str {
+        match alignments.get(c).copied().unwrap_or(ColumnAlign::None) {
+            ColumnAlign::Left => " align=\"left\"",
+            ColumnAlign::Center => " align=\"center\"",
+            ColumnAlign::Right => " align=\"right\"",
+            ColumnAlign::None => "",
+        }
+    };
+
+    let mut out = String::new();
+    out.push_str(indent);
+    out.push_str("<table>");
+    out.push_str(nl);
+    out.push_str(indent);
+    out.push_str("  <thead>");
+    out.push_str(nl);
+    out.push_str(indent);
+    out.push_str("    <tr>");
+    out.push_str(nl);
+    for c in 0..col_count {
+        if is_covered(0, c) {
+            continue;
+        }
+        let mut attrs = String::new();
+        if let Some(sp) = span_at(0, c) {
+            if sp.colspan > 1 {
+                attrs.push_str(&format!(" colspan=\"{}\"", sp.colspan));
+            }
+            if sp.rowspan > 1 {
+                attrs.push_str(&format!(" rowspan=\"{}\"", sp.rowspan));
+            }
+        }
+        attrs.push_str(align_attr(c));
+        let text = escape_html_table_cell(headers.get(c).map(String::as_str).unwrap_or(""));
+        out.push_str(indent);
+        out.push_str(&format!("      <th{attrs}>{text}</th>{nl}"));
+    }
+    out.push_str(indent);
+    out.push_str("    </tr>");
+    out.push_str(nl);
+    out.push_str(indent);
+    out.push_str("  </thead>");
+    out.push_str(nl);
+    out.push_str(indent);
+    out.push_str("  <tbody>");
+    out.push_str(nl);
+    for (ri, row) in rows.iter().enumerate() {
+        let grid_r = ri + 1;
+        out.push_str(indent);
+        out.push_str("    <tr>");
+        out.push_str(nl);
+        for c in 0..col_count {
+            if is_covered(grid_r, c) {
+                continue;
+            }
+            let mut attrs = String::new();
+            if let Some(sp) = span_at(grid_r, c) {
+                if sp.colspan > 1 {
+                    attrs.push_str(&format!(" colspan=\"{}\"", sp.colspan));
+                }
+                if sp.rowspan > 1 {
+                    attrs.push_str(&format!(" rowspan=\"{}\"", sp.rowspan));
+                }
+            }
+            attrs.push_str(align_attr(c));
+            let text = escape_html_table_cell(row.get(c).map(String::as_str).unwrap_or(""));
+            out.push_str(indent);
+            out.push_str(&format!("      <td{attrs}>{text}</td>{nl}"));
+        }
+        out.push_str(indent);
+        out.push_str("    </tr>");
+        out.push_str(nl);
+    }
+    out.push_str(indent);
+    out.push_str("  </tbody>");
+    out.push_str(nl);
+    out.push_str(indent);
+    out.push_str("</table>");
+    out
+}
+
+/// Computes the normalized bounding rectangle `(r1, c1, r2, c2)` for a cell range `a..=b`,
+/// expanding cleanly to encompass any overlapping existing merged spans.
+/// Returns `None` if the rectangle crosses the header (`row == 0`) / body (`row >= 1`) boundary.
+pub fn normalize_merge_selection(
+    a: (usize, usize),
+    b: (usize, usize),
+    spans: &[CellSpan],
+    total_rows: usize,
+    col_count: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    if total_rows == 0 || col_count == 0 {
+        return None;
+    }
+    let max_r = total_rows - 1;
+    let max_c = col_count - 1;
+    let mut r1 = a.0.min(b.0).min(max_r);
+    let mut r2 = a.0.max(b.0).min(max_r);
+    let mut c1 = a.1.min(b.1).min(max_c);
+    let mut c2 = a.1.max(b.1).min(max_c);
+
+    // Iteratively expand to include any merged span intersecting `(r1..=r2, c1..=c2)`
+    loop {
+        let mut changed = false;
+        for sp in spans.iter().copied().filter(|s| s.is_merged()) {
+            let sr2 = sp.end_row().saturating_sub(1);
+            let sc2 = sp.end_col().saturating_sub(1);
+            let overlaps = sp.row <= r2 && sr2 >= r1 && sp.col <= c2 && sc2 >= c1;
+            if overlaps {
+                if sp.row < r1 {
+                    r1 = sp.row;
+                    changed = true;
+                }
+                if sr2 > r2 {
+                    r2 = sr2.min(max_r);
+                    changed = true;
+                }
+                if sp.col < c1 {
+                    c1 = sp.col;
+                    changed = true;
+                }
+                if sc2 > c2 {
+                    c2 = sc2.min(max_c);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Cannot merge across thead (row 0) and tbody (row >= 1)
+    if r1 == 0 && r2 > 0 {
+        return None;
+    }
+    Some((r1, c1, r2, c2))
+}
+
+/// Merges the rectangular cell region `(r1..=r2, c1..=c2)` (joining any non-empty cell texts into
+/// the top-left anchor `(r1, c1)` so no text is silently lost). Returns `true` if a merge occurred.
+pub fn merge_table_cells(
+    headers: &mut [String],
+    rows: &mut [Vec<String>],
+    spans: &mut Vec<CellSpan>,
+    r1: usize,
+    c1: usize,
+    r2: usize,
+    c2: usize,
+) -> bool {
+    let total_rows = rows.len() + 1;
+    let col_count = headers.len();
+    let Some((r1, c1, r2, c2)) =
+        normalize_merge_selection((r1, c1), (r2, c2), spans, total_rows, col_count)
+    else {
+        return false;
+    };
+    let rowspan = r2 - r1 + 1;
+    let colspan = c2 - c1 + 1;
+    if rowspan <= 1 && colspan <= 1 {
+        return false;
+    }
+
+    // Collect non-empty text in row-major order into anchor `(r1, c1)`
+    let mut joined: Vec<String> = Vec::new();
+    for r in r1..=r2 {
+        for c in c1..=c2 {
+            let txt = if r == 0 {
+                headers.get(c).cloned().unwrap_or_default()
+            } else {
+                rows.get(r - 1)
+                    .and_then(|row| row.get(c))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let trimmed = txt.trim();
+            if !trimmed.is_empty() {
+                joined.push(trimmed.to_string());
+            }
+            // Clear cell (anchor will be written right below)
+            if r == 0 {
+                if let Some(slot) = headers.get_mut(c) {
+                    slot.clear();
+                }
+            } else if let Some(slot) = rows.get_mut(r - 1).and_then(|row| row.get_mut(c)) {
+                slot.clear();
+            }
+        }
+    }
+    let merged_text = joined.join(" ");
+    if r1 == 0 {
+        if let Some(slot) = headers.get_mut(c1) {
+            *slot = merged_text;
+        }
+    } else if let Some(slot) = rows.get_mut(r1 - 1).and_then(|row| row.get_mut(c1)) {
+        *slot = merged_text;
+    }
+
+    // Remove any existing spans inside `(r1..=r2, c1..=c2)` and insert the new combined span
+    spans.retain(|s| {
+        let sr2 = s.end_row().saturating_sub(1);
+        let sc2 = s.end_col().saturating_sub(1);
+        !(s.row <= r2 && sr2 >= r1 && s.col <= c2 && sc2 >= c1)
+    });
+    spans.push(CellSpan {
+        row: r1,
+        col: c1,
+        rowspan,
+        colspan,
+    });
+    true
+}
+
+/// Un-merges (splits) any merged cell covering `(r, c)`. Returns `true` if a merged span was split.
+pub fn unmerge_table_cell(spans: &mut Vec<CellSpan>, r: usize, c: usize) -> bool {
+    let before = spans.len();
+    spans.retain(|s| !(s.is_merged() && s.contains(r, c)));
+    spans.len() != before
+}
+
+/// Keeps `spans` valid when a new body row is inserted at unified grid row `grid_row >= 1`.
+pub fn adjust_spans_for_row_insert(spans: &mut [CellSpan], grid_row: usize) {
+    for sp in spans.iter_mut() {
+        if sp.row >= grid_row {
+            sp.row += 1;
+        } else if sp.row < grid_row && sp.end_row() > grid_row {
+            sp.rowspan += 1;
+        }
+    }
+}
+
+/// Keeps `spans` valid when body row `grid_row >= 1` is removed.
+pub fn adjust_spans_for_row_delete(spans: &mut Vec<CellSpan>, grid_row: usize) {
+    spans.retain_mut(|sp| {
+        if sp.row > grid_row {
+            sp.row -= 1;
+            true
+        } else if sp.row == grid_row {
+            if sp.rowspan > 1 {
+                sp.rowspan -= 1;
+                sp.is_merged()
+            } else {
+                false
+            }
+        } else if sp.end_row() > grid_row {
+            sp.rowspan -= 1;
+            sp.is_merged()
+        } else {
+            true
+        }
+    });
+}
+
+/// Keeps `spans` valid when a column is inserted at `col_idx`.
+pub fn adjust_spans_for_col_insert(spans: &mut [CellSpan], col_idx: usize) {
+    for sp in spans.iter_mut() {
+        if sp.col >= col_idx {
+            sp.col += 1;
+        } else if sp.col < col_idx && sp.end_col() > col_idx {
+            sp.colspan += 1;
+        }
+    }
+}
+
+/// Keeps `spans` valid when column `col_idx` is deleted.
+pub fn adjust_spans_for_col_delete(spans: &mut Vec<CellSpan>, col_idx: usize) {
+    spans.retain_mut(|sp| {
+        if sp.col > col_idx {
+            sp.col -= 1;
+            true
+        } else if sp.col == col_idx {
+            if sp.colspan > 1 {
+                sp.colspan -= 1;
+                sp.is_merged()
+            } else {
+                false
+            }
+        } else if sp.end_col() > col_idx {
+            sp.colspan -= 1;
+            sp.is_merged()
+        } else {
+            true
+        }
+    });
+}
+
 /// Returns row indices sorted by `col` using numeric-aware comparison when both cells parse as numbers.
 pub fn sort_table_row_indices(table: &Table, col: usize, ascending: bool) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..table.rows.len()).collect();
@@ -2038,5 +2634,56 @@ mod tests {
         let serialized = serialize_gfm_table_grid(&h, &a, &r, "", "\n");
         assert!(serialized.contains("| **Title** |            Link             |"));
         assert!(serialized.contains("| `vmd`     | [Docs](https://example.com) |"));
+    }
+
+    #[test]
+    fn table_merge_unmerge_roundtrips_gfm_and_html_tables() {
+        let gfm = "| A | B | C |\n| :--- | :---: | ---: |\n| r1c1 | r1c2 | r1c3 |\n| r2c1 | r2c2 | r2c3 |\n";
+        let (mut h, a, mut r, mut spans) = parse_table_grid_any(gfm).unwrap();
+        assert!(spans.is_empty());
+
+        // Cannot merge across header row 0 and body row 1
+        assert!(!merge_table_cells(&mut h, &mut r, &mut spans, 0, 0, 1, 0));
+
+        // Merge header columns 0..=1 (colspan=2) and body rows 1..=2 in col 0 (rowspan=2)
+        assert!(merge_table_cells(&mut h, &mut r, &mut spans, 0, 0, 0, 1));
+        assert!(merge_table_cells(&mut h, &mut r, &mut spans, 1, 0, 2, 0));
+        assert_eq!(h[0], "A B");
+        assert_eq!(r[0][0], "r1c1 r2c1");
+
+        // Serializes to portable HTML <table> when merged cells exist
+        let html = serialize_table_with_spans(&h, &a, &r, &spans, "", "\n");
+        assert!(html.starts_with("<table>"));
+        assert!(html.contains("<th colspan=\"2\" align=\"left\">A B</th>"));
+        assert!(html.contains("<td rowspan=\"2\" align=\"left\">r1c1 r2c1</td>"));
+        assert!(html.ends_with("</table>"));
+
+        // Re-parsing HTML <table> restores exact grid, alignments (including col 1 from body cells!), and CellSpans
+        let (h2, a2, r2, mut spans2) = parse_table_grid_any(&html).unwrap();
+        assert_eq!(h2, vec!["A B", "", "C"]);
+        assert_eq!(
+            a2,
+            vec![ColumnAlign::Left, ColumnAlign::Center, ColumnAlign::Right]
+        );
+        assert_eq!(r2[0], vec!["r1c1 r2c1", "r1c2", "r1c3"]);
+        assert_eq!(r2[1], vec!["", "r2c2", "r2c3"]);
+        assert_eq!(spans2.len(), 2);
+
+        // Full Markdown parser promotes standalone HTML <table> into native BlockKind::Table with spans
+        let parsed_doc = parse_markdown(&html);
+        assert_eq!(parsed_doc.blocks.len(), 1);
+        let crate::markdown::BlockKind::Table(ast_tbl) = &parsed_doc.blocks[0].kind else {
+            panic!("expected HTML table to parse into BlockKind::Table");
+        };
+        assert!(ast_tbl.has_merged_cells());
+        assert_eq!(ast_tbl.spans.len(), 2);
+
+        // Un-merging all cells switches serialization cleanly back to GFM pipe table!
+        assert!(unmerge_table_cell(&mut spans2, 0, 1)); // clicking inside spanned cell splits it
+        assert!(unmerge_table_cell(&mut spans2, 2, 0)); // clicking bottom half of rowspan splits it
+        assert!(spans2.is_empty());
+        let back_to_gfm = serialize_table_with_spans(&h2, &a2, &r2, &spans2, "", "\n");
+        assert!(back_to_gfm.starts_with("| A B"));
+        assert!(!back_to_gfm.contains("<table>"));
     }
 }

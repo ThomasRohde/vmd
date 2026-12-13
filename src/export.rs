@@ -1132,6 +1132,19 @@ fn render_block_html(block: &Block, state: &mut HtmlRenderState<'_>, out: &mut S
 }
 
 fn render_table_html(table: &Table, state: &mut HtmlRenderState<'_>, out: &mut String) {
+    let span_attrs = |r: usize, c: usize| -> String {
+        let Some(sp) = table.span_at(r, c) else {
+            return String::new();
+        };
+        let mut s = String::new();
+        if sp.colspan > 1 {
+            let _ = write!(s, " colspan=\"{}\"", sp.colspan);
+        }
+        if sp.rowspan > 1 {
+            let _ = write!(s, " rowspan=\"{}\"", sp.rowspan);
+        }
+        s
+    };
     if state.opts.standalone {
         out.push_str("<table>\n<thead><tr>");
     } else {
@@ -1140,13 +1153,17 @@ fn render_table_html(table: &Table, state: &mut HtmlRenderState<'_>, out: &mut S
         );
     }
     for (ci, cell) in table.headers.iter().enumerate() {
+        if table.is_covered_non_anchor(0, ci) {
+            continue;
+        }
+        let spans = span_attrs(0, ci);
         let align = align_style(table.alignments.get(ci).copied().unwrap_or(ColumnAlign::None));
         if state.opts.standalone {
-            let _ = write!(out, "<th{align}>");
+            let _ = write!(out, "<th{spans}{align}>");
         } else {
             let _ = write!(
                 out,
-                "<th style=\"border:1px solid #d0d7de;padding:6px 10px;{}\">",
+                "<th{spans} style=\"border:1px solid #d0d7de;padding:6px 10px;{}\">",
                 align_css_prop(table.alignments.get(ci).copied().unwrap_or(ColumnAlign::None))
             );
         }
@@ -1154,16 +1171,21 @@ fn render_table_html(table: &Table, state: &mut HtmlRenderState<'_>, out: &mut S
         out.push_str("</th>");
     }
     out.push_str("</tr></thead>\n<tbody>\n");
-    for row in &table.rows {
+    for (ri, row) in table.rows.iter().enumerate() {
+        let grid_r = ri + 1;
         out.push_str("<tr>");
         for (ci, cell) in row.iter().enumerate() {
+            if table.is_covered_non_anchor(grid_r, ci) {
+                continue;
+            }
+            let spans = span_attrs(grid_r, ci);
             let col_align = table.alignments.get(ci).copied().unwrap_or(ColumnAlign::None);
             if state.opts.standalone {
-                let _ = write!(out, "<td{}>", align_style(col_align));
+                let _ = write!(out, "<td{spans}{}>", align_style(col_align));
             } else {
                 let _ = write!(
                     out,
-                    "<td style=\"border:1px solid #d0d7de;padding:6px 10px;{}\">",
+                    "<td{spans} style=\"border:1px solid #d0d7de;padding:6px 10px;{}\">",
                     align_css_prop(col_align)
                 );
             }

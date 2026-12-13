@@ -9,7 +9,7 @@
 !define APP_NAME "VMD"
 !define APP_DISPLAY_NAME "VMD — Native Markdown & Agentic Sidecar"
 !ifndef APP_VERSION
-    !define APP_VERSION "1.11.2"
+    !define APP_VERSION "1.12.0"
 !endif
 !define APP_PUBLISHER "Thomas Rohde"
 !define APP_URL "https://github.com/ThomasRohde/vmd"

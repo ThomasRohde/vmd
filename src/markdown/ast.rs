@@ -242,11 +242,60 @@ pub enum ColumnAlign {
     Right,
 }
 
+/// A rectangular merged cell region inside a table grid.
+/// Unified coordinates: `row == 0` is the header row; `row >= 1` are body rows (`row - 1` into `Table::rows`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellSpan {
+    pub row: usize,
+    pub col: usize,
+    pub rowspan: usize,
+    pub colspan: usize,
+}
+
+impl CellSpan {
+    pub const fn end_row(self) -> usize {
+        self.row + self.rowspan
+    }
+
+    pub const fn end_col(self) -> usize {
+        self.col + self.colspan
+    }
+
+    pub const fn contains(self, r: usize, c: usize) -> bool {
+        r >= self.row && r < self.end_row() && c >= self.col && c < self.end_col()
+    }
+
+    pub const fn is_merged(self) -> bool {
+        self.rowspan > 1 || self.colspan > 1
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Table {
     pub alignments: Vec<ColumnAlign>,
     pub headers: Vec<Vec<Inline>>,
     pub rows: Vec<Vec<Vec<Inline>>>,
+    /// Merged cell regions (`colspan > 1` or `rowspan > 1`). Empty for plain GFM pipe tables.
+    pub spans: Vec<CellSpan>,
+}
+
+impl Table {
+    pub fn has_merged_cells(&self) -> bool {
+        self.spans.iter().any(|s| s.is_merged())
+    }
+
+    pub fn span_at(&self, row: usize, col: usize) -> Option<CellSpan> {
+        self.spans
+            .iter()
+            .copied()
+            .find(|s| s.is_merged() && s.row == row && s.col == col)
+    }
+
+    pub fn is_covered_non_anchor(&self, row: usize, col: usize) -> bool {
+        self.spans
+            .iter()
+            .any(|s| s.is_merged() && s.contains(row, col) && !(s.row == row && s.col == col))
+    }
 }
 
 #[derive(Debug, Clone)]
